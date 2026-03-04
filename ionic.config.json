@@ -1,0 +1,7 @@
+{
+  "name": "Immu(ne)Chat",
+  "integrations": {
+    "capacitor": {}
+  },
+  "type": "vue-vite"
+}
