@@ -1,0 +1,685 @@
+<template>
+  <ion-page>
+    <ion-header>
+      <ion-toolbar>
+        <ion-title>{{ t('profile.title') }}</ion-title>
+        <ion-buttons slot="end">
+          <template v-if="!editing">
+            <ion-button @click="startEdit">編集</ion-button>
+          </template>
+          <template v-else>
+            <ion-button @click="cancelEdit" color="medium">キャンセル</ion-button>
+            <ion-button @click="saveProfile" color="primary" strong>保存</ion-button>
+          </template>
+        </ion-buttons>
+      </ion-toolbar>
+    </ion-header>
+
+    <ion-content v-if="account">
+
+      <!-- ── 閲覧モード ── -->
+      <template v-if="!editing">
+        <div class="profile-header">
+          <div class="avatar-circle">
+            <img v-if="account.avatar ?? account.avatarUri" :src="(account.avatar ?? account.avatarUri)" class="avatar-img" />
+            <div v-else class="avatar-initials">{{ account.displayName.charAt(0).toUpperCase() }}</div>
+          </div>
+          <div class="profile-names">
+            <p class="display-name">{{ account.displayName }}</p>
+            <p class="handle-text">@{{ account.handle }}</p>
+          </div>
+        </div>
+      </template>
+
+      <!-- ── 編集モード ── -->
+      <template v-else>
+        <div class="edit-header">
+          <!-- アバター（タップで変更） -->
+          <div class="avatar-circle edit" @click="changeAvatar">
+            <img v-if="editAvatarUri" :src="editAvatarUri" class="avatar-img" />
+            <div v-else class="avatar-initials">{{ editDisplayName.charAt(0).toUpperCase() || '?' }}</div>
+            <div class="avatar-overlay">
+              <ion-icon :icon="cameraOutline" />
+              <span>変更</span>
+            </div>
+          </div>
+          <p v-if="avatarLoading" class="avatar-hint">画像を処理中...</p>
+          <p v-else class="avatar-hint">タップしてプロフィール画像を変更</p>
+        </div>
+
+        <!-- 表示名 -->
+        <div class="field-group">
+          <label class="field-label">表示名</label>
+          <input v-model="editDisplayName" class="field-input" type="text" placeholder="例: てすやする" />
+        </div>
+
+        <!-- @ID -->
+        <div class="field-group">
+          <label class="field-label">ID（検索・接続に使用）</label>
+          <div class="at-wrapper">
+            <span class="at-sign">@</span>
+            <input
+              v-model="editHandle"
+              class="at-input"
+              type="text"
+              placeholder="your_id"
+              autocomplete="off"
+              autocorrect="off"
+              spellcheck="false"
+              autocapitalize="none"
+              @input="sanitizeHandle"
+            />
+          </div>
+        </div>
+        <p class="field-hint">半角英数字・アンダースコアのみ。後から変更可能です。</p>
+
+        <!-- 変更がある場合の警告 -->
+        <div v-if="hasChanges" class="change-warning">
+          <ion-icon :icon="warningOutline" />
+          <span>「保存」で反映、「キャンセル」で変更を破棄します</span>
+        </div>
+      </template>
+
+      <!-- 画像切り抜きモーダル -->
+      <ion-modal :is-open="showCropper" @didDismiss="showCropper = false" :css-class="'cropper-modal'">
+        <ion-header>
+          <ion-toolbar>
+            <ion-title>画像を切り抜く</ion-title>
+            <ion-buttons slot="start">
+              <ion-button @click="cancelCrop" color="medium">キャンセル</ion-button>
+            </ion-buttons>
+            <ion-buttons slot="end">
+              <ion-button @click="confirmCrop" color="primary" strong>完了</ion-button>
+            </ion-buttons>
+          </ion-toolbar>
+        </ion-header>
+        <ion-content>
+          <div class="cropper-container" ref="cropperContainerRef">
+            <!-- 元画像 -->
+            <div class="crop-area-wrapper" @touchstart="onTouchStart" @touchmove="onTouchMove" @touchend="onTouchEnd">
+              <img :src="rawImageSrc" class="crop-source-img" ref="sourceImgRef" @load="onImageLoad" />
+              <!-- 切り抜き枠 -->
+              <div
+                class="crop-frame"
+                :style="{
+                  left: cropFrame.x + 'px',
+                  top: cropFrame.y + 'px',
+                  width: cropFrame.size + 'px',
+                  height: cropFrame.size + 'px',
+                }"
+              />
+            </div>
+            <p class="crop-hint">ドラッグで位置調整、ピンチでズーム</p>
+          </div>
+        </ion-content>
+      </ion-modal>
+
+      <!-- 公開鍵 -->
+      <div class="section-header"><span>公開鍵 (内部ID・変更不可)</span></div>
+      <div class="field-group key-group">
+        <p class="key-text">{{ account.publicKey }}</p>
+        <ion-button fill="clear" size="small" class="copy-btn" @click="copyKey">
+          <ion-icon :icon="copyOutline" />
+        </ion-button>
+      </div>
+
+      <!-- アカウント同期 -->
+      <div class="section-header">
+        <span>アカウント同期</span>
+      </div>
+      <div class="qr-notice-box">
+        <ion-icon :icon="informationCircleOutline" color="primary" />
+        <p>QRコードは<strong>自分の秘密鍵</strong>を別のデバイスに移すためのものです。他人には見せないでください。</p>
+      </div>
+      <ion-list>
+        <ion-item button @click="openQR">
+          <ion-icon :icon="qrCodeOutline" slot="start" />
+          <ion-label>
+            QRコードを表示
+            <p>別デバイスへアカウントを移行</p>
+          </ion-label>
+        </ion-item>
+        <ion-item button @click="scanQR">
+          <ion-icon :icon="scanOutline" slot="start" />
+          <ion-label>
+            QRコードをスキャン
+            <p>別デバイスからアカウントをインポート</p>
+          </ion-label>
+        </ion-item>
+      </ion-list>
+
+      <!-- フォロー/ブロック -->
+      <div class="section-header">
+        <span>フォロー中 ({{ followList.size }}) · ブロック中 ({{ blockList.size }})</span>
+      </div>
+      <ion-list>
+        <ion-item button @click="showFollowSheet = true">
+          <ion-icon :icon="peopleOutline" slot="start" color="primary" />
+          <ion-label>フォロー中のアカウント<p>{{ followList.size }}件</p></ion-label>
+          <ion-icon :icon="chevronForwardOutline" slot="end" />
+        </ion-item>
+        <ion-item button @click="showBlockSheet = true">
+          <ion-icon :icon="banOutline" slot="start" color="danger" />
+          <ion-label>ブロック中のアカウント<p>{{ blockList.size }}件</p></ion-label>
+          <ion-icon :icon="chevronForwardOutline" slot="end" />
+        </ion-item>
+      </ion-list>
+
+      <!-- 危険な操作 -->
+      <div class="section-header danger-header"><span>危険な操作</span></div>
+      <ion-list>
+        <ion-item button @click="confirmDelete">
+          <ion-icon :icon="trashOutline" slot="start" color="danger" />
+          <ion-label color="danger">アカウントを削除</ion-label>
+        </ion-item>
+      </ion-list>
+    </ion-content>
+
+    <!-- QRコードモーダル -->
+    <ion-modal :is-open="showQR" @didDismiss="showQR = false">
+      <ion-header>
+        <ion-toolbar>
+          <ion-title>QRコードを表示</ion-title>
+          <ion-buttons slot="end">
+            <ion-button @click="showQR = false">閉じる</ion-button>
+          </ion-buttons>
+        </ion-toolbar>
+      </ion-header>
+      <ion-content class="ion-padding ion-text-center">
+        <div class="qr-warning">
+          <ion-icon :icon="warningOutline" color="warning" />
+          <p>このQRコードには<strong>秘密鍵</strong>が含まれています。<br>信頼できる場所でのみ表示してください。</p>
+        </div>
+        <div class="qr-container">
+          <img v-if="qrDataUrl" :src="qrDataUrl" class="qr-image" alt="QR Code" />
+          <ion-spinner v-else />
+        </div>
+        <p class="qr-sub">@{{ account?.handle }} / {{ account?.displayName }}</p>
+        <p class="qr-usage">スキャンしたデバイスでこのアカウントが使えるようになります</p>
+      </ion-content>
+    </ion-modal>
+
+    <!-- フォロー中リスト -->
+    <ion-modal :is-open="showFollowSheet" :initial-breakpoint="0.75" :breakpoints="[0,0.75,1]"
+      handle-behavior="cycle" @didDismiss="showFollowSheet = false">
+      <ion-header><ion-toolbar>
+        <ion-title>フォロー中 ({{ followList.size }})</ion-title>
+        <ion-buttons slot="end"><ion-button @click="showFollowSheet = false">閉じる</ion-button></ion-buttons>
+      </ion-toolbar></ion-header>
+      <ion-content>
+        <ion-list v-if="followList.size > 0">
+          <ion-item v-for="pubkey in followList" :key="pubkey">
+            <ion-avatar slot="start"><div class="avatar-sm">{{ getContactInitial(pubkey) }}</div></ion-avatar>
+            <ion-label><h2>{{ getContactName(pubkey) }}</h2><p>{{ pubkey.slice(0,20) }}...</p></ion-label>
+            <ion-button fill="outline" color="medium" slot="end" size="small" @click="confirmUnfollow(pubkey)">解除</ion-button>
+          </ion-item>
+        </ion-list>
+        <div v-else class="empty-list"><ion-icon :icon="peopleOutline" /><p>フォロー中のアカウントはありません</p></div>
+      </ion-content>
+    </ion-modal>
+
+    <!-- ブロック中リスト -->
+    <ion-modal :is-open="showBlockSheet" :initial-breakpoint="0.75" :breakpoints="[0,0.75,1]"
+      handle-behavior="cycle" @didDismiss="showBlockSheet = false">
+      <ion-header><ion-toolbar>
+        <ion-title>ブロック中 ({{ blockList.size }})</ion-title>
+        <ion-buttons slot="end"><ion-button @click="showBlockSheet = false">閉じる</ion-button></ion-buttons>
+      </ion-toolbar></ion-header>
+      <ion-content>
+        <ion-list v-if="blockList.size > 0">
+          <ion-item v-for="pubkey in blockList" :key="pubkey">
+            <ion-avatar slot="start"><div class="avatar-sm blocked">{{ getContactInitial(pubkey) }}</div></ion-avatar>
+            <ion-label><h2>{{ getContactName(pubkey) }}</h2><p>{{ pubkey.slice(0,20) }}...</p></ion-label>
+            <ion-button fill="outline" color="danger" slot="end" size="small" @click="confirmUnblock(pubkey)">解除</ion-button>
+          </ion-item>
+        </ion-list>
+        <div v-else class="empty-list"><ion-icon :icon="banOutline" /><p>ブロック中のアカウントはありません</p></div>
+      </ion-content>
+    </ion-modal>
+  </ion-page>
+</template>
+
+<script setup lang="ts">
+import {
+  IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
+  IonList, IonItem, IonLabel, IonButton, IonButtons, IonIcon,
+  IonModal, IonAvatar, IonSpinner,
+  alertController, toastController,
+} from '@ionic/vue'
+import {
+  cameraOutline, copyOutline, qrCodeOutline, scanOutline, trashOutline,
+  peopleOutline, banOutline, chevronForwardOutline, warningOutline,
+  informationCircleOutline,
+} from 'ionicons/icons'
+import { ref, computed, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRouter } from 'vue-router'
+import { Clipboard } from '@capacitor/clipboard'
+import QRCode from 'qrcode'
+import { useAccountStore } from '@/stores/account'
+import { useConversationsStore } from '@/stores/conversations'
+import { nostrService } from '@/services/nostrService'
+
+const { t } = useI18n()
+const router = useRouter()
+const accountStore = useAccountStore()
+const conversationsStore = useConversationsStore()
+
+const account = computed(() => accountStore.account)
+const editing = ref(false)
+const showQR = ref(false)
+const showFollowSheet = ref(false)
+const showBlockSheet = ref(false)
+const qrDataUrl = ref('')
+
+const editHandle = ref('')
+const editDisplayName = ref('')
+const editAvatarUri = ref<string | undefined>(undefined)
+const avatarLoading = ref(false)
+
+// 画像切り抜き
+const showCropper = ref(false)
+const rawImageSrc = ref('')
+const sourceImgRef = ref<HTMLImageElement | null>(null)
+const cropperContainerRef = ref<HTMLElement | null>(null)
+const cropFrame = ref({ x: 0, y: 0, size: 200 })
+let touchStartData: { x: number; y: number; frameX: number; frameY: number } | null = null
+
+const followList = computed(() => conversationsStore.followList)
+const blockList = computed(() => conversationsStore.blockList)
+
+// 変更検知
+const hasChanges = computed(() => {
+  if (!account.value) return false
+  return editHandle.value !== account.value.handle
+    || editDisplayName.value !== account.value.displayName
+    || editAvatarUri.value !== (account.value.avatar ?? account.value.avatarUri)
+})
+
+function startEdit() {
+  editHandle.value = account.value?.handle ?? ''
+  editDisplayName.value = account.value?.displayName ?? ''
+  editAvatarUri.value = account.value?.avatar ?? account.value?.avatarUri
+  editing.value = true
+}
+
+function cancelEdit() {
+  editing.value = false
+  // 変更を破棄（refをリセット）
+  editHandle.value = ''
+  editDisplayName.value = ''
+  editAvatarUri.value = undefined
+}
+
+function sanitizeHandle() {
+  editHandle.value = editHandle.value.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 30)
+}
+
+// ── アバター変更（ネイティブ input[file] 使用） ──
+function changeAvatar() {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.onchange = (e: Event) => {
+    const file = (e.target as HTMLInputElement).files?.[0]
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      rawImageSrc.value = reader.result as string
+      showCropper.value = true
+    }
+    reader.readAsDataURL(file)
+  }
+  input.click()
+}
+
+function onImageLoad() {
+  const img = sourceImgRef.value
+  if (!img) return
+  // object-fit:contain のレンダリング領域を考慮して初期フレームを配置
+  const rendered = getImageRenderedRect(img)
+  const size = Math.min(rendered.w, rendered.h) * 0.8
+  cropFrame.value = {
+    x: rendered.x + (rendered.w - size) / 2,
+    y: rendered.y + (rendered.h - size) / 2,
+    size,
+  }
+}
+
+function onTouchStart(e: TouchEvent) {
+  if (e.touches.length === 1) {
+    touchStartData = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      frameX: cropFrame.value.x,
+      frameY: cropFrame.value.y,
+    }
+  }
+}
+
+function onTouchMove(e: TouchEvent) {
+  e.preventDefault()
+  if (e.touches.length === 1 && touchStartData) {
+    const dx = e.touches[0].clientX - touchStartData.x
+    const dy = e.touches[0].clientY - touchStartData.y
+    const img = sourceImgRef.value
+    if (!img) return
+    const rendered = getImageRenderedRect(img)
+    cropFrame.value = {
+      ...cropFrame.value,
+      x: Math.max(rendered.x, Math.min(rendered.x + rendered.w - cropFrame.value.size, touchStartData.frameX + dx)),
+      y: Math.max(rendered.y, Math.min(rendered.y + rendered.h - cropFrame.value.size, touchStartData.frameY + dy)),
+    }
+  } else if (e.touches.length === 2) {
+    const dist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY,
+    )
+    const img = sourceImgRef.value
+    if (!img) return
+    const rendered = getImageRenderedRect(img)
+    const newSize = Math.max(80, Math.min(Math.min(rendered.w, rendered.h), dist))
+    cropFrame.value = { ...cropFrame.value, size: newSize }
+  }
+}
+
+function onTouchEnd() { touchStartData = null }
+
+function cancelCrop() { showCropper.value = false }
+
+// object-fit:contain で表示された画像の実際のレンダリング領域を計算
+function getImageRenderedRect(img: HTMLImageElement): { x: number; y: number; w: number; h: number } {
+  const containerW = img.clientWidth
+  const containerH = img.clientHeight
+  const natW = img.naturalWidth
+  const natH = img.naturalHeight
+  if (!natW || !natH) return { x: 0, y: 0, w: containerW, h: containerH }
+
+  const containerRatio = containerW / containerH
+  const imageRatio = natW / natH
+
+  let renderedW: number, renderedH: number
+  if (imageRatio > containerRatio) {
+    // 横長画像: 幅いっぱい、上下にレターボックス
+    renderedW = containerW
+    renderedH = containerW / imageRatio
+  } else {
+    // 縦長画像: 高さいっぱい、左右にピラーボックス
+    renderedH = containerH
+    renderedW = containerH * imageRatio
+  }
+
+  return {
+    x: (containerW - renderedW) / 2,
+    y: (containerH - renderedH) / 2,
+    w: renderedW,
+    h: renderedH,
+  }
+}
+
+async function confirmCrop() {
+  avatarLoading.value = true
+  showCropper.value = false
+  try {
+    const img = sourceImgRef.value
+    if (!img || !rawImageSrc.value) return
+
+    const OUTPUT_SIZE = 256
+    const canvas = document.createElement('canvas')
+    canvas.width = OUTPUT_SIZE
+    canvas.height = OUTPUT_SIZE
+    const ctx = canvas.getContext('2d')!
+
+    // object-fit:contain のレンダリング領域を取得
+    const rendered = getImageRenderedRect(img)
+
+    // cropFrameはcontainer座標 → rendered領域内の相対座標 → 自然座標に変換
+    const scaleX = img.naturalWidth / rendered.w
+    const scaleY = img.naturalHeight / rendered.h
+
+    // cropFrameからrenderedの原点を引いてrendered内座標にする
+    const frameInRenderedX = cropFrame.value.x - rendered.x
+    const frameInRenderedY = cropFrame.value.y - rendered.y
+
+    const sx = frameInRenderedX * scaleX
+    const sy = frameInRenderedY * scaleY
+    // cropFrame.sizeはcontainer座標なので、rendered領域のスケールで変換（縦横同比率を保証）
+    const scaleFactor = img.naturalWidth / rendered.w
+    const sw = cropFrame.value.size * scaleFactor
+    const sh = sw  // 正方形を維持
+
+    // 円形クリッピング
+    ctx.beginPath()
+    ctx.arc(OUTPUT_SIZE / 2, OUTPUT_SIZE / 2, OUTPUT_SIZE / 2, 0, Math.PI * 2)
+    ctx.clip()
+
+    const tempImg = new Image()
+    tempImg.src = rawImageSrc.value
+    await new Promise(resolve => { tempImg.onload = resolve })
+    ctx.drawImage(tempImg, sx, sy, sw, sh, 0, 0, OUTPUT_SIZE, OUTPUT_SIZE)
+
+    editAvatarUri.value = canvas.toDataURL('image/jpeg', 0.85)
+  } catch (e) {
+    console.error('crop error', e)
+    ;(await toastController.create({
+      message: '画像の切り抜きに失敗しました', duration: 2000, color: 'danger', position: 'top',
+    })).present()
+  } finally {
+    avatarLoading.value = false
+  }
+}
+
+// ── プロフィール保存 ──
+async function saveProfile() {
+  const cleanHandle = editHandle.value.trim()
+  if (!cleanHandle) return
+  // avatar フィールドに明示的に渡す（avatarUri との混在を防ぐ）
+  await accountStore.updateProfile({
+    handle: cleanHandle,
+    displayName: editDisplayName.value || cleanHandle,
+    avatar: editAvatarUri.value ?? undefined,
+  })
+  nostrService.publishProfile().catch(() => {})
+  editing.value = false
+  ;(await toastController.create({
+    message: 'プロフィールを更新しました', duration: 1500, color: 'success', position: 'top',
+  })).present()
+}
+
+// ── QRコード ──
+async function openQR() {
+  showQR.value = true
+  qrDataUrl.value = ''
+  try {
+    const exportData = accountStore.exportAccountData()
+    qrDataUrl.value = await QRCode.toDataURL(exportData, {
+      width: 280, margin: 2,
+      color: { dark: '#000000', light: '#ffffff' },
+    })
+  } catch { qrDataUrl.value = '' }
+}
+
+function scanQR() { /* TODO: Capacitor BarcodeScanner */ }
+
+// ── 公開鍵コピー ──
+async function copyKey() {
+  if (!account.value) return
+  await Clipboard.write({ string: account.value.publicKey })
+  ;(await toastController.create({
+    message: '公開鍵をコピーしました', duration: 1500, color: 'success', position: 'top',
+  })).present()
+}
+
+// ── フォロー/ブロック ──
+function getContactName(pubkey: string) {
+  return conversationsStore.contacts.get(pubkey)?.displayName ?? pubkey.slice(0, 12) + '...'
+}
+function getContactInitial(pubkey: string) {
+  return getContactName(pubkey).charAt(0).toUpperCase()
+}
+
+async function confirmUnfollow(pubkey: string) {
+  const name = getContactName(pubkey)
+  const alert = await alertController.create({
+    header: 'フォロー解除', message: `${name} のフォローを解除しますか？`,
+    buttons: [
+      { text: 'キャンセル', role: 'cancel' },
+      { text: '解除', handler: async () => {
+        await conversationsStore.unfollow(pubkey)
+        ;(await toastController.create({ message: `フォロー解除しました`, duration: 2000, color: 'medium', position: 'top' })).present()
+      }},
+    ],
+  })
+  await alert.present()
+}
+
+async function confirmUnblock(pubkey: string) {
+  const name = getContactName(pubkey)
+  const alert = await alertController.create({
+    header: 'ブロック解除', message: `${name} のブロックを解除しますか？`,
+    buttons: [
+      { text: 'キャンセル', role: 'cancel' },
+      { text: '解除', role: 'destructive', handler: async () => {
+        await conversationsStore.unblock(pubkey)
+        ;(await toastController.create({ message: `ブロックを解除しました`, duration: 2000, color: 'success', position: 'top' })).present()
+      }},
+    ],
+  })
+  await alert.present()
+}
+
+// ── アカウント削除 ──
+async function confirmDelete() {
+  const alert = await alertController.create({
+    header: 'アカウント削除', message: 'アカウントを削除しますか？この操作は取り消せません。',
+    buttons: [
+      { text: 'キャンセル', role: 'cancel' },
+      { text: '削除', role: 'destructive', handler: async () => {
+        await accountStore.deleteAccount()
+        router.replace('/onboarding')
+      }},
+    ],
+  })
+  await alert.present()
+}
+</script>
+
+<style scoped>
+/* 閲覧モード */
+.profile-header {
+  display: flex; align-items: center;
+  gap: 1.1rem; padding: 1.4rem 1.2rem 0.8rem;
+}
+.profile-names { display: flex; flex-direction: column; gap: 3px; }
+.display-name { font-size: 1.4rem; font-weight: 700; margin: 0; }
+.handle-text { font-size: 0.95rem; color: var(--ion-color-medium); margin: 0; }
+
+/* 編集モード */
+.edit-header { display: flex; flex-direction: column; align-items: center; padding: 1.4rem 0 0.6rem; gap: 6px; }
+.avatar-hint { font-size: 0.78rem; color: var(--ion-color-medium); margin: 0; }
+
+/* アバター */
+.avatar-circle {
+  position: relative; width: 80px; height: 80px;
+  flex-shrink: 0; border-radius: 50%; overflow: hidden;
+}
+.avatar-circle.edit { cursor: pointer; }
+.avatar-img { width: 100%; height: 100%; object-fit: cover; }
+.avatar-initials {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--ion-color-primary); color: black;
+  font-size: 2rem; font-weight: 700;
+}
+.avatar-overlay {
+  position: absolute; inset: 0; border-radius: 50%;
+  background: rgba(0,0,0,0.5);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  color: white; font-size: 1.3rem; gap: 2px;
+}
+.avatar-overlay span { font-size: 0.6rem; font-weight: 600; }
+
+/* フィールド */
+.field-group {
+  background: var(--ion-card-background, #fff);
+  border-radius: 10px; padding: 10px 14px 11px;
+  margin: 0 16px 10px;
+  border: 1px solid var(--ion-color-light-shade, #e0e0e0);
+}
+.field-label { display: block; font-size: 0.72rem; color: var(--ion-color-medium); margin-bottom: 4px; }
+.field-input {
+  width: 100%; border: none; outline: none;
+  background: transparent; font-size: 1rem;
+  color: var(--ion-text-color); font-family: inherit; padding: 0;
+}
+.field-hint { font-size: 0.78rem; color: var(--ion-color-medium); margin: -4px 18px 12px; line-height: 1.5; }
+
+/* @プレフィックス */
+.at-wrapper { display: flex; align-items: center; gap: 1px; }
+.at-sign { font-size: 1.05rem; font-weight: 700; color: var(--ion-color-primary); flex-shrink: 0; user-select: none; line-height: 1.4; }
+.at-input { flex: 1; border: none; outline: none; min-width: 0; background: transparent; font-size: 1rem; color: var(--ion-text-color); font-family: inherit; padding: 0; }
+
+/* 変更警告 */
+.change-warning {
+  display: flex; align-items: center; gap: 8px;
+  margin: 0 16px 12px; padding: 8px 12px;
+  background: var(--ion-color-warning-tint);
+  border-radius: 8px; font-size: 0.78rem; color: var(--ion-color-warning-shade);
+}
+
+/* 公開鍵 */
+.key-group { display: flex; align-items: flex-start; gap: 8px; }
+.key-text { flex: 1; font-size: 0.7rem; word-break: break-all; font-family: monospace; color: var(--ion-color-medium); margin: 0; }
+.copy-btn { margin: -4px -6px 0 0; flex-shrink: 0; }
+
+/* QR説明 */
+.qr-notice-box {
+  display: flex; align-items: flex-start; gap: 10px;
+  margin: 0 16px 8px; padding: 10px 12px;
+  background: var(--ion-color-primary-tint);
+  border-radius: 8px; font-size: 0.8rem; line-height: 1.5;
+}
+.qr-notice-box ion-icon { flex-shrink: 0; font-size: 1.2rem; margin-top: 1px; }
+.qr-notice-box p { margin: 0; }
+
+/* セクション */
+.section-header { padding: 16px 16px 6px; font-size: 0.75rem; font-weight: 600; color: var(--ion-color-medium); text-transform: uppercase; letter-spacing: 0.05em; }
+.danger-header { color: var(--ion-color-danger); }
+
+/* QRモーダル */
+.qr-warning {
+  display: flex; align-items: flex-start; gap: 10px;
+  background: var(--ion-color-warning-tint); padding: 10px 14px;
+  border-radius: 8px; margin-bottom: 1.5rem; text-align: left;
+}
+.qr-warning ion-icon { flex-shrink: 0; font-size: 1.3rem; margin-top: 2px; }
+.qr-warning p { margin: 0; font-size: 0.82rem; line-height: 1.5; }
+.qr-container { display: flex; justify-content: center; align-items: center; padding: 1rem 0; min-height: 300px; }
+.qr-image { width: 280px; height: 280px; border-radius: 8px; }
+.qr-sub { color: var(--ion-color-medium); font-size: 0.85rem; margin-top: 0.5rem; }
+.qr-usage { font-size: 0.78rem; color: var(--ion-color-medium); margin-top: 4px; }
+
+/* 画像切り抜き */
+.cropper-container { display: flex; flex-direction: column; align-items: center; height: 100%; }
+.crop-area-wrapper {
+  position: relative; width: 100%; flex: 1;
+  overflow: hidden; background: #000; touch-action: none;
+}
+.crop-source-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.crop-frame {
+  position: absolute; border: 3px solid white;
+  border-radius: 50%; box-shadow: 0 0 0 9999px rgba(0,0,0,0.5);
+  pointer-events: none;
+}
+.crop-hint { font-size: 0.78rem; color: var(--ion-color-medium); padding: 8px; margin: 0; }
+
+/* リスト */
+.avatar-sm {
+  width: 100%; height: 100%; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--ion-color-primary); color: black; font-size: 1.1rem; font-weight: 700;
+}
+.avatar-sm.blocked { background: var(--ion-color-medium); color: white; }
+.empty-list { display: flex; flex-direction: column; align-items: center; padding: 3rem 1rem; gap: 1rem; color: var(--ion-color-medium); font-size: 1.5rem; }
+.empty-list p { font-size: 0.9rem; margin: 0; }
+</style>

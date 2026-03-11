@@ -1,0 +1,101 @@
+{
+  "app": {
+    "name": "Immu(ne)Chat"
+  },
+  "tabs": {
+    "discovery": "近くの人",
+    "conversations": "メッセージ",
+    "profile": "プロフィール",
+    "settings": "設定"
+  },
+  "discovery": {
+    "title": "近くのユーザー",
+    "subtitle_online": "Nostr経由で検索中 ({range}km)",
+    "subtitle_offline": "BLE で検索中",
+    "no_peers": "近くにユーザーが見つかりません",
+    "distance_m": "{dist}m付近",
+    "distance_km": "{dist}km付近",
+    "follow": "フォロー",
+    "unfollow": "フォロー解除",
+    "message": "メッセージを送る",
+    "block": "ブロック",
+    "transport_ble": "Bluetooth",
+    "transport_nostr": "インターネット"
+  },
+  "conversations": {
+    "title": "メッセージ",
+    "empty": "まだ会話がありません",
+    "new": "新しいメッセージ",
+    "search": "検索..."
+  },
+  "chat": {
+    "placeholder": "メッセージを入力...",
+    "send": "送信",
+    "attach_file": "ファイルを添付",
+    "attach_image": "画像を添付",
+    "export": "会話をエクスポート",
+    "export_md": "Markdownで保存",
+    "export_html": "HTMLで保存",
+    "status_sending": "送信中...",
+    "status_sent": "送信済み",
+    "status_delivered": "既読",
+    "status_failed": "送信失敗",
+    "transport_nostr": "Nostr経由",
+    "transport_ble": "Bluetooth経由",
+    "transport_wifidirect": "WiFi Direct経由"
+  },
+  "profile": {
+    "title": "プロフィール",
+    "handle": "ハンドルネーム",
+    "display_name": "表示名",
+    "edit": "編集",
+    "save": "保存",
+    "public_key": "公開鍵 (内部ID)",
+    "copy_key": "コピー",
+    "export_account": "アカウントをエクスポート",
+    "import_account": "アカウントをインポート",
+    "qr_show": "QRコードを表示",
+    "qr_scan": "QRコードをスキャン",
+    "danger_zone": "危険な操作",
+    "delete_account": "アカウントを削除",
+    "delete_confirm": "本当に削除しますか？この操作は取り消せません。",
+    "followers": "フォロワー",
+    "following": "フォロー中",
+    "blocked": "ブロック中"
+  },
+  "settings": {
+    "title": "設定",
+    "language": "言語",
+    "dark_mode": "ダークモード",
+    "nostr_relays": "Nostrリレー",
+    "discovery_range": "探索距離 ({range}km)",
+    "tor": "Torネットワーク",
+    "tor_enabled": "Tor経由で通信",
+    "tor_host": "SOCKSホスト",
+    "tor_port": "SOCKSポート",
+    "notifications": "通知",
+    "log_retention": "ログ保持期間 ({days}日)",
+    "about": "このアプリについて",
+    "version": "バージョン {version}",
+    "license": "ライセンス"
+  },
+  "onboarding": {
+    "title": "Immu(ne)Chatへようこそ",
+    "subtitle": "アカウントを作成するか、既存のアカウントをインポートしてください",
+    "create": "新しいアカウントを作成",
+    "import": "アカウントをインポート",
+    "import_key": "シードフレーズまたは秘密鍵を入力",
+    "handle_placeholder": "ハンドルネームを入力",
+    "start": "はじめる"
+  },
+  "common": {
+    "cancel": "キャンセル",
+    "ok": "OK",
+    "close": "閉じる",
+    "error": "エラーが発生しました",
+    "copied": "コピーしました",
+    "loading": "読み込み中...",
+    "offline": "オフライン",
+    "online": "オンライン"
+  }
+}

@@ -1,0 +1,117 @@
+-- Merging decision tree log ---
+manifest
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:2:1-50:12
+INJECTED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:2:1-50:12
+	package
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:3:5-38
+		INJECTED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml
+	xmlns:android
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:2:11-69
+uses-permission#android.permission.BLUETOOTH
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:6:5-7:38
+	android:maxSdkVersion
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:7:9-35
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:6:22-65
+uses-permission#android.permission.BLUETOOTH_ADMIN
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:8:5-9:38
+	android:maxSdkVersion
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:9:9-35
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:8:22-71
+uses-permission#android.permission.BLUETOOTH_ADVERTISE
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:12:5-78
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:12:22-75
+uses-permission#android.permission.BLUETOOTH_CONNECT
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:13:5-76
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:13:22-73
+uses-permission#android.permission.BLUETOOTH_SCAN
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:14:5-15:58
+	android:usesPermissionFlags
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:15:9-55
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:14:22-70
+uses-permission#android.permission.ACCESS_FINE_LOCATION
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:18:5-79
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:18:22-76
+uses-permission#android.permission.ACCESS_COARSE_LOCATION
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:19:5-81
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:19:22-78
+uses-feature#android.hardware.bluetooth_le
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:22:5-90
+	android:required
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:22:64-87
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:22:19-63
+uses-permission#android.permission.ACCESS_WIFI_STATE
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:25:5-76
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:25:22-73
+uses-permission#android.permission.CHANGE_WIFI_STATE
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:26:5-76
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:26:22-73
+uses-permission#android.permission.CHANGE_NETWORK_STATE
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:27:5-79
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:27:22-76
+uses-permission#android.permission.INTERNET
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:28:5-67
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:28:22-64
+uses-permission#android.permission.NEARBY_WIFI_DEVICES
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:30:5-31:58
+	android:usesPermissionFlags
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:31:9-55
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:30:22-75
+uses-feature#android.hardware.wifi
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:33:5-83
+	android:required
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:33:56-80
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:33:19-55
+uses-permission#android.permission.FOREGROUND_SERVICE
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:36:5-77
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:36:22-74
+uses-permission#android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:37:5-94
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:37:22-91
+uses-permission#android.permission.RECEIVE_BOOT_COMPLETED
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:38:5-81
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:38:22-78
+uses-permission#android.permission.POST_NOTIFICATIONS
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:39:5-77
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:39:22-74
+uses-permission#android.permission.WAKE_LOCK
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:40:5-68
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:40:22-65
+application
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:42:5-48:19
+service#chat.immunechat.blemesh.BleMeshForegroundService
+ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:43:9-47:44
+	android:exported
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:46:13-37
+	android:stopWithTask
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:47:13-41
+	android:foregroundServiceType
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:45:13-60
+	android:name
+		ADDED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:44:13-53
+uses-sdk
+INJECTED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml
+INJECTED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml
+	android:targetSdkVersion
+		INJECTED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml

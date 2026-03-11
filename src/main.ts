@@ -1,43 +1,52 @@
+// ─── Buffer polyfill ───
+import { Buffer } from 'buffer'
+;(globalThis as any).Buffer = Buffer
+// ────────────────────────
+
 import { createApp } from 'vue'
+import { IonicVue } from '@ionic/vue'
+import { createPinia } from 'pinia'
+import { createI18n } from 'vue-i18n'
 import App from './App.vue'
-import router from './router';
+import router from './router'
 
-import { IonicVue } from '@ionic/vue';
+/* Ionic CSS */
+import '@ionic/vue/css/core.css'
+import '@ionic/vue/css/normalize.css'
+import '@ionic/vue/css/structure.css'
+import '@ionic/vue/css/typography.css'
+import '@ionic/vue/css/padding.css'
+import '@ionic/vue/css/float-elements.css'
+import '@ionic/vue/css/text-alignment.css'
+import '@ionic/vue/css/text-transformation.css'
+import '@ionic/vue/css/flex-utils.css'
+import '@ionic/vue/css/display.css'
+import '@ionic/vue/css/palettes/dark.class.css'
 
-/* Core CSS required for Ionic components to work properly */
-import '@ionic/vue/css/core.css';
+/* アプリ固有スタイル */
+import './assets/theme/variables.css'
 
-/* Basic CSS for apps built with Ionic */
-import '@ionic/vue/css/normalize.css';
-import '@ionic/vue/css/structure.css';
-import '@ionic/vue/css/typography.css';
+/* i18n ロケール */
+import ja from './locales/ja.json'
+import en from './locales/en.json'
 
-/* Optional CSS utils that can be commented out */
-import '@ionic/vue/css/padding.css';
-import '@ionic/vue/css/float-elements.css';
-import '@ionic/vue/css/text-alignment.css';
-import '@ionic/vue/css/text-transformation.css';
-import '@ionic/vue/css/flex-utils.css';
-import '@ionic/vue/css/display.css';
+const deviceLocale = navigator.language.startsWith('ja') ? 'ja' : 'en'
 
-/**
- * Ionic Dark Mode
- * -----------------------------------------------------
- * For more info, please see:
- * https://ionicframework.com/docs/theming/dark-mode
- */
+export const i18n = createI18n({
+  legacy: false,
+  locale: deviceLocale,
+  fallbackLocale: 'en',
+  messages: { ja, en },
+})
 
-/* @import '@ionic/vue/css/palettes/dark.always.css'; */
-/* @import '@ionic/vue/css/palettes/dark.class.css'; */
-import '@ionic/vue/css/palettes/dark.system.css';
-
-/* Theme variables */
-import './theme/variables.css';
+const pinia = createPinia()
 
 const app = createApp(App)
-  .use(IonicVue)
-  .use(router);
+  .use(IonicVue, { mode: 'md' })
+  .use(router)
+  .use(pinia)
+  .use(i18n)
 
 router.isReady().then(() => {
-  app.mount('#app');
-});
+  app.mount('#app')
+})

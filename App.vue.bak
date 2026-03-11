@@ -1,0 +1,57 @@
+<template>
+  <ion-app>
+    <ion-router-outlet />
+  </ion-app>
+</template>
+
+<script setup lang="ts">
+import { IonApp, IonRouterOutlet } from '@ionic/vue'
+import { onMounted } from 'vue'
+import { useRouter } from 'vue-router'
+import { useAccountStore } from '@/stores/account'
+import { useSettingsStore } from '@/stores/settings'
+import { useConversationsStore } from '@/stores/conversations'
+import { nostrService } from '@/services/nostrService'
+
+const router = useRouter()
+const accountStore = useAccountStore()
+const settingsStore = useSettingsStore()
+const conversationsStore = useConversationsStore()
+
+onMounted(async () => {
+  // 設定・会話データを読み込む
+  await settingsStore.load()
+  await conversationsStore.load()
+
+  // アカウントの存在チェック
+  const hasAccount = await accountStore.loadAccount()
+
+  if (hasAccount && accountStore.account) {
+    // Nostrサービスを設定
+    nostrService.setRelays(settingsStore.settings.nostrRelays)
+
+    // DMのsubscription開始
+    nostrService.subscribeDMs(
+      Math.floor((Date.now() - 7 * 24 * 60 * 60 * 1000) / 1000), // 7日前から
+      async (event, plaintext) => {
+        const conv = conversationsStore.getOrCreateConversation(event.pubkey)
+        await conversationsStore.addMessage(conv.id, {
+          id: event.id,
+          conversationId: conv.id,
+          senderPublicKey: event.pubkey,
+          content: plaintext,
+          attachments: [],
+          read: false,
+          status: 'delivered',
+          transport: 'nostr',
+          createdAt: event.created_at * 1000,
+        })
+      },
+    )
+
+    router.replace('/tabs/discovery')
+  } else {
+    router.replace('/onboarding')
+  }
+})
+</script>

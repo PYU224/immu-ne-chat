@@ -1,0 +1,195 @@
+<template>
+  <ion-page>
+    <ion-header>
+      <ion-toolbar>
+        <ion-buttons slot="start">
+          <ion-back-button />
+        </ion-buttons>
+        <ion-title>{{ peerProfile?.displayName ?? shortKey }}</ion-title>
+      </ion-toolbar>
+    </ion-header>
+
+    <ion-content v-if="peerProfile">
+      <!-- アバター -->
+      <div class="avatar-area">
+        <div class="avatar-wrapper">
+          <img v-if="peerProfile.avatarUri" :src="peerProfile.avatarUri" class="avatar-img" />
+          <div v-else class="avatar-placeholder large">
+            {{ peerProfile.displayName.charAt(0).toUpperCase() }}
+          </div>
+        </div>
+        <h2 class="display-name">{{ peerProfile.displayName }}</h2>
+        <p class="handle">@{{ peerProfile.handle }}</p>
+
+        <!-- 距離バッジ -->
+        <ion-chip v-if="peerProfile.rssi" color="warning" size="small">
+          <ion-icon :icon="bluetoothOutline" />
+          <ion-label>{{ formatDistance(rssiToDistance(peerProfile.rssi)) }}</ion-label>
+        </ion-chip>
+      </div>
+
+      <!-- アクションボタン -->
+      <div class="action-buttons ion-padding">
+        <ion-button expand="block" @click="sendMessage">
+          <ion-icon :icon="chatbubbleOutline" slot="start" />
+          {{ t('discovery.message') }}
+        </ion-button>
+
+        <ion-button
+          expand="block"
+          :fill="isFollowing ? 'outline' : 'solid'"
+          :color="isFollowing ? 'medium' : 'secondary'"
+          @click="toggleFollow"
+        >
+          {{ isFollowing ? t('discovery.unfollow') : t('discovery.follow') }}
+        </ion-button>
+
+        <ion-button
+          expand="block"
+          fill="outline"
+          color="danger"
+          @click="toggleBlock"
+        >
+          {{ isBlocked ? 'ブロック解除' : t('discovery.block') }}
+        </ion-button>
+      </div>
+
+      <!-- 公開鍵 -->
+      <ion-list>
+        <ion-item>
+          <ion-label class="key-text">{{ props.publicKey }}</ion-label>
+          <ion-button fill="clear" slot="end" @click="copyKey">
+            <ion-icon :icon="copyOutline" />
+          </ion-button>
+        </ion-item>
+      </ion-list>
+    </ion-content>
+
+    <ion-content v-else class="ion-padding">
+      <ion-spinner />
+    </ion-content>
+  </ion-page>
+</template>
+
+<script setup lang="ts">
+import {
+  IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonButtons,
+  IonBackButton, IonButton, IonChip, IonIcon, IonLabel, IonList, IonItem,
+  IonSpinner,
+} from '@ionic/vue'
+import { chatbubbleOutline, bluetoothOutline, copyOutline } from 'ionicons/icons'
+import { ref, computed, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRouter } from 'vue-router'
+import { useConversationsStore } from '@/stores/conversations'
+import { nostrService } from '@/services/nostrService'
+import type { PeerProfile } from '@/types'
+
+const props = defineProps<{ publicKey: string }>()
+const { t } = useI18n()
+const router = useRouter()
+const conversationsStore = useConversationsStore()
+
+const peerProfile = ref<PeerProfile | null>(null)
+const shortKey = computed(() => props.publicKey.slice(0, 12) + '...')
+const isFollowing = computed(() => conversationsStore.followList.has(props.publicKey))
+const isBlocked = computed(() => conversationsStore.blockList.has(props.publicKey))
+
+function rssiToDistance(rssi: number): number {
+  const txPower = -59
+  const ratio = rssi * 1.0 / txPower
+  if (ratio < 1.0) return Math.pow(ratio, 10)
+  return 0.89976 * Math.pow(ratio, 7.7095) + 0.111
+}
+
+function formatDistance(m: number): string {
+  if (m < 1000) return `${Math.round(m)}m`
+  return `${(m / 1000).toFixed(1)}km`
+}
+
+function sendMessage() {
+  router.push(`/chat/${props.publicKey}`)
+}
+
+async function toggleFollow() {
+  if (isFollowing.value) {
+    await conversationsStore.unfollow(props.publicKey)
+  } else {
+    await conversationsStore.follow(props.publicKey)
+  }
+}
+
+async function toggleBlock() {
+  if (isBlocked.value) {
+    await conversationsStore.unblock(props.publicKey)
+  } else {
+    await conversationsStore.block(props.publicKey)
+  }
+}
+
+async function copyKey() {
+  // TODO: Clipboard
+}
+
+onMounted(async () => {
+  peerProfile.value = conversationsStore.contacts.get(props.publicKey) ?? null
+  if (!peerProfile.value) {
+    peerProfile.value = await nostrService.fetchProfile(props.publicKey)
+    if (peerProfile.value) {
+      await conversationsStore.saveContact(peerProfile.value)
+    }
+  }
+})
+</script>
+
+<style scoped>
+.avatar-area {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2rem 0 1rem;
+  gap: 0.5rem;
+}
+.avatar-wrapper {
+  width: 96px;
+  height: 96px;
+}
+.avatar-img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.avatar-placeholder.large {
+  width: 96px;
+  height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ion-color-secondary);
+  color: white;
+  font-size: 2.5rem;
+  font-weight: 700;
+  border-radius: 50%;
+}
+.display-name {
+  margin: 0;
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+.handle {
+  margin: 0;
+  color: var(--ion-color-medium);
+}
+.action-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.key-text {
+  font-size: 0.7rem;
+  font-family: monospace;
+  word-break: break-all;
+  color: var(--ion-color-medium);
+}
+</style>

@@ -1,0 +1,149 @@
+<template>
+  <ion-page>
+    <ion-header>
+      <ion-toolbar>
+        <ion-title>{{ t('conversations.title') }}</ion-title>
+      </ion-toolbar>
+      <ion-toolbar>
+        <ion-searchbar
+          v-model="searchQuery"
+          :placeholder="t('conversations.search')"
+          animated
+        />
+      </ion-toolbar>
+    </ion-header>
+
+    <ion-content :fullscreen="true">
+      <ion-list v-if="filteredConversations.length > 0">
+        <ion-item-sliding
+          v-for="conv in filteredConversations"
+          :key="conv.id"
+        >
+          <ion-item button @click="openChat(conv.peerPublicKey ?? conv.peerPubkey)">
+            <ion-avatar slot="start">
+              <img
+                v-if="conv.peerProfile?.avatarUri"
+                :src="conv.peerProfile.avatarUri"
+              />
+              <div v-else class="avatar-placeholder">
+                {{ (conv.peerProfile?.displayName ?? '?').charAt(0).toUpperCase() }}
+              </div>
+            </ion-avatar>
+
+            <ion-label>
+              <h2>{{ conv.peerProfile?.displayName ?? (conv.peerPublicKey ?? conv.peerPubkey).slice(0, 12) + '...' }}</h2>
+              <p class="last-message">{{ conv.lastMessage?.content ?? '' }}</p>
+            </ion-label>
+
+            <div slot="end" class="meta-col">
+              <span class="time-text">{{ formatTime(conv.updatedAt) }}</span>
+              <ion-badge v-if="conv.unreadCount > 0" color="primary">
+                {{ conv.unreadCount }}
+              </ion-badge>
+            </div>
+          </ion-item>
+
+          <!-- スワイプ削除 -->
+          <ion-item-options side="end">
+            <ion-item-option color="danger" @click="deleteConversation(conv.id)">
+              <ion-icon :icon="trashOutline" slot="icon-only" />
+            </ion-item-option>
+          </ion-item-options>
+        </ion-item-sliding>
+      </ion-list>
+
+      <div v-else class="empty-state">
+        <ion-icon :icon="chatbubblesOutline" class="empty-icon" />
+        <p>{{ t('conversations.empty') }}</p>
+      </div>
+    </ion-content>
+  </ion-page>
+</template>
+
+<script setup lang="ts">
+import {
+  IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonList,
+  IonItem, IonItemSliding, IonItemOptions, IonItemOption,
+  IonLabel, IonAvatar, IonBadge, IonSearchbar, IonIcon,
+} from '@ionic/vue'
+import { chatbubblesOutline, trashOutline } from 'ionicons/icons'
+import { ref, computed } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRouter } from 'vue-router'
+import { useConversationsStore } from '@/stores/conversations'
+
+const { t } = useI18n()
+const router = useRouter()
+const conversationsStore = useConversationsStore()
+
+const searchQuery = ref('')
+
+const filteredConversations = computed(() => {
+  const all = conversationsStore.getConversationsSorted()
+  if (!searchQuery.value) return all
+  const q = searchQuery.value.toLowerCase()
+  return all.filter((c) =>
+    c.peerProfile?.displayName.toLowerCase().includes(q) ||
+    c.peerProfile?.handle.toLowerCase().includes(q) ||
+    (c.peerPublicKey ?? c.peerPubkey ?? '').includes(q)
+  )
+})
+
+function openChat(publicKey: string | undefined) {
+  if (!publicKey || publicKey === 'undefined' || publicKey.length < 8) return
+  router.push(`/chat/${publicKey}`)
+}
+
+function formatTime(ts: number): string {
+  const d = new Date(ts)
+  const now = new Date()
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  }
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+}
+
+async function deleteConversation(id: string) {
+  await conversationsStore.deleteConversation(id)
+}
+</script>
+
+<style scoped>
+.avatar-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ion-color-secondary);
+  color: white;
+  font-weight: 700;
+  border-radius: 50%;
+}
+.last-message {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 200px;
+  color: var(--ion-color-medium);
+}
+.meta-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.time-text {
+  font-size: 11px;
+  color: var(--ion-color-medium);
+}
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 4rem 2rem;
+  gap: 1rem;
+  color: var(--ion-color-medium);
+}
+.empty-icon { font-size: 4rem; opacity: 0.4; }
+</style>

@@ -1,9 +1,15 @@
-import type { CapacitorConfig } from '@capacitor/cli';
+import type { CapacitorConfig } from '@capacitor/cli'
 
 const config: CapacitorConfig = {
-  appId: 'io.ionic.starter',
-  appName: 'Immu(ne)Chat',
-  webDir: 'dist'
-};
+  appId: 'chat.immunechat.app',
+  appName: 'ImmuneChat',
+  webDir: 'dist',
+  plugins: {
+    Keyboard: {
+      resize: 'ionic',
+      resizeOnFullScreen: true,
+    },
+  },
+}
 
-export default config;
+export default config

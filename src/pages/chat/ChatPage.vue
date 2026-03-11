@@ -1,0 +1,764 @@
+<template>
+  <ion-page>
+    <ion-header>
+      <ion-toolbar>
+        <ion-buttons slot="start">
+          <ion-back-button default-href="/tabs/conversations" />
+        </ion-buttons>
+        <ion-title @click="openPeerProfile">
+          <div class="peer-title">
+            <ion-avatar class="small-avatar">
+              <img v-if="peerProfile?.avatarUri" :src="peerProfile.avatarUri" />
+              <div v-else class="avatar-placeholder">
+                {{ (peerProfile?.displayName ?? '?').charAt(0).toUpperCase() }}
+              </div>
+            </ion-avatar>
+            <div>
+              <div class="peer-name">{{ peerProfile?.displayName ?? shortKey }}</div>
+              <div class="peer-handle">@{{ peerProfile?.handle ?? '' }}</div>
+            </div>
+          </div>
+        </ion-title>
+        <ion-buttons slot="end">
+          <ion-button @click="showExportMenu = true" color="dark">
+            <ion-icon :icon="downloadOutline" />
+          </ion-button>
+        </ion-buttons>
+      </ion-toolbar>
+
+      <!-- トランスポート表示 -->
+      <div class="transport-bar">
+        <ion-chip v-if="isWdConnected" color="success" size="small">
+          <ion-icon :icon="wifiOutline" />
+          <ion-label>WiFi Direct</ion-label>
+        </ion-chip>
+        <ion-chip v-else :color="transportColor" size="small">
+          <ion-icon :icon="transportIcon" />
+          <ion-label>{{ transportLabel }}</ion-label>
+        </ion-chip>
+        <ion-chip v-if="isBleAvailable && !isWdConnected" color="warning" size="small" style="margin-left:4px">
+          <ion-icon :icon="bluetoothOutline" />
+          <ion-label>BLE優先送信</ion-label>
+        </ion-chip>
+        <ion-chip v-if="isWdConnected" color="success" outline size="small" style="margin-left:4px">
+          <ion-label>高速モード</ion-label>
+        </ion-chip>
+      </div>
+    </ion-header>
+
+    <ion-content ref="contentRef" :scroll-events="true" :keyboard-scroll="true" @ionScroll="onScroll">
+      <!-- 新着メッセージバッジ -->
+      <div
+        v-if="hasNewMessages"
+        class="new-msg-badge"
+        @click="scrollToBottom(); hasNewMessages = false"
+      >↓ 新着メッセージ</div>
+
+      <div class="messages-container">
+        <div
+          v-for="msg in displayMessages"
+          :key="msg.id"
+          :class="['msg-row', isMyMessage(msg) ? 'me' : 'peer']"
+        >
+          <!-- peer側アイコン -->
+          <div v-if="!isMyMessage(msg)" class="peer-avatar">
+            <img v-if="peerProfile?.avatarUri" :src="peerProfile.avatarUri" />
+            <div v-else class="peer-avatar-placeholder">
+              {{ (peerProfile?.displayName ?? '?').charAt(0).toUpperCase() }}
+            </div>
+          </div>
+
+          <div class="bubble-col">
+            <!-- 相手名（peerのみ） -->
+            <div v-if="!isMyMessage(msg)" class="peer-name-label">
+              {{ peerProfile?.displayName ?? shortKey }}
+            </div>
+
+            <div :class="['message-bubble', isMyMessage(msg) ? 'me' : 'peer', msg.status === 'retracted' ? 'retracted' : '']"
+              @contextmenu.prevent="isMyMessage(msg) && msg.status !== 'retracted' ? onLongPress(msg) : null"
+              @touchstart="isMyMessage(msg) && msg.status !== 'retracted' ? startLongPress(msg, $event) : null"
+              @touchend="cancelLongPress"
+              @touchmove="cancelLongPress"
+            >
+              <!-- Markdownレンダリング -->
+              <div class="message-content" v-html="renderMarkdown(msg.content)" />
+
+              <!-- 添付ファイル -->
+              <div v-if="(msg.attachments?.length ?? 0) > 0" class="attachments">
+                <div v-for="att in msg.attachments" :key="att.id" class="attachment-item">
+                  <img v-if="att.mimeType.startsWith('image/')" :src="att.uri ?? att.localPath"
+                    class="image-preview" @click="viewImage(att.uri ?? att.localPath)" />
+                  <video v-else-if="att.mimeType.startsWith('video/')" :src="att.uri ?? att.localPath"
+                    controls class="video-preview" />
+                  <div v-else class="file-chip">
+                    <ion-icon :icon="documentOutline" />
+                    <span>{{ att.name }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- メッセージメタ -->
+              <div class="message-meta">
+                <span class="message-time">{{ formatTime(msg.createdAt) }}</span>
+                <span v-if="isMyMessage(msg)" class="message-status">{{ statusLabel(msg.status) }}</span>
+              </div>
+              <!-- 保留中メッセージの再送ボタン -->
+              <span
+                v-if="isMyMessage(msg) && msg.status === 'pending'"
+                class="retry-btn"
+                @click="retryMessage(msg)"
+              >⟳ 再送</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </ion-content>
+
+    <!-- 入力エリア -->
+    <ion-footer>
+      <ion-toolbar class="input-toolbar">
+        <div class="input-row">
+          <ion-button fill="clear" class="attach-btn" @click="attachFile">
+            <ion-icon :icon="attachOutline" slot="icon-only" />
+          </ion-button>
+
+          <ion-textarea
+            v-model="inputText"
+            :placeholder="t('chat.placeholder')"
+            :rows="1"
+            auto-grow
+            class="message-input"
+            @keydown.enter.exact.prevent="sendMessage"
+          />
+
+          <ion-button
+            class="send-btn"
+            :fill="inputText.trim() ? 'solid' : 'clear'"
+            :color="inputText.trim() ? 'primary' : 'medium'"
+            :disabled="!inputText.trim()"
+            @click="sendMessage"
+          >
+            <ion-icon :icon="sendOutline" slot="icon-only" />
+          </ion-button>
+        </div>
+      </ion-toolbar>
+    </ion-footer>
+
+    <!-- エクスポートメニュー -->
+    <ion-action-sheet
+      :is-open="showExportMenu"
+      :header="t('chat.export')" css-class="export-action-sheet"
+      :buttons="exportButtons"
+      @didDismiss="showExportMenu = false"
+    />
+  </ion-page>
+</template>
+
+<script setup lang="ts">
+import {
+  IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonFooter,
+  IonButtons, IonButton, IonBackButton, IonTextarea, IonChip,
+  IonIcon, IonLabel, IonAvatar, IonActionSheet, toastController, actionSheetController, alertController,
+} from '@ionic/vue'
+import {
+  sendOutline, attachOutline, downloadOutline,
+  documentOutline, globeOutline, bluetoothOutline, wifiOutline,
+} from 'ionicons/icons'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRouter, useRoute } from 'vue-router'
+import { marked } from 'marked'
+import { useAccountStore } from '@/stores/account'
+import { useConversationsStore } from '@/stores/conversations'
+import type { Message, MessageTransport } from '@/types'
+import { bleService } from '@/services/bleService'
+import { nostrService } from '@/services/nostrService'
+import { debugLogger } from '@/services/debugLogger'
+import { Filesystem, Directory } from '@capacitor/filesystem'
+import { Share } from '@capacitor/share'
+import { useSettingsStore } from '@/stores/settings'
+
+const props = defineProps<{ publicKey?: string }>()
+const route = useRoute()
+// router props:true が動作しない場合のフォールバック
+const peerPubkey = computed<string>(() => props.publicKey || (route.params.pubkey as string) || '')
+const { t } = useI18n()
+const router = useRouter()
+const accountStore = useAccountStore()
+const conversationsStore = useConversationsStore()
+const settingsStore = useSettingsStore()
+const contentRef = ref()
+const inputText = ref('')
+const showExportMenu = ref(false)
+
+const shortKey = computed(() => peerPubkey.value.slice(0, 12) + '...')
+const conversation = computed(() => conversationsStore.getOrCreateConversation(peerPubkey.value))
+const peerProfile = computed(() => conversationsStore.contacts.get(peerPubkey.value) ?? null)
+const displayMessages = computed(() =>
+  conversationsStore.getMessages(conversation.value.id)
+)
+
+// BLEで相手が見えている場合はBLE表示
+const isBleAvailable = computed(() => !!bleService.getDeviceAddressByPubkey(peerPubkey.value))
+const isWdConnected = ref(false)
+
+// WiFi Direct接続状態を定期チェック
+let wdCheckTimer: ReturnType<typeof setInterval> | null = null
+const currentTransport = computed<MessageTransport>(() => isBleAvailable.value ? 'ble' : 'nostr')
+
+const transportColor = computed(() => {
+  const map: Record<string, string> = { nostr: 'primary', ble: 'warning', wifidirect: 'success', 'wifi-direct': 'success' }
+  return map[currentTransport.value] ?? 'medium'
+})
+
+const transportIcon = computed(() => {
+  const map: Record<string, string> = { nostr: globeOutline, ble: bluetoothOutline, wifidirect: wifiOutline, 'wifi-direct': wifiOutline }
+  return map[currentTransport.value] ?? globeOutline
+})
+
+const transportLabel = computed(() => t(`chat.transport_${currentTransport.value}`))
+
+function isMyMessage(msg: Message): boolean {
+  return (msg.senderPublicKey ?? msg.senderPubkey) === accountStore.account?.publicKey ||
+    (msg.senderPublicKey ?? msg.senderPubkey) === ''
+}
+
+function renderMarkdown(content: string): string {
+  if (content.startsWith('__IMG__')) {
+    try {
+      const att = JSON.parse(content.slice(7))
+      return `<img src="${att.uri}" style="max-width:100%;border-radius:8px;display:block" /><div style="font-size:11px;color:#888;margin-top:2px">${att.name}</div>`
+    } catch { return content }
+  }
+  if (content.startsWith('__FILE__')) {
+    try {
+      const att = JSON.parse(content.slice(8))
+      return `<div style="display:flex;align-items:center;gap:6px;padding:4px 6px;background:rgba(0,0,0,0.06);border-radius:8px">📎 ${att.name} <span style="font-size:10px;color:#888">${(att.size/1024).toFixed(0)}KB</span></div>`
+    } catch { return content }
+  }
+  try {
+    return marked.parse(content) as string
+  } catch {
+    return content
+  }
+}
+
+// 長押し取り消し
+let longPressTimer: ReturnType<typeof setTimeout> | null = null
+function startLongPress(msg: Message, e: TouchEvent) {
+  longPressTimer = setTimeout(() => onLongPress(msg), 600)
+}
+function cancelLongPress() {
+  if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null }
+}
+async function onLongPress(msg: Message) {
+  if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null }
+  const retractHours = settingsStore.settings.messageRetractHours ?? 1
+  const age = Date.now() - msg.createdAt
+  const ageMin = Math.floor(age / 60000)
+  if (age > retractHours * 3600000) {
+    ;(await toastController.create({
+      message: `取り消し期限切れです（${retractHours}時間以内のみ可）`,
+      duration: 2500, color: 'warning', position: 'top',
+    })).present()
+    return
+  }
+  const sheet = await actionSheetController.create({
+    header: 'メッセージの操作',
+    buttons: [
+      {
+        text: 'メッセージを取り消す',
+        role: 'destructive',
+        handler: async () => {
+          const ok = await conversationsStore.unsendMessage(conversation.value.id, msg.id)
+          if (!ok) {
+            ;(await toastController.create({ message: '取り消しできませんでした', duration: 2000, color: 'danger', position: 'top' })).present()
+          }
+        }
+      },
+      { text: 'キャンセル', role: 'cancel' }
+    ]
+  })
+  await sheet.present()
+}
+
+function formatTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function statusLabel(status: string): string {
+  const map: Record<string, string> = {
+    sending: '送信中...', sent: '送信済み', delivered: '受信済み',
+    failed: '送信失敗', pending: '⏳ 保留中(24h)'
+  }
+  return map[status] ?? status
+}
+
+async function sendMessage() {
+  const text = inputText.value.trim()
+  if (!text) return
+  inputText.value = ''
+  await conversationsStore.sendMessage(peerPubkey.value, text)
+  await nextTick()
+  scrollToBottom()
+}
+
+async function retryMessage(msg: any) {
+  if (!msg || msg.status !== 'pending') return
+  await conversationsStore.flushPendingQueue(peerPubkey.value)
+  const msgs = conversationsStore.getMessages(conversation.value.id)
+  const target = msgs.find((m: any) => m.id === msg.id)
+  if (target && target.status === 'pending') {
+    await conversationsStore.sendMessage(peerPubkey.value, target.content)
+  }
+}
+
+function scrollToBottom(smooth = true) {
+  nextTick(() => {
+    contentRef.value?.$el?.scrollToBottom(smooth ? 200 : 0)
+  })
+}
+
+async function attachFile() {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*,video/*,audio/*,.pdf,.txt,.md'
+  input.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0'
+  document.body.appendChild(input)
+
+  await new Promise<void>((resolve) => {
+    input.onchange = async (e: Event) => {
+      try {
+        const file = (e.target as HTMLInputElement).files?.[0]
+        if (!file) return
+        const MAX = 5 * 1024 * 1024
+        if (file.size > MAX) {
+          ;(await toastController.create({
+            message: `ファイルが大きすぎます（最大5MB）: ${(file.size/1024/1024).toFixed(1)}MB`,
+            duration: 3000, color: 'warning', position: 'top',
+          })).present()
+          return
+        }
+        const isImage = file.type.startsWith('image/')
+        const reader = new FileReader()
+        reader.onload = async () => {
+          let dataUrl = reader.result as string
+          // ── 画像圧縮（Nostrリレー上限対策: 最大50KB） ──
+          if (isImage) {
+            dataUrl = await compressImage(dataUrl, 600, 0.65)
+          }
+          const compressedSize = Math.round(dataUrl.length * 0.75) // base64→bytes概算
+          if (isImage && compressedSize > 100 * 1024) {
+            ;(await toastController.create({
+              message: `画像が大きすぎます (${Math.round(compressedSize/1024)}KB)。より小さい画像を選択してください。`,
+              duration: 4000, color: 'warning', position: 'top',
+            })).present()
+            return
+          }
+          const prefix = isImage ? '__IMG__' : '__FILE__'
+          const att = JSON.stringify({
+            id: `att_${Date.now()}`,
+            name: file.name,
+            mimeType: isImage ? 'image/jpeg' : file.type,
+            uri: isImage ? dataUrl : '',
+            size: compressedSize,
+          })
+          await conversationsStore.sendMessage(peerPubkey.value, prefix + att)
+          await nextTick()
+          scrollToBottom()
+        }
+        reader.onerror = async () => {
+          ;(await toastController.create({
+            message: 'ファイル読み込みに失敗しました',
+            duration: 3000, color: 'danger', position: 'top',
+          })).present()
+        }
+        reader.readAsDataURL(file)
+      } catch (err: any) {
+        ;(await toastController.create({
+          message: `添付失敗: ${err?.message ?? '不明なエラー'}`,
+          duration: 3000, color: 'danger', position: 'top',
+        })).present()
+      } finally {
+        resolve()
+      }
+    }
+    input.oncancel = () => resolve()
+    input.click()
+  })
+  document.body.removeChild(input)
+}
+
+function viewImage(uri: string) {
+  // TODO: フルスクリーン表示
+}
+
+function openPeerProfile() {
+  router.push(`/profile/${peerPubkey.value}`)
+}
+
+const exportButtons = [
+  {
+    text: 'Markdown (.md) — 共有',
+    handler: () => exportAs('markdown', 'share'),
+  },
+  {
+    text: 'HTML (.html) — 共有',
+    handler: () => exportAs('html', 'share'),
+  },
+  {
+    text: 'Markdown — ダウンロード',
+    handler: () => exportAs('markdown', 'download'),
+  },
+  {
+    text: 'HTML — ダウンロード',
+    handler: () => exportAs('html', 'download'),
+  },
+  {
+    text: t('common.cancel'),
+    role: 'cancel',
+  },
+]
+
+// ── 画像圧縮: canvasでリサイズ+JPEG変換 ──
+function compressImage(dataUrl: string, maxPx: number, quality: number): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => {
+      let w = img.width, h = img.height
+      if (w > maxPx || h > maxPx) {
+        if (w > h) { h = Math.round(h * maxPx / w); w = maxPx }
+        else { w = Math.round(w * maxPx / h); h = maxPx }
+      }
+      const canvas = document.createElement('canvas')
+      canvas.width = w; canvas.height = h
+      const ctx = canvas.getContext('2d')!
+      ctx.drawImage(img, 0, 0, w, h)
+      resolve(canvas.toDataURL('image/jpeg', quality))
+    }
+    img.onerror = () => resolve(dataUrl) // 失敗したら元のまま
+    img.src = dataUrl
+  })
+}
+
+async function exportAs(format: 'markdown' | 'html', dest: 'share' | 'download' = 'share') {
+  try {
+    const content = await conversationsStore.exportConversation(conversation.value.id, format)
+    const ext = format === 'markdown' ? 'md' : 'html'
+    const peerName = (peerProfile.value?.handle ?? peerPubkey.value.slice(0, 8)).replace(/[^a-zA-Z0-9_-]/g, '_')
+    const filename = `immunechat_${peerName}_${new Date().toISOString().slice(0,10)}.${ext}`
+
+    if (dest === 'share') {
+      try {
+        const { Filesystem, Directory } = await import('@capacitor/filesystem')
+        const { Share } = await import('@capacitor/share')
+        await Filesystem.writeFile({ path: filename, data: content, directory: Directory.Cache, encoding: 'utf8' as any })
+        const { uri } = await Filesystem.getUri({ directory: Directory.Cache, path: filename })
+        await Share.share({ title: filename, url: uri, dialogTitle: '会話をエクスポート' })
+        ;(await toastController.create({
+          message: `共有: ${filename}`,
+          duration: 2000, color: 'success', position: 'top',
+        })).present()
+      } catch {
+        _downloadExport(content, filename)
+      }
+    } else {
+      // Androidの場合はDocumentsに保存してパス表示
+      try {
+        const { Filesystem, Directory } = await import('@capacitor/filesystem')
+        await Filesystem.mkdir({ path: 'ImmuneChat', directory: Directory.Documents, recursive: true }).catch(() => {})
+        await Filesystem.writeFile({ path: `ImmuneChat/${filename}`, data: content, directory: Directory.Documents, encoding: 'utf8' as any })
+        const { uri } = await Filesystem.getUri({ directory: Directory.Documents, path: `ImmuneChat/${filename}` })
+        ;(await toastController.create({
+          message: `保存完了: ダウンロード/ImmuneChat/${filename}`,
+          duration: 4000, color: 'success', position: 'top',
+        })).present()
+      } catch {
+        // フォールバック: WebViewダウンロード
+        _downloadExport(content, filename)
+        ;(await toastController.create({
+          message: `エクスポート: ${filename}`,
+          duration: 2500, color: 'success', position: 'top',
+        })).present()
+      }
+    }
+  } catch (e: any) {
+    ;(await toastController.create({
+      message: `エクスポート失敗: ${e?.message ?? '不明なエラー'}`,
+      duration: 3000, color: 'danger', position: 'top',
+    })).present()
+  }
+}
+
+function _downloadExport(content: string, filename: string) {
+  const mimeType = filename.endsWith('.md') ? 'text/markdown' : 'text/html'
+  const blob = new Blob([content], { type: mimeType })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url; a.download = filename; a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+// 新着メッセージ時: 最下部付近なら自動スクロール、そうでなければ「新着」バッジ表示
+const isNearBottom = ref(true)
+const hasNewMessages = ref(false)
+
+function onScroll(ev: any) {
+  const el = ev.target as HTMLElement
+  const threshold = 120
+  isNearBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < threshold
+  if (isNearBottom.value) hasNewMessages.value = false
+}
+
+watch(displayMessages, (newMsgs, oldMsgs) => {
+  if (!oldMsgs || newMsgs.length <= oldMsgs.length) return
+  const added = newMsgs[newMsgs.length - 1]
+  const isMine = added ? isMyMessage(added) : false
+  if (isMine || isNearBottom.value) {
+    // 自分が送ったか最下部付近にいる場合は自動スクロール
+    nextTick(() => scrollToBottom())
+  } else {
+    hasNewMessages.value = true
+  }
+})
+
+onUnmounted(() => {
+  window.dispatchEvent(new CustomEvent('immunechat:closed', { detail: { pubkey: peerPubkey.value } }))
+  if (wdCheckTimer) clearInterval(wdCheckTimer)
+})
+
+onMounted(async () => {
+  window.dispatchEvent(new CustomEvent('immunechat:opened', { detail: { pubkey: peerPubkey.value } }))
+  // WiFi Direct接続状態を2秒ごとに確認
+  wdCheckTimer = setInterval(async () => {
+    isWdConnected.value = await bleService.isWifiDirectConnected(peerPubkey.value).catch(() => false)
+  }, 2000)
+  await conversationsStore.markAsRead(conversation.value.id)
+  await nextTick()
+  scrollToBottom(false)  // 初回は即座にスクロール
+  isNearBottom.value = true
+
+  // プロフィールが未取得の場合: BLEピア情報 → Nostr の順で補完
+  if (!peerProfile.value || !peerProfile.value.displayName) {
+    // BLEで見えているピアから情報を補完
+    const blePeer = bleService.getPeersSortedByDistance().find(p => p.pubkey === peerPubkey.value)
+    if (blePeer) {
+      await conversationsStore.saveContact({
+        publicKey: peerPubkey.value,
+        handle: blePeer.handle ?? '',
+        displayName: blePeer.displayName ?? peerPubkey.value.slice(0, 12),
+        avatarUri: blePeer.avatar ?? undefined,
+        following: true,
+        blocked: false,
+      })
+      debugLogger.info('APP', `ChatPage: profile from BLE: ${blePeer.displayName}`)
+    }
+    // Nostrからも非同期で取得（アバター更新のため）
+    nostrService.fetchProfile(peerPubkey.value).then(async profile => {
+      if (profile) {
+        // 既存のprofileとマージ（BLEデータを優先しつつアバターをNostrから補完）
+        const current = conversationsStore.contacts.get(peerPubkey.value)
+        await conversationsStore.saveContact({
+          publicKey: peerPubkey.value,
+          handle: current?.handle || profile.handle,
+          displayName: current?.displayName || profile.displayName,
+          avatarUri: profile.avatarUri ?? current?.avatarUri,
+          following: current?.following ?? true,
+          blocked: current?.blocked ?? false,
+        })
+        debugLogger.info('APP', `ChatPage: profile updated from Nostr: ${profile.displayName}`)
+      }
+    })
+  }
+})
+</script>
+
+<style>
+/* エクスポートメニューのタイトルを見やすく */
+.export-action-sheet .action-sheet-title {
+  color: var(--ion-text-color, #000) !important;
+  font-weight: 600;
+  font-size: 1rem;
+  opacity: 1 !important;
+}
+</style>
+<style scoped>
+/* ── ヘッダー ── */
+.peer-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.small-avatar { width: 32px; height: 32px; }
+.peer-name { font-size: 0.95rem; font-weight: 600; }
+.peer-handle { font-size: 0.75rem; color: var(--ion-color-medium); }
+.avatar-placeholder {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--ion-color-secondary);
+  color: white; font-weight: 700; border-radius: 50%;
+}
+
+/* ── トランスポートバー ── */
+.transport-bar {
+  padding: 3px 10px 4px;
+  display: flex;
+  gap: 4px;
+  background: var(--ion-background-color, #fff);
+  border-bottom: 1px solid var(--ion-border-color, #eee);
+  z-index: 10;
+}
+
+/* ── メッセージ一覧 ── */
+.messages-container {
+  padding: 12px 10px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* 行：自分は右端、相手は左端 */
+.msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 82%;
+}
+.msg-row.me {
+  align-self: flex-end;
+  flex-direction: row-reverse;  /* 自分側は逆順（バブルが右） */
+}
+.msg-row.peer {
+  align-self: flex-start;
+}
+
+/* 相手アイコン */
+.peer-avatar {
+  width: 32px; height: 32px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.peer-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.peer-avatar-placeholder {
+  width: 100%; height: 100%;
+  background: var(--ion-color-secondary);
+  color: white; font-size: 0.8rem; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+}
+
+.bubble-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.peer-name-label {
+  font-size: 11px;
+  color: var(--ion-color-medium);
+  padding-left: 4px;
+}
+
+/* ── バブル本体 ── */
+.message-bubble {
+  padding: 8px 12px;
+  border-radius: 16px;
+  word-break: break-word;
+}
+.message-bubble.me {
+  background: #cce8ff;
+  border-bottom-right-radius: 3px;
+  color: #1a1a1a;
+}
+.message-bubble.peer {
+  background: #f0f0f0;
+  border-bottom-left-radius: 3px;
+  color: #1a1a1a;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+}
+.message-content { font-size: 0.95rem; line-height: 1.5; }
+.message-content :deep(p) { margin: 0; }
+.message-content :deep(code) {
+  background: rgba(0,0,0,0.08);
+  padding: 2px 4px; border-radius: 4px; font-size: 0.85em;
+}
+.message-meta {
+  display: flex; gap: 4px;
+  justify-content: flex-end;
+  margin-top: 3px;
+}
+.message-time, .message-status { font-size: 10px; color: #888; }
+.message-status.pending { color: #f59e0b; }  /* 保留中はオレンジ */
+
+/* 添付 */
+.attachments { margin-top: 6px; }
+.attachment-item + .attachment-item { margin-top: 4px; }
+.image-preview { max-width: 100%; border-radius: 8px; cursor: pointer; }
+.video-preview { max-width: 100%; border-radius: 8px; }
+.file-chip {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 9px;
+  background: rgba(0,0,0,0.06); border-radius: 8px; font-size: 0.83rem;
+}
+
+/* ── 取り消し済みメッセージ ── */
+.message-bubble.retry-btn { font-size: 0.72rem; color: var(--ion-color-warning); cursor: pointer; margin-left: 4px; }
+.retracted {
+  background: transparent !important;
+  border: 1px dashed #ccc;
+  color: #aaa !important;
+  font-style: italic;
+}
+
+/* ── 入力エリア + ナビバー対応 ── */
+.input-toolbar {
+  padding-bottom: env(keyboard-inset-height, 0px);
+  --padding-start: 0;
+  --padding-end: 0;
+  --background: #1c1c1e;
+  --border-color: #3a3a3c;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+ion-footer { background: #1c1c1e; }
+.input-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  background: #1c1c1e;
+}
+.message-input {
+  flex: 1;
+  --background: #2c2c2e;
+  --color: #ffffff;
+  --placeholder-color: #8e8e93;
+  --border-radius: 20px;
+  --padding-start: 14px;
+  --padding-end: 14px;
+  --padding-top: 8px;
+  --padding-bottom: 8px;
+  max-height: 120px;
+  border: 1px solid #3a3a3c;
+  border-radius: 20px;
+  font-size: 0.95rem;
+}
+/* ボタン: 適度なサイズに縮小 */
+.attach-btn {
+  --padding-start: 4px;
+  --padding-end: 4px;
+  --color: #8e8e93;
+  width: 36px; height: 36px;
+  min-height: 36px;
+  font-size: 1.15rem;
+  flex-shrink: 0;
+}
+.send-btn {
+  --padding-start: 4px;
+  --padding-end: 4px;
+  width: 36px; height: 36px;
+  min-height: 36px;
+  font-size: 1.1rem;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+</style>

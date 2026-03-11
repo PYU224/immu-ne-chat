@@ -1,0 +1,110 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="chat.immunechat.blemesh" >
+4
+5    <uses-sdk android:minSdkVersion="23" />
+6
+7    <!-- Android 11以下 -->
+8    <uses-permission
+8-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:6:5-7:38
+9        android:name="android.permission.BLUETOOTH"
+9-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:6:22-65
+10        android:maxSdkVersion="30" />
+10-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:7:9-35
+11    <uses-permission
+11-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:8:5-9:38
+12        android:name="android.permission.BLUETOOTH_ADMIN"
+12-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:8:22-71
+13        android:maxSdkVersion="30" />
+13-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:9:9-35
+14
+15    <!-- Android 12以上 -->
+16    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+16-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:12:5-78
+16-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:12:22-75
+17    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+17-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:13:5-76
+17-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:13:22-73
+18    <uses-permission
+18-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:14:5-15:58
+19        android:name="android.permission.BLUETOOTH_SCAN"
+19-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:14:22-70
+20        android:usesPermissionFlags="neverForLocation" />
+20-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:15:9-55
+21
+22    <!-- Android 12以下でスキャンに位置情報権限が必要 -->
+23    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+23-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:18:5-79
+23-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:18:22-76
+24    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+24-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:19:5-81
+24-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:19:22-78
+25
+26    <!-- BLE必須 -->
+27    <uses-feature
+27-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:22:5-90
+28        android:name="android.hardware.bluetooth_le"
+28-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:22:19-63
+29        android:required="true" />
+29-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:22:64-87
+30
+31    <!-- WiFi Direct -->
+32    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+32-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:25:5-76
+32-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:25:22-73
+33    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+33-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:26:5-76
+33-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:26:22-73
+34    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+34-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:27:5-79
+34-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:27:22-76
+35    <uses-permission android:name="android.permission.INTERNET" />
+35-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:28:5-67
+35-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:28:22-64
+36    <!-- Android 13以上: 近くのWiFiデバイスへのアクセス -->
+37    <uses-permission
+37-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:30:5-31:58
+38        android:name="android.permission.NEARBY_WIFI_DEVICES"
+38-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:30:22-75
+39        android:usesPermissionFlags="neverForLocation" />
+39-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:31:9-55
+40
+41    <uses-feature
+41-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:33:5-83
+42        android:name="android.hardware.wifi"
+42-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:33:19-55
+43        android:required="false" />
+43-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:33:56-80
+44
+45    <!-- Foreground Service（バックグラウンド継続） -->
+46    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+46-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:36:5-77
+46-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:36:22-74
+47    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+47-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:37:5-94
+47-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:37:22-91
+48    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+48-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:38:5-81
+48-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:38:22-78
+49    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+49-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:39:5-77
+49-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:39:22-74
+50    <uses-permission android:name="android.permission.WAKE_LOCK" />
+50-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:40:5-68
+50-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:40:22-65
+51
+52    <application>
+52-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:42:5-48:19
+53        <service
+53-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:43:9-47:44
+54            android:name="chat.immunechat.blemesh.BleMeshForegroundService"
+54-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:44:13-53
+55            android:exported="false"
+55-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:46:13-37
+56            android:foregroundServiceType="connectedDevice"
+56-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:45:13-60
+57            android:stopWithTask="false" />
+57-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:47:13-41
+58    </application>
+59
+60</manifest>

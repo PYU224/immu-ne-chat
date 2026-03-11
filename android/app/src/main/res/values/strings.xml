@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Immu(ne)Chat</string>
+    <string name="title_activity_main">Immu(ne)Chat</string>
+    <string name="package_name">chat.immunechat.app</string>
+    <string name="custom_url_scheme">chat.immunechat.app</string>
+</resources>

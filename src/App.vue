@@ -1,9 +1,456 @@
 <template>
   <ion-app>
     <ion-router-outlet />
+
+    <!-- 接続リクエスト受信ダイアログ（Nostr/BLE共通） -->
+    <ion-modal
+      :is-open="showConnectDialog"
+      :initial-breakpoint="0.55"
+      :breakpoints="[0, 0.55]"
+      handle-behavior="cycle"
+      @didDismiss="showConnectDialog = false"
+    >
+      <ion-header>
+        <ion-toolbar>
+          <ion-title>接続リクエスト</ion-title>
+        </ion-toolbar>
+      </ion-header>
+      <ion-content class="ion-padding modal-body" v-if="incomingRequest">
+        <div class="request-info">
+          <ion-avatar class="request-avatar">
+            <img v-if="incomingRequest.avatarUri" :src="incomingRequest.avatarUri" />
+            <div v-else class="avatar-ph">
+              {{ incomingRequest.displayName.charAt(0).toUpperCase() }}
+            </div>
+          </ion-avatar>
+          <h2>{{ incomingRequest.displayName }}</h2>
+          <p>@{{ incomingRequest.handle }}</p>
+          <p class="pub-key">{{ incomingRequest.fromPubkey.slice(0, 24) }}...</p>
+          <!-- トランスポート表示 -->
+          <ion-chip :color="incomingRequest.transport === 'ble' ? 'primary' : 'tertiary'" size="small">
+            <ion-icon :icon="incomingRequest.transport === 'ble' ? bluetoothOutline : globeOutline" />
+            <ion-label>{{ incomingRequest.transport === 'ble' ? 'BLE経由' : 'Nostr経由' }}</ion-label>
+          </ion-chip>
+          <p class="request-desc">この人からの接続リクエストです。承認するとメッセージのやり取りができます。</p>
+        </div>
+        <div class="request-actions">
+          <ion-button expand="block" color="success" @click="acceptRequest">承認する</ion-button>
+          <ion-button expand="block" fill="outline" color="danger" @click="rejectRequest">拒否する</ion-button>
+        </div>
+      </ion-content>
+    </ion-modal>
   </ion-app>
 </template>
 
 <script setup lang="ts">
-import { IonApp, IonRouterOutlet } from '@ionic/vue';
+import {
+  IonApp, IonRouterOutlet, IonModal, IonHeader, IonToolbar, IonTitle,
+  IonContent, IonAvatar, IonButton, IonChip, IonIcon, IonLabel,
+  toastController,
+} from '@ionic/vue'
+import { bluetoothOutline, globeOutline } from 'ionicons/icons'
+import { onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { useAccountStore } from '@/stores/account'
+import { useSettingsStore } from '@/stores/settings'
+import { useConversationsStore } from '@/stores/conversations'
+import { nostrService, type ConnectRequestPayload } from '@/services/nostrService'
+import { LocalNotifications } from '@capacitor/local-notifications'
+import { bleService, type NearbyBLEPeer } from '@/services/bleService'
+import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
+import { debugLogger } from '@/services/debugLogger'
+
+const router = useRouter()
+const accountStore = useAccountStore()
+const settingsStore = useSettingsStore()
+const conversationsStore = useConversationsStore()
+
+interface IncomingRequestState {
+  fromPubkey: string
+  fromDeviceAddress?: string   // BLEの場合のみ
+  displayName: string
+  handle: string
+  avatarUri?: string
+  transport: 'nostr' | 'ble'
+}
+
+const showConnectDialog = ref(false)
+const activeChatPubkey = ref<string | null>(null)
+const incomingRequest = ref<IncomingRequestState | null>(null)
+
+// ── 承認 ──
+async function acceptRequest() {
+  if (!incomingRequest.value) return
+  try {
+    const req = incomingRequest.value
+    if (req.transport === 'ble' && req.fromDeviceAddress) {
+      // BLE経由で承認を返す
+      await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
+      debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
+    } else {
+      // Nostr経由
+      await nostrService.sendConnectionResponse(req.fromPubkey, true)
+    }
+    await conversationsStore.saveContact({
+      publicKey: req.fromPubkey,
+      handle: req.handle,
+      displayName: req.displayName,
+      avatarUri: req.avatarUri,
+      following: true,
+      blocked: false,
+    })
+    await conversationsStore.follow(req.fromPubkey)
+    // フォロー成立 → 会話を自動作成（チャットルーム即時開設）
+    conversationsStore.getOrCreateConversation(req.fromPubkey)
+    showConnectDialog.value = false
+    debugLogger.success('APP', `acceptRequest: conversation created, navigating to chat with ${req.handle}`)
+    router.push(`/chat/${req.fromPubkey}`)
+    ;(await toastController.create({
+      message: `${req.displayName} と繋がりました！チャットを始めましょう`,
+      duration: 3000, color: 'success', position: 'top',
+    })).present()
+  } catch (e: any) {
+    debugLogger.error('APP', 'acceptRequest failed', e?.message)
+    showConnectDialog.value = false
+  }
+}
+
+// ── 拒否 ──
+async function rejectRequest() {
+  if (!incomingRequest.value) return
+  try {
+    const req = incomingRequest.value
+    if (req.transport === 'ble' && req.fromDeviceAddress) {
+      await bleMessaging.sendConnectDecline(req.fromDeviceAddress, req.fromPubkey)
+    } else {
+      await nostrService.sendConnectionResponse(req.fromPubkey, false)
+    }
+  } catch { }
+  showConnectDialog.value = false
+}
+
+// ── 接続リクエスト受信ハンドラ（共通） ──
+function handleIncomingRequest(req: IncomingRequestState) {
+  if (settingsStore.settings.connectionNotificationsEnabled === false) return
+  incomingRequest.value = req
+  showConnectDialog.value = true
+  debugLogger.info('APP', `Incoming connect request from ${req.handle}`, `transport=${req.transport}`)
+}
+
+// ── 接続応答受信ハンドラ（共通） ──
+async function handleConnectResponse(fromPubkey: string, accepted: boolean) {
+  const contact = conversationsStore.contacts.get(fromPubkey)
+  const name = contact?.displayName ?? fromPubkey.slice(0, 12)
+  ;(await toastController.create({
+    message: accepted
+      ? `${name} があなたの接続リクエストを承認しました`
+      : `${name} があなたの接続リクエストを拒否しました`,
+    duration: 3000, color: accepted ? 'success' : 'medium', position: 'top',
+  })).present()
+  if (accepted) {
+    await conversationsStore.follow(fromPubkey)
+    // 承認された → 会話を自動作成（チャットルーム即時開設）
+    conversationsStore.getOrCreateConversation(fromPubkey)
+    debugLogger.success('APP', `handleConnectResponse: conversation created, navigating to chat ${fromPubkey.slice(0,16)}`)
+    router.push(`/chat/${fromPubkey}`)
+  }
+}
+
+// ── BLEピア発見時: 保留キューをフラッシュ + プロフィール同期 ──
+async function handleBlePeerFound(peer: NearbyBLEPeer) {
+  if (!peer.pubkey) return
+  // プロフィール更新（BLEビーコンに含まれる情報で上書き）
+  if (peer.displayName || peer.handle) {
+    const existing = conversationsStore.contacts.get(peer.pubkey)
+    await conversationsStore.saveContact({
+      publicKey: peer.pubkey,
+      handle: peer.handle ?? existing?.handle ?? '',
+      displayName: peer.displayName ?? existing?.displayName ?? peer.pubkey.slice(0, 12),
+      avatarUri: peer.avatar ?? existing?.avatarUri,
+      following: existing?.following ?? false,
+      blocked: existing?.blocked ?? false,
+    })
+  }
+  // フォロー済みかつWiFi Direct未接続の場合: wd_invite を送信してP2P接続を試みる
+  const contact = conversationsStore.contacts.get(peer.pubkey)
+  if (contact?.following && peer.deviceAddress) {
+    const alreadyConnected = await bleService.isWifiDirectConnected(peer.pubkey).catch(() => false)
+    if (!alreadyConnected && bleService.ownWdAddress) {
+      await bleService.sendWdInvite(
+        peer.deviceAddress,
+        accountStore.account?.publicKey ?? '',
+        peer.pubkey
+      ).catch((e: any) => debugLogger.warn('APP', `wd_invite failed: ${e?.message}`))
+    }
+  }
+  // 保留キューにこの相手へのメッセージがあれば送信
+  await conversationsStore.flushPendingQueue(peer.pubkey)
+}
+
+// ── BLE経由チャットメッセージ受信 ──
+async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number }) {
+  debugLogger.info('APP', `BLE chat message from ${msg.fromPubkey.slice(0,16)}`)
+  // ※ wd_invite は bleMessaging.onWdInvite で処理済み。ここには届かない。
+  // 取り消し通知の処理
+  if (msg.content.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(msg.content)
+      if (parsed.type === 'immunechat_retract' && parsed.msgId) {
+        const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
+        const msgs = conversationsStore.getMessages(conv.id)
+        const target = msgs.find(m => m.id === parsed.msgId)
+        if (target) {
+          target.content = '(このメッセージは取り消されました)'
+          target.status = 'retracted' as any
+          // 直接上書き保存（addMessageは重複チェックでスキップされる可能性があるため）
+          await conversationsStore.markRetracted(conv.id, parsed.msgId)
+          debugLogger.info('APP', `retract applied: ${parsed.msgId}`)
+        }
+        return
+      }
+    } catch { /* 通常メッセージ */ }
+  }
+  const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
+  await conversationsStore.addMessage(conv.id, {
+    id: `ble-${Date.now()}-${Math.random()}`,
+    senderPubkey: msg.fromPubkey,
+    senderPublicKey: msg.fromPubkey,
+    recipientPubkey: accountStore.account?.publicKey ?? '',
+    conversationId: conv.id,
+    content: msg.content,
+    attachments: [],
+    read: false,
+    status: 'delivered',
+    transport: 'ble',
+    createdAt: msg.ts,
+  })
+  // アクティブチャット時: 既読にして通知しない
+  if (activeChatPubkey.value === msg.fromPubkey) {
+    await conversationsStore.markAsRead(conv.id)
+  } else {
+    await sendMessageNotification(msg.fromPubkey, msg.content)
+  }
+}
+
+// ── ローカル通知送信 ──
+async function sendMessageNotification(fromPubkey: string, content: string) {
+  if (settingsStore.settings.messageNotificationsEnabled === false) return
+  if (activeChatPubkey.value === fromPubkey) return
+  // 現在そのユーザーのチャット画面を開いているなら通知しない
+  if (activeChatPubkey.value === fromPubkey) return
+  try {
+    const perm = await LocalNotifications.checkPermissions()
+    if (perm.display !== 'granted') {
+      const req = await LocalNotifications.requestPermissions()
+      if (req.display !== 'granted') return
+    }
+    const contact = conversationsStore.contacts.get(fromPubkey)
+    const name = contact?.displayName ?? fromPubkey.slice(0, 12)
+    const preview = content.length > 50 ? content.slice(0, 50) + '…' : content
+    await LocalNotifications.schedule({
+      notifications: [{
+        id: Math.floor(Math.random() * 100000),
+        title: name,
+        body: preview,
+        channelId: 'messages',
+        extra: { pubkey: fromPubkey },
+      }]
+    })
+  } catch (e) {
+    // 通知権限なし・バックグラウンド非対応でも無視
+  }
+}
+
+onMounted(async () => {
+  // 機種情報・権限状態をログ先頭に記録（ファイル名スラッグも生成）
+  await debugLogger.collectEnvInfo()
+  await settingsStore.load()
+  // Android通知チャンネル作成
+  try {
+    await LocalNotifications.createChannel({
+      id: 'messages', name: 'メッセージ', importance: 4, sound: 'default',
+    })
+    await LocalNotifications.createChannel({
+      id: 'requests', name: '接続リクエスト', importance: 5, sound: 'default',
+    })
+  } catch { /* iOS / Web は無視 */ }
+  await conversationsStore.load()
+  const hasAccount = await accountStore.loadAccount()
+
+  if (hasAccount && accountStore.account) {
+    const acc = accountStore.account
+    nostrService.setAccount(acc)
+    nostrService.setRelays(settingsStore.settings.nostrRelays ?? [])
+
+    // ── チャット画面のアクティブ状態を追跡 ──
+    window.addEventListener('immunechat:opened', (e: any) => {
+      activeChatPubkey.value = e.detail?.pubkey ?? null
+    })
+    window.addEventListener('immunechat:closed', (e: any) => {
+      if (activeChatPubkey.value === e.detail?.pubkey) activeChatPubkey.value = null
+    })
+
+    // BLEメッセージングのセットアップ
+    bleMessaging.setup(acc.publicKey, acc.displayName, acc.handle, acc.privateKey)
+    bleMessaging.attachToBleService()
+
+    // ── BLE初期化・起動（App起動時に一度だけ） ──
+    try {
+      await bleService.initialize(acc.publicKey, acc.handle, acc.displayName)
+      await bleService.start()
+      // バックグラウンド継続のためForeground Serviceを起動
+      await bleService.startForeground()
+    } catch (e) {
+      console.warn('BLE init failed at App startup:', e)
+    }
+
+    // BLE接続リクエスト受信
+    bleMessaging.onConnectRequest = (req: IncomingBleRequest) => {
+      handleIncomingRequest({ ...req, transport: 'ble' })
+    }
+    // BLE接続応答受信
+    bleMessaging.onConnectResponse = handleConnectResponse
+    // BLEチャット受信
+    bleMessaging.onMessage = handleBleMessage
+    // WiFi Direct 招待受信: BLE経由でWDアドレスを受け取りP2P接続を開始
+    bleMessaging.onWdInvite = (fromPubkey: string, wdAddress: string) => {
+      debugLogger.info('APP', `wd_invite received from ${fromPubkey.slice(0,16)}`, `wdAddr=${wdAddress}`)
+      bleService.connectWifiDirect(wdAddress, fromPubkey).catch((e: any) =>
+        debugLogger.warn('APP', `connectWifiDirect failed: ${e?.message}`)
+      )
+    }
+    // BLEピア発見時フック（保留キュー + プロフィール同期）
+    bleService.onPeerFound = (peer: NearbyBLEPeer) => { handleBlePeerFound(peer) }
+    // WiFi Direct 接続確立時: 保留キューをフラッシュ
+    bleService.onWifiDirectPeerConnected = async (pubkey: string, isGroupOwner: boolean) => {
+      debugLogger.success('APP', `WiFi Direct peer connected: ${pubkey.slice(0,16)}`, `isGO=${isGroupOwner}`)
+      await conversationsStore.flushPendingQueue(pubkey)
+    }
+
+    // WiFi Direct ファイル受信
+    bleService.onFileReceived = async (transferId: string, fileName: string, mimeType: string, base64Data: string) => {
+      debugLogger.success('APP', `WD file received: ${fileName} (${base64Data.length} chars base64)`)
+      // 送信元pubkeyは現在接続中のピアから推定（将来的にはMETAに含める）
+      const wdPeers = conversationsStore.contacts
+      // activeChatPubkeyかフォロー中の接続ピアを使用
+      const fromPubkey = activeChatPubkey.value ?? ''
+      if (!fromPubkey) return
+      const conv = conversationsStore.getOrCreateConversation(fromPubkey)
+      const dataUri = `data:${mimeType};base64,${base64Data}`
+      const fileObj = JSON.stringify({ id: transferId, name: fileName, mimeType, uri: dataUri, size: base64Data.length * 0.75 })
+      const prefix = mimeType.startsWith('image/') ? '__IMG__' : '__FILE__'
+      await conversationsStore.addMessage(conv.id, {
+        id: `wdfile-${transferId}`,
+        senderPubkey: fromPubkey,
+        senderPublicKey: fromPubkey,
+        recipientPubkey: accountStore.account?.publicKey ?? '',
+        conversationId: conv.id,
+        content: prefix + fileObj,
+        attachments: [],
+        read: activeChatPubkey.value === fromPubkey,
+        status: 'delivered',
+        transport: 'wifidirect' as any,
+        createdAt: Date.now(),
+      })
+      if (activeChatPubkey.value !== fromPubkey) {
+        await sendMessageNotification(fromPubkey, `📎 ${fileName}`)
+      }
+    }
+
+    bleService.onFileSendProgress = (transferId: string, sent: number, total: number) => {
+      debugLogger.info('APP', `WD file progress: ${transferId} ${Math.round(sent/total*100)}%`)
+    }
+    bleService.onWifiDirectMessage = (msg: any, fromPubkey: string) => {
+      // WiFi Direct 受信は BLE 受信と同じ処理ルートに流す
+      if (msg.payload) {
+        handleBleMessage({ fromPubkey, content: msg.payload, ts: Date.now() })
+      }
+    }
+
+    // Nostr接続リクエスト受信
+    nostrService.onConnectRequest = async (fromPubkey: string, payload: ConnectRequestPayload) => {
+      handleIncomingRequest({
+        fromPubkey,
+        displayName: payload.displayName,
+        handle: payload.handle,
+        avatarUri: payload.avatarUri,
+        transport: 'nostr',
+      })
+    }
+    // Nostr接続応答受信
+    nostrService.onConnectResponse = handleConnectResponse
+
+    // Nostr DM受信
+    nostrService.subscribeDMs(
+      Math.floor((Date.now() - 7 * 24 * 60 * 60 * 1000) / 1000),
+      async (event, plaintext) => {
+        const conv = conversationsStore.getOrCreateConversation(event.pubkey)
+        // Nostr経由の取り消し通知
+        if (plaintext.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(plaintext)
+            if (parsed.type === 'immunechat_retract' && parsed.msgId) {
+              const msgs = conversationsStore.getMessages(conv.id)
+              const target = msgs.find(m => m.id === parsed.msgId)
+              if (target) {
+                await conversationsStore.markRetracted(conv.id, parsed.msgId)
+                debugLogger.info('NOSTR', `retract applied: ${parsed.msgId}`)
+              }
+              return
+            }
+          } catch { /* 通常DM */ }
+        }
+        const isMedia = plaintext.startsWith('__IMG__') || plaintext.startsWith('__FILE__')
+        debugLogger.success('NOSTR', `DM received from ${event.pubkey.slice(0,16)}`,
+          `size=${plaintext.length}B media=${isMedia}`)
+        await conversationsStore.addMessage(conv.id, {
+          id: event.id,
+          senderPubkey: event.pubkey,
+          senderPublicKey: event.pubkey,
+          recipientPubkey: '',
+          conversationId: conv.id,
+          content: plaintext,
+          attachments: [],
+          read: false,
+          status: 'delivered',
+          transport: 'nostr',
+          createdAt: event.created_at * 1000,
+        })
+        // アクティブチャット時: 既読にして通知しない
+        if (activeChatPubkey.value === event.pubkey) {
+          await conversationsStore.markAsRead(conv.id)
+        } else {
+          await sendMessageNotification(event.pubkey, isMedia ? '📎 画像' : plaintext.slice(0, 40))
+        }
+      },
+    )
+
+    // プロフィール再公開（失敗しても続行）
+    nostrService.publishProfile().catch(() => {})
+
+    router.replace('/tabs/discovery')
+  } else {
+    router.replace('/onboarding')
+  }
+})
 </script>
+
+<style scoped>
+.request-info {
+  display: flex; flex-direction: column; align-items: center;
+  padding: 1rem 0 1.5rem; gap: 0.3rem; text-align: center;
+}
+.modal-body { --padding-bottom: calc(var(--ion-safe-area-bottom, 0px) + 16px); }
+.request-avatar { width: 80px; height: 80px; margin-bottom: 0.5rem; }
+.request-info h2 { margin: 0; font-size: 1.3rem; font-weight: 700; }
+.request-info p { margin: 0; color: var(--ion-color-medium); }
+.pub-key { font-size: 0.7rem; font-family: monospace; }
+.request-desc { font-size: 0.85rem; margin-top: 0.5rem !important; }
+.avatar-ph {
+  width: 80px; height: 80px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--ion-color-primary); color: black;
+  font-size: 2rem; font-weight: 700; border-radius: 50%;
+}
+.request-actions { display: flex; flex-direction: column; gap: 8px; }
+</style>

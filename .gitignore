@@ -1,32 +1,95 @@
-# Specifies intentionally untracked files to ignore when using Git
-# http://git-scm.com/docs/gitignore
+# ============================================================
+#  ImmuneChat — .gitignore
+#  Capacitor (Vue 3 + Ionic) + Android + 自作BLEプラグイン
+# ============================================================
 
-*~
-*.sw[mnpcod]
-.tmp
-*.tmp
-*.tmp.*
-*.sublime-project
-*.sublime-workspace
+# ── ビルド成果物 ────────────────────────────────────────────
+*.apk
+*.aab
+*.aar
+*.ap_
+*.dex
+*.class
+
+# ── Node / フロントエンド ────────────────────────────────────
+node_modules/
+dist/
+.vite/
+
+# 自作プラグイン (immunechat-ble-mesh-plugin) のビルド成果物のみ除外
+# src/ android/ package.json はそのままpushしてIzzyOnDroid等がビルドできるようにする
+ble-mesh-plugin/dist/
+ble-mesh-plugin/node_modules/
+
+# ── Capacitor 生成ファイル ───────────────────────────────────
+# Webアセット（vite buildで再生成される）
+android/app/src/main/assets/public/
+# Capacitorが自動生成するconfig（capacitor.config.tsから再生成される）
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+android/app/src/main/res/xml/config.xml
+# Cordovaプラグイン（npx cap syncで再生成）
+android/capacitor-cordova-android-plugins/
+
+# ── Android ─────────────────────────────────────────────────
+.gradle/
+android/build/
+android/app/build/
+android/.navigation/
+android/captures/
+android/local.properties
+android/gen/
+android/out/
+
+# IntelliJ / Android Studio
+*.iml
+.idea/workspace.xml
+.idea/tasks.xml
+.idea/gradle.xml
+.idea/assetWizardSettings.xml
+.idea/dictionaries/
+.idea/libraries/
+.idea/caches/
+.idea/modules.xml
+.idea/navEditor.xml
+.externalNativeBuild/
+.cxx/
+
+# Proguard
+proguard/
+
+# ── 署名鍵（リリースビルド用）──────────────────────────────
+# 秘密鍵は絶対にpushしない
+*.jks
+*.keystore
+# ただし fastlane の keystore.properties は除外 (パスのみ記載なら入れてもよい)
+# keystore.properties
+
+# ── ログ・一時ファイル ───────────────────────────────────────
+*.log
+*.hprof
+*.ap_
+
+# ── fastlane ────────────────────────────────────────────────
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots/
+fastlane/test_output/
+fastlane/readme.md
+# fastlane/metadata/ と fastlane/Fastfile はpushする（IzzyOnDroid用）
+
+# ── lint ────────────────────────────────────────────────────
+android/lint/intermediates/
+android/lint/generated/
+android/lint/outputs/
+android/lint/tmp/
+
+# ── 環境変数・秘密情報 ───────────────────────────────────────
+.env
+.env.local
+.env.*.local
+
+# ── OS ──────────────────────────────────────────────────────
 .DS_Store
 Thumbs.db
-UserInterfaceState.xcuserstate
-$RECYCLE.BIN/
-
-*.log
-log.txt
-npm-debug.log*
-
-/.idea
-/.ionic
-/.sass-cache
-/.sourcemaps
-/.versions
-/.vscode/*
-!/.vscode/extensions.json
-/coverage
-/dist
-/node_modules
-/platforms
-/plugins
-/www
+desktop.ini

@@ -1,0 +1,138 @@
+// ============================================================
+// ImmuneChat 型定義
+// ============================================================
+
+export type InternalID = string
+export type ExternalHandle = string
+
+export interface Account {
+  privateKey: string
+  publicKey: InternalID
+  handle: ExternalHandle
+  displayName: string
+  avatar?: string
+  avatarUri?: string   // avatar のエイリアス
+  bio?: string
+  createdAt: number
+}
+
+// --- ピアプロフィール ---
+export interface PeerProfile {
+  publicKey: InternalID
+  handle: ExternalHandle
+  displayName: string
+  avatarUri?: string
+  bio?: string
+  nip05?: string
+  rssi?: number          // BLE RSSI（PeerProfilePage表示用）
+  geohash?: string | null
+  lastSeen?: number
+  following?: boolean
+  blocked?: boolean
+}
+
+// --- メッセージ ---
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'failed' | 'retracted' | 'pending'
+// 'wifi-direct' と 'wifidirect' 両方受け付ける
+export type TransportType = 'nostr' | 'ble' | 'wifi-direct' | 'wifidirect'
+export type MessageTransport = TransportType
+
+export interface Message {
+  id: string
+  senderPubkey: InternalID
+  senderPublicKey?: InternalID  // エイリアス
+  recipientPubkey: InternalID
+  recipientPublicKey?: InternalID  // エイリアス
+  conversationId?: string
+  content: string
+  attachments?: Attachment[]
+  read?: boolean
+  transport: TransportType
+  status: MessageStatus
+  createdAt: number
+  readAt?: number
+}
+
+export interface Attachment {
+  id: string
+  type: 'image' | 'video' | 'file'
+  localPath: string
+  uri?: string       // localPath のエイリアス
+  fileName: string
+  name?: string      // fileName のエイリアス
+  mimeType: string
+  size: number
+}
+
+// --- コンタクト ---
+export type ContactRelation = 'friend' | 'following' | 'blocked'
+
+export interface Contact {
+  pubkey: InternalID
+  handle: ExternalHandle
+  displayName: string
+  avatar?: string
+  bio?: string
+  relation: ContactRelation
+  lastRssi?: number
+  lastSeen?: TransportType
+  lastSeenAt?: number
+  addedAt: number
+}
+
+// --- 近接ピア ---
+export interface NearbyPeer {
+  peerId: string
+  pubkey?: InternalID
+  publicKey?: InternalID   // pubkey のエイリアス（DiscoveryPage互換）
+  handle?: ExternalHandle
+  displayName?: string
+  avatar?: string
+  rssi?: number
+  geohashDistance?: number
+  geohashPrecision?: number | null
+  estimatedDistanceMeters?: number | null
+  profile?: PeerProfile    // フラット化プロフィールキャッシュ
+  transport: TransportType
+  discoveredAt: number
+}
+
+// --- 会話 ---
+export interface Conversation {
+  id: string
+  peerPubkey: InternalID          // 正規フィールド
+  peerPublicKey?: InternalID      // エイリアス（後方互換）
+  peerProfile?: PeerProfile | null
+  lastMessage?: Message | null
+  unreadCount: number
+  createdAt: number
+  updatedAt: number
+}
+
+// --- エクスポート ---
+export type ExportFormat = 'markdown' | 'html'
+
+// --- 設定 ---
+export type Language = 'ja' | 'en'
+export type Theme = 'dark' | 'light' | 'system'
+export type NostrDiscoveryRadius = 5 | 10 | 20 | 40
+
+export interface AppSettings {
+  language: Language
+  theme: Theme
+  darkMode?: boolean
+  nostrDiscoveryRadius: NostrDiscoveryRadius
+  discoveryRangeKm?: number
+  nostrRelays?: string[]
+  torProxyHost?: string
+  torProxyPort?: number
+  torSocksHost?: string
+  torSocksPort?: number
+  torEnabled: boolean
+  notificationsEnabled: boolean
+  connectionNotificationsEnabled?: boolean   // 接続リクエスト通知（デフォルトtrue）
+  messageNotificationsEnabled?: boolean      // 新着メッセージ通知（デフォルトtrue）
+  wifiDirectAutoConnect: boolean
+  logRetentionDays?: number
+  messageRetractHours?: number               // メッセージ取り消し可能時間（デフォルト1h）
+}

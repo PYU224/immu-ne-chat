@@ -1,0 +1,47 @@
+/* Immu(ne)Chat テーマ変数 */
+
+:root {
+  --ion-color-primary: #4fc3f7;
+  --ion-color-primary-rgb: 79,195,247;
+  --ion-color-primary-contrast: #000000;
+  --ion-color-primary-shade: #46afe0;
+  --ion-color-primary-tint: #61c9f8;
+
+  --ion-color-secondary: #7986cb;
+  --ion-color-secondary-rgb: 121,134,203;
+  --ion-color-secondary-contrast: #ffffff;
+  --ion-color-secondary-shade: #6b77b2;
+  --ion-color-secondary-tint: #8692d0;
+
+  --ion-color-danger: #ef5350;
+  --ion-color-success: #66bb6a;
+  --ion-color-warning: #ffa726;
+
+  /* ダークモードデフォルト */
+  --ion-background-color: #121212;
+  --ion-background-color-rgb: 18,18,18;
+  --ion-text-color: #e0e0e0;
+  --ion-text-color-rgb: 224,224,224;
+
+  --ion-toolbar-background: #1e1e1e;
+  --ion-item-background: #1e1e1e;
+  --ion-card-background: #242424;
+
+  --immu-bubble-me: #1a3a4a;
+  --immu-bubble-peer: #2a2a2a;
+  --immu-border-color: rgba(255,255,255,0.08);
+}
+
+/* ライトモード（システム設定に応じて切り替え） */
+@media (prefers-color-scheme: light) {
+  :root {
+    --ion-background-color: #f5f5f5;
+    --ion-text-color: #212121;
+    --ion-toolbar-background: #ffffff;
+    --ion-item-background: #ffffff;
+    --ion-card-background: #ffffff;
+    --immu-bubble-me: #e3f2fd;
+    --immu-bubble-peer: #f5f5f5;
+    --immu-border-color: rgba(0,0,0,0.08);
+  }
+}

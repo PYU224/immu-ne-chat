@@ -1,0 +1,101 @@
+{
+  "app": {
+    "name": "Immu(ne)Chat"
+  },
+  "tabs": {
+    "discovery": "Nearby",
+    "conversations": "Messages",
+    "profile": "Profile",
+    "settings": "Settings"
+  },
+  "discovery": {
+    "title": "Nearby Users",
+    "subtitle_online": "Searching via Nostr ({range}km)",
+    "subtitle_offline": "Scanning via Bluetooth",
+    "no_peers": "No users found nearby",
+    "distance_m": "~{dist}m away",
+    "distance_km": "~{dist}km away",
+    "follow": "Follow",
+    "unfollow": "Unfollow",
+    "message": "Send message",
+    "block": "Block",
+    "transport_ble": "Bluetooth",
+    "transport_nostr": "Internet"
+  },
+  "conversations": {
+    "title": "Messages",
+    "empty": "No conversations yet",
+    "new": "New message",
+    "search": "Search..."
+  },
+  "chat": {
+    "placeholder": "Type a message...",
+    "send": "Send",
+    "attach_file": "Attach file",
+    "attach_image": "Attach image",
+    "export": "Export conversation",
+    "export_md": "Save as Markdown",
+    "export_html": "Save as HTML",
+    "status_sending": "Sending...",
+    "status_sent": "Sent",
+    "status_delivered": "Delivered",
+    "status_failed": "Failed",
+    "transport_nostr": "via Nostr",
+    "transport_ble": "via Bluetooth",
+    "transport_wifidirect": "via Wi-Fi Direct"
+  },
+  "profile": {
+    "title": "Profile",
+    "handle": "Handle",
+    "display_name": "Display name",
+    "edit": "Edit",
+    "save": "Save",
+    "public_key": "Public Key (Internal ID)",
+    "copy_key": "Copy",
+    "export_account": "Export account",
+    "import_account": "Import account",
+    "qr_show": "Show QR code",
+    "qr_scan": "Scan QR code",
+    "danger_zone": "Danger zone",
+    "delete_account": "Delete account",
+    "delete_confirm": "Are you sure? This action cannot be undone.",
+    "followers": "Followers",
+    "following": "Following",
+    "blocked": "Blocked"
+  },
+  "settings": {
+    "title": "Settings",
+    "language": "Language",
+    "dark_mode": "Dark mode",
+    "nostr_relays": "Nostr Relays",
+    "discovery_range": "Discovery range ({range}km)",
+    "tor": "Tor network",
+    "tor_enabled": "Route traffic through Tor",
+    "tor_host": "SOCKS host",
+    "tor_port": "SOCKS port",
+    "notifications": "Notifications",
+    "log_retention": "Log retention ({days} days)",
+    "about": "About",
+    "version": "Version {version}",
+    "license": "License"
+  },
+  "onboarding": {
+    "title": "Welcome to Immu(ne)Chat",
+    "subtitle": "Create a new account or import an existing one",
+    "create": "Create new account",
+    "import": "Import account",
+    "import_key": "Enter seed phrase or private key",
+    "handle_placeholder": "Choose a handle",
+    "start": "Get started"
+  },
+  "common": {
+    "cancel": "Cancel",
+    "ok": "OK",
+    "close": "Close",
+    "error": "An error occurred",
+    "copied": "Copied!",
+    "loading": "Loading...",
+    "offline": "Offline",
+    "online": "Online"
+  }
+}

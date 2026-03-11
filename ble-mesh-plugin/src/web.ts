@@ -1,0 +1,39 @@
+import { WebPlugin } from '@capacitor/core'
+import type { BleMeshPlugin, InitializeOptions, SendOptions, BroadcastOptions, PermissionStatus, StartResult } from './definitions'
+
+export class BleMeshWeb extends WebPlugin implements BleMeshPlugin {
+  async startForegroundService(): Promise<void> {
+    console.log('startForegroundService: web stub')
+  }
+  async stopForegroundService(): Promise<void> {
+    console.log('stopForegroundService: web stub')
+  }
+  async checkPermissions(): Promise<PermissionStatus> {
+    return { bluetooth: 'denied', location: 'denied' }
+  }
+  async requestPermissions(): Promise<PermissionStatus> {
+    return { bluetooth: 'denied', location: 'denied' }
+  }
+  async initialize(_options: InitializeOptions): Promise<void> {
+    console.warn('BleMesh: Android only')
+  }
+  async start(): Promise<StartResult> {
+    return { success: false }
+  }
+  async stop(): Promise<void> {}
+  async send(_options: SendOptions): Promise<void> {}
+  async broadcast(_options: BroadcastOptions): Promise<void> {}
+  async getConnectedPeers() {
+    return { peers: [] }
+  }
+  // WiFi Direct: Android only stubs
+  async sendFileViaWifiDirect(_options: any): Promise<void> {
+    console.log('sendFileViaWifiDirect: web stub')
+  }
+  async wifiDirectConnect(_options: any): Promise<void> {}
+  async wifiDirectSend(_options: any): Promise<void> {}
+  async wifiDirectDisconnect(_options: any): Promise<void> {}
+  async isWifiDirectConnected(_options: any): Promise<{ connected: boolean }> {
+    return { connected: false }
+  }
+}

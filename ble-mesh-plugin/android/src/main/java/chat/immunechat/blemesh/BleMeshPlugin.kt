@@ -1,0 +1,356 @@
+package chat.immunechat.blemesh
+
+import android.Manifest
+import android.os.Build
+import com.getcapacitor.*
+import com.getcapacitor.annotation.CapacitorPlugin
+import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
+
+@CapacitorPlugin(
+    name = "BleMesh",
+    permissions = [
+        Permission(
+            strings = [Manifest.permission.BLUETOOTH_ADVERTISE],
+            alias = "bluetoothAdvertise"
+        ),
+        Permission(
+            strings = [Manifest.permission.BLUETOOTH_CONNECT],
+            alias = "bluetoothConnect"
+        ),
+        Permission(
+            strings = [Manifest.permission.BLUETOOTH_SCAN],
+            alias = "bluetoothScan"
+        ),
+        Permission(
+            strings = [Manifest.permission.ACCESS_FINE_LOCATION],
+            alias = "location"
+        ),
+        // Android 13+ (API 33) で WiFi Direct に必要
+        Permission(
+            strings = ["android.permission.NEARBY_WIFI_DEVICES"],
+            alias = "nearbyWifi"
+        ),
+    ]
+)
+class BleMeshPlugin : Plugin() {
+
+    private lateinit var service: BleMeshService
+
+    override fun load() {
+        service = BleMeshService(context)
+
+        // イベントをCapacitor経由でJSに通知
+        service.onPeerFound = { peer ->
+            val evt = JSObject()
+            evt.put("peer", peer.toJSObject())
+            notifyListeners("peerFound", evt)
+        }
+
+        service.onPeerLost = { address, pubkey ->
+            val evt = JSObject()
+            evt.put("deviceAddress", address)
+            pubkey?.let { evt.put("pubkey", it) }
+            notifyListeners("peerLost", evt)
+        }
+
+        service.onRssiUpdated = { address, pubkey, rssi ->
+            val evt = JSObject()
+            evt.put("deviceAddress", address)
+            pubkey?.let { evt.put("pubkey", it) }
+            evt.put("rssi", rssi)
+            notifyListeners("rssiUpdated", evt)
+        }
+
+        service.onMessageReceived = { msg, fromAddress, hopCount ->
+            val evt = JSObject()
+            val msgObj = JSObject()
+            msgObj.put("msgId", msg.msgId)
+            msgObj.put("ttl", msg.ttl)
+            msgObj.put("type", msg.type.value)
+            msgObj.put("srcPubkey", msg.srcPubkey)
+            msg.dstPubkey?.let { msgObj.put("dstPubkey", it) }
+            msgObj.put("payload", msg.payload)
+            evt.put("message", msgObj)
+            evt.put("fromAddress", fromAddress)
+            evt.put("hopCount", hopCount)
+            notifyListeners("messageReceived", evt)
+        }
+
+        // ── WiFi Direct イベント ──
+        service.onWifiDirectMessage = { msg: MeshMessage, fromPubkey: String ->
+            val evt = JSObject()
+            val msgObj = JSObject()
+            msgObj.put("msgId", msg.msgId)
+            msgObj.put("type", msg.type.value)
+            msgObj.put("srcPubkey", msg.srcPubkey)
+            msg.dstPubkey?.let { dstPk: String -> msgObj.put("dstPubkey", dstPk) }
+            msgObj.put("payload", msg.payload)
+            evt.put("message", msgObj)
+            evt.put("fromPubkey", fromPubkey)
+            notifyListeners("wifiDirectMessage", evt)
+        }
+        service.onFileSendProgress = { transferId: String, sent: Long, total: Long ->
+            val evt = JSObject()
+            evt.put("transferId", transferId)
+            evt.put("sent", sent)
+            evt.put("total", total)
+            notifyListeners("fileSendProgress", evt)
+        }
+        service.onFileReceived = { transferId: String, fileName: String, mimeType: String, base64: String ->
+            val evt = JSObject()
+            evt.put("transferId", transferId)
+            evt.put("fileName", fileName)
+            evt.put("mimeType", mimeType)
+            evt.put("data", base64)
+            notifyListeners("fileReceived", evt)
+        }
+        service.onWifiDirectPeerConnected = { pubkey: String, isGO: Boolean ->
+            val evt = JSObject()
+            evt.put("pubkey", pubkey)
+            val isGroupOwnerVal: Boolean = isGO
+            evt.put("isGroupOwner", isGroupOwnerVal)
+            notifyListeners("wifiDirectPeerConnected", evt)
+        }
+        service.onWifiDirectPeerDisconnected = { pubkey: String ->
+            val evt = JSObject()
+            evt.put("pubkey", pubkey)
+            notifyListeners("wifiDirectPeerDisconnected", evt)
+        }
+        service.onOwnWdAddressReady = { addr: String ->
+            val evt = JSObject()
+            evt.put("address", addr)
+            notifyListeners("wifiDirectAddressReady", evt)
+        }
+        service.onP2pStateChanged = { enabled: Boolean ->
+            val evt = JSObject()
+            evt.put("enabled", enabled)
+            notifyListeners("wifiP2pStateChanged", evt)
+        }
+    }
+
+    @PluginMethod
+    fun startForegroundService(call: PluginCall) {
+        try {
+            BleMeshForegroundService.start(context)
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("Failed to start foreground service: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    fun stopForegroundService(call: PluginCall) {
+        try {
+            BleMeshForegroundService.stop(context)
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("Failed to stop foreground service: ${e.message}")
+        }
+    }
+
+    @PluginMethod
+    override fun checkPermissions(call: PluginCall) {
+        val result = JSObject()
+        result.put("bluetooth", getBluetoothPermissionStatus())
+        result.put("location", getPermissionStatus("location"))
+        result.put("nearbyWifi", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            getPermissionStatus("nearbyWifi") else "granted")
+        call.resolve(result)
+    }
+
+    @PluginMethod
+    override fun requestPermissions(call: PluginCall) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Android 13+: Bluetooth + location + NEARBY_WIFI_DEVICES
+            requestPermissionForAliases(
+                arrayOf("bluetoothAdvertise", "bluetoothConnect", "bluetoothScan", "location", "nearbyWifi"),
+                call, "permissionsCallback"
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            requestPermissionForAliases(
+                arrayOf("bluetoothAdvertise", "bluetoothConnect", "bluetoothScan", "location"),
+                call, "permissionsCallback"
+            )
+        } else {
+            requestPermissionForAlias("location", call, "permissionsCallback")
+        }
+    }
+
+    @PermissionCallback
+    private fun permissionsCallback(call: PluginCall) {
+        val result = JSObject()
+        result.put("bluetooth", getBluetoothPermissionStatus())
+        result.put("location", getPermissionStatus("location"))
+        result.put("nearbyWifi", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            getPermissionStatus("nearbyWifi") else "granted")
+        call.resolve(result)
+    }
+
+    @PluginMethod
+    fun initialize(call: PluginCall) {
+        val pubkey = call.getString("pubkey") ?: run {
+            call.reject("pubkey is required")
+            return
+        }
+        val handle = call.getString("handle") ?: ""
+        val displayName = call.getString("displayName") ?: ""
+        val announceInterval = call.getLong("announceInterval") ?: 30_000L
+        val maxHops = call.getInt("maxHops") ?: 3
+
+        service.initialize(pubkey, handle, displayName, announceInterval, maxHops)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun start(call: PluginCall) {
+        val success = service.start()
+        val result = JSObject()
+        result.put("success", success)
+        if (success) call.resolve(result) else call.reject("Failed to start BLE mesh")
+    }
+
+    @PluginMethod
+    fun stop(call: PluginCall) {
+        service.stop()
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun send(call: PluginCall) {
+        val deviceAddress = call.getString("deviceAddress") ?: run {
+            call.reject("deviceAddress is required")
+            return
+        }
+        val msgObj = call.getObject("message") ?: run {
+            call.reject("message is required")
+            return
+        }
+
+        val msg = parseMeshMessage(msgObj) ?: run {
+            call.reject("Invalid message format")
+            return
+        }
+
+        val ok = service.sendToAddress(deviceAddress, msg)
+        if (ok) call.resolve() else call.reject("Failed to send message")
+    }
+
+    @PluginMethod
+    fun broadcast(call: PluginCall) {
+        val msgObj = call.getObject("message") ?: run {
+            call.reject("message is required")
+            return
+        }
+        val msg = parseMeshMessage(msgObj) ?: run {
+            call.reject("Invalid message format")
+            return
+        }
+        service.broadcast(msg)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun getConnectedPeers(call: PluginCall) {
+        val peers = service.getConnectedPeersSortedByDistance()
+        val arr = com.getcapacitor.JSArray()
+        peers.forEach { arr.put(it.toJSObject()) }
+        val result = JSObject()
+        result.put("peers", arr)
+        call.resolve(result)
+    }
+
+    // ============================================================
+    // ヘルパー
+    // ============================================================
+
+    @PluginMethod
+    fun wifiDirectConnect(call: PluginCall) {
+        val wdAddress = call.getString("wdAddress") ?: run { call.reject("wdAddress required"); return }
+        val peerPubkey = call.getString("peerPubkey") ?: run { call.reject("peerPubkey required"); return }
+        service.wifiDirectConnect(wdAddress, peerPubkey)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun wifiDirectSend(call: PluginCall) {
+        val dstPubkey = call.getString("dstPubkey") ?: run { call.reject("dstPubkey required"); return }
+        val msgObj = call.getObject("message") ?: run { call.reject("message required"); return }
+        val msg = parseMeshMessage(msgObj) ?: run { call.reject("Invalid message"); return }
+        val ok = service.sendViaWifiDirect(dstPubkey, msg)
+        if (ok) call.resolve() else call.reject("WiFi Direct send failed (not connected?)")
+    }
+
+    @PluginMethod
+    fun sendFileViaWifiDirect(call: PluginCall) {
+        val dstPubkey = call.getString("dstPubkey") ?: run { call.reject("dstPubkey required"); return }
+        val transferId = call.getString("transferId") ?: run { call.reject("transferId required"); return }
+        val fileName = call.getString("fileName") ?: run { call.reject("fileName required"); return }
+        val mimeType = call.getString("mimeType") ?: "application/octet-stream"
+        val base64Data = call.getString("data") ?: run { call.reject("data required"); return }
+        val data = android.util.Base64.decode(base64Data, android.util.Base64.NO_WRAP)
+        val ok = service.sendFileViaWifiDirect(dstPubkey, transferId, fileName, mimeType, data)
+        if (ok) call.resolve() else call.reject("WiFi Direct file send failed")
+    }
+
+    @PluginMethod
+    fun wifiDirectDisconnect(call: PluginCall) {
+        val peerPubkey = call.getString("peerPubkey") ?: run { call.reject("peerPubkey required"); return }
+        service.wifiDirectDisconnect(peerPubkey)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun isWifiDirectConnected(call: PluginCall) {
+        val peerPubkey = call.getString("peerPubkey") ?: run { call.reject("peerPubkey required"); return }
+        val result = JSObject()
+        result.put("connected", service.isWifiDirectConnected(peerPubkey))
+        call.resolve(result)
+    }
+
+    /**
+     * 自分の WiFi Direct MAC アドレスを返す。
+     * Android 10+ では wifiDirectAddressReady イベントが発火しない端末があるため
+     * JS 側フォールバックとして呼ばれる。
+     */
+    @PluginMethod
+    fun getWifiDirectAddress(call: PluginCall) {
+        val addr = service.getOwnWifiDirectAddress()
+        if (!addr.isNullOrEmpty() && addr != "02:00:00:00:00:00") {
+            val result = JSObject()
+            result.put("address", addr)
+            call.resolve(result)
+        } else {
+            // アドレス未取得の場合は requestOwnAddress() を再トリガーしてから reject
+            service.wifiDirectManager.requestOwnAddress()
+            call.reject("WiFi Direct address not yet available — retrying requestOwnAddress()")
+        }
+    }
+
+    private fun parseMeshMessage(obj: JSObject): MeshMessage? = try {
+        MeshMessage(
+            msgId = obj.getString("msgId") ?: java.util.UUID.randomUUID().toString(),
+            ttl = obj.getInteger("ttl") ?: 3,
+            type = MeshMessageType.from(obj.getString("type") ?: "message"),
+            srcPubkey = obj.getString("srcPubkey") ?: "",
+            dstPubkey = obj.getString("dstPubkey"),
+            payload = obj.getString("payload") ?: ""
+        )
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun getBluetoothPermissionStatus(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (getPermissionStatus("bluetoothAdvertise") == "granted" &&
+                getPermissionStatus("bluetoothConnect") == "granted" &&
+                getPermissionStatus("bluetoothScan") == "granted") "granted" else "denied"
+        } else {
+            "granted" // Android 11以下はBluetooth権限不要
+        }
+    }
+
+    private fun getPermissionStatus(alias: String): String {
+        return if (getPermissionState(alias) == PermissionState.GRANTED) "granted" else "denied"
+    }
+}
