@@ -171,11 +171,11 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
       blocked: existing?.blocked ?? false,
     })
   }
-  // フォロー済みかつWiFi Direct未接続の場合: wd_invite を送信してP2P接続を試みる
+  // フォロー済みかつWiFi Direct未接続の場合: DNS-SD経由でP2P接続を試みる
   const contact = conversationsStore.contacts.get(peer.pubkey)
   if (contact?.following && peer.deviceAddress) {
     const alreadyConnected = await bleService.isWifiDirectConnected(peer.pubkey).catch(() => false)
-    if (!alreadyConnected && bleService.ownWdAddress) {
+    if (!alreadyConnected) {
       await bleService.sendWdInvite(
         peer.deviceAddress,
         accountStore.account?.publicKey ?? '',

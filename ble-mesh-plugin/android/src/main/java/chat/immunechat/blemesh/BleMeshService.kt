@@ -45,6 +45,7 @@ class BleMeshService(private val context: Context) {
     var onWifiDirectPeerDisconnected: ((String) -> Unit)? = null
     var onOwnWdAddressReady: ((String) -> Unit)? = null
     var onP2pStateChanged: ((Boolean) -> Unit)? = null
+    var onDiagnostic: ((String, String) -> Unit)? = null
 
     val wifiDirectManager: WifiDirectManager by lazy {
         WifiDirectManager(context).also { wd ->
@@ -53,6 +54,7 @@ class BleMeshService(private val context: Context) {
             wd.onPeerDisconnected     = { pubkey -> onWifiDirectPeerDisconnected?.invoke(pubkey) }
             wd.onOwnWdAddressReady    = { addr -> onOwnWdAddressReady?.invoke(addr) }
             wd.onP2pStateChanged      = { enabled -> onP2pStateChanged?.invoke(enabled) }
+            wd.onDiagnostic           = { tag, msg -> onDiagnostic?.invoke(tag, msg) }
             // Bug 5 fix: file transfer callbacks were missing
             wd.onFileSendProgress     = { transferId, sent, total -> onFileSendProgress?.invoke(transferId, sent, total) }
             wd.onFileReceived         = { transferId, fileName, mimeType, base64 -> onFileReceived?.invoke(transferId, fileName, mimeType, base64) }
@@ -73,9 +75,10 @@ class BleMeshService(private val context: Context) {
         this.myDisplayName = displayName
         this.announceIntervalMs = announceInterval
         this.maxHops = maxHops.coerceIn(1, 3)
-        wifiDirectManager.myPubkey = pubkey  // Bug 4 fix: required for TCP handshake
+        wifiDirectManager.myPubkey = pubkey
         wifiDirectManager.initialize()
-        wifiDirectManager.requestOwnAddress()
+        // DNS-SD: pubkeyをWiFi Directサービスとして登録（Android 10+のMAC匿名化対策）
+        wifiDirectManager.registerLocalService(pubkey)
     }
 
     fun start(): Boolean {
@@ -537,6 +540,14 @@ class BleMeshService(private val context: Context) {
     /** WiFi Direct で繋がっているか */
     fun sendFileViaWifiDirect(dstPubkey: String, transferId: String, fileName: String, mimeType: String, data: ByteArray): Boolean {
         return wifiDirectManager?.sendFile(dstPubkey, transferId, fileName, mimeType, data) ?: false
+    }
+
+    /**
+     * DNS-SDでピアのWiFi Directサービスをpubkeyをキーに検索し、接続する。
+     * Android 10+のMAC匿名化問題を回避する唯一の正しいアプローチ。
+     */
+    fun discoverAndConnectWifiDirect(peerPubkey: String) {
+        wifiDirectManager.discoverAndConnect(peerPubkey)
     }
 
     /** 自分の WiFi Direct MAC アドレスを返す（未取得なら null） */

@@ -192,6 +192,9 @@ export class BleService {
         debugLogger.error('BLE', 'WiFi P2P state: DISABLED — WiFi Direct will not work. Turn on Wi-Fi and check device settings.')
       }
     })
+    ;(BleMesh as any).addListener?.('wifiDirectDiagnostic', (event: any) => {
+      debugLogger.warn('WIFI', event.msg ?? '')
+    })
 
     this.initialized = true
     debugLogger.success('BLE', 'listeners registered, ready to start()')
@@ -203,30 +206,6 @@ export class BleService {
       const result = await BleMesh.start()
       if (result.success) {
         debugLogger.success('BLE', 'BleMesh.start() OK — advertising + scanning active')
-        // wifiDirectAddressReady が発火しない端末の対策:
-        // Kotlin 側が discoverPeers → requestDeviceInfo のリトライを実行中のため、
-        // JS 側でも定期ポーリングしてアドレスが取れたら停止する。
-        const WD_POLL_MAX = 20 // 3s + 19×5s ≒ 98秒
-        let wdPollCount = 0
-        const pollWdAddress = async () => {
-          if (this.ownWdAddress) return
-          wdPollCount++
-          debugLogger.warn('BLE', `WD address polling (${wdPollCount}/${WD_POLL_MAX})`)
-          try {
-            const res = await (BleMesh as any).getWifiDirectAddress?.()
-            if (res?.address) {
-              this.ownWdAddress = res.address
-              debugLogger.success('BLE', `own WD address (polled): ${res.address}`)
-            } else {
-              if (wdPollCount < WD_POLL_MAX) setTimeout(pollWdAddress, 5000)
-              else debugLogger.warn('BLE', 'WD address polling gave up — WiFi Direct may not be supported on this device')
-            }
-          } catch (e: any) {
-            debugLogger.warn('BLE', `getWifiDirectAddress() failed (${wdPollCount}): ${e?.message}`)
-            if (wdPollCount < WD_POLL_MAX) setTimeout(pollWdAddress, 5000)
-          }
-        }
-        setTimeout(pollWdAddress, 3000)
       } else {
         debugLogger.error('BLE', 'BleMesh.start() returned success=false')
       }
@@ -280,20 +259,33 @@ export class BleService {
 
   // ── WiFi Direct ───────────────────────────────────────────────
 
-  /** 相手にBLE経由でWiFi Direct招待を送る */
+  /** WiFi Direct接続をDNS-SD経由で開始する（Android 10+ MAC匿名化対策）
+   *  自分のMACアドレスは不要。相手のpubkeyでサービス検索してMACを得る。
+   */
   async sendWdInvite(deviceAddress: string, myPubkey: string, peerPubkey: string): Promise<void> {
-    if (!this.ownWdAddress) {
-      debugLogger.warn('BLE', 'sendWdInvite: own WD address not ready — wifiDirectAddressReady has not fired. Check plugin WiFi Direct initialization.')
-      return
+    debugLogger.info('BLE', `WD接続開始 (DNS-SD) → ${peerPubkey.slice(0,16)}`)
+    // 自分側でDNS-SDによるピア検索＆接続を開始
+    try {
+      await (BleMesh as any).discoverAndConnectWifiDirect?.({ peerPubkey })
+      debugLogger.info('BLE', 'discoverAndConnectWifiDirect 開始')
+    } catch (e: any) {
+      debugLogger.warn('BLE', `discoverAndConnectWifiDirect error: ${e?.message}`)
     }
-    await this.sendToAddress(deviceAddress, myPubkey, peerPubkey, this.ownWdAddress, 'wd_invite', 1)
-    debugLogger.info('BLE', `wd_invite sent to ${peerPubkey.slice(0,16)}`, `wdAddr=${this.ownWdAddress}`)
+    // BLEで相手にも接続準備を促す（payloadはダミー "dns-sd"）
+    await this.sendToAddress(deviceAddress, myPubkey, peerPubkey, 'dns-sd', 'wd_invite', 1)
+    debugLogger.info('BLE', `wd_invite (DNS-SD trigger) sent → ${peerPubkey.slice(0,16)}`)
   }
 
-  /** BLE wd_invite で受け取った wdAddress で WiFi Direct P2P 接続 */
+  /** BLE wd_invite 受信時: 送信者のpubkeyでDNS-SD検索して接続 */
   async connectWifiDirect(wdAddress: string, peerPubkey: string): Promise<void> {
-    await BleMesh.wifiDirectConnect({ wdAddress, peerPubkey })
-    debugLogger.info('BLE', `wifiDirectConnect → ${peerPubkey.slice(0,16)}`, `wdAddr=${wdAddress}`)
+    // wdAddressは旧フォーマット互換で受け取るが使わない
+    // peerPubkeyでDNS-SD検索して接続
+    debugLogger.info('BLE', `wd_invite受信 → DNS-SD接続開始 peer=${peerPubkey.slice(0,16)}`)
+    try {
+      await (BleMesh as any).discoverAndConnectWifiDirect?.({ peerPubkey })
+    } catch (e: any) {
+      debugLogger.warn('BLE', `connectWifiDirect DNS-SD error: ${e?.message}`)
+    }
   }
 
   /** WiFi Direct 経由でメッセージ送信 */

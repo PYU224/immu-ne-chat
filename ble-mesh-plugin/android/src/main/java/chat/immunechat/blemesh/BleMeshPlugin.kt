@@ -127,6 +127,12 @@ class BleMeshPlugin : Plugin() {
             evt.put("enabled", enabled)
             notifyListeners("wifiP2pStateChanged", evt)
         }
+        service.onDiagnostic = { tag: String, msg: String ->
+            val evt = JSObject()
+            evt.put("tag", tag)
+            evt.put("msg", msg)
+            notifyListeners("wifiDirectDiagnostic", evt)
+        }
     }
 
     @PluginMethod
@@ -325,6 +331,13 @@ class BleMeshPlugin : Plugin() {
             service.wifiDirectManager.requestOwnAddress()
             call.reject("WiFi Direct address not yet available — retrying requestOwnAddress()")
         }
+    }
+
+    @PluginMethod
+    fun discoverAndConnectWifiDirect(call: PluginCall) {
+        val peerPubkey = call.getString("peerPubkey") ?: run { call.reject("peerPubkey required"); return }
+        service.discoverAndConnectWifiDirect(peerPubkey)
+        call.resolve()
     }
 
     private fun parseMeshMessage(obj: JSObject): MeshMessage? = try {

@@ -18,9 +18,13 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 
 private const val TAG = "WifiDirectManager"
-private const val WD_PORT = 9741           // ImmuneChat固定ポート
+private const val WD_PORT = 9741
+private const val DNS_SD_SERVICE_TYPE = "_immunechat._tcp."
+private const val DNS_SD_INSTANCE    = "immunechat"
 private const val SOCKET_TIMEOUT_MS = 8000
 private const val MAX_MSG_BYTES = 50 * 1024 * 1024  // 50MB（ファイル転送対応）
 
@@ -47,6 +51,8 @@ class WifiDirectManager(private val context: Context) {
     /** ピアの WiFi Direct MAC アドレスが判明したとき (BLE→JS通知用) */
     var onOwnWdAddressReady: ((String) -> Unit)? = null
     var onP2pStateChanged: ((Boolean) -> Unit)? = null
+    /** Kotlin内部の診断情報をJSデバッグログに流す汎用コールバック */
+    var onDiagnostic: ((tag: String, msg: String) -> Unit)? = null
     /** 接続確立 */
     var onPeerConnected: ((peerPubkey: String, isGroupOwner: Boolean) -> Unit)? = null
     /** 接続切断 */
@@ -145,12 +151,10 @@ class WifiDirectManager(private val context: Context) {
             context.registerReceiver(receiver, intentFilter)
         }
         running.set(true)
-        Log.i(TAG, "WifiDirectManager initialized")
-        // Android 10+ は THIS_DEVICE_CHANGED_ACTION の deviceAddress が無効なので
-        // 初期化直後に requestDeviceInfo() でアドレスを取得する
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            requestOwnAddress()
-        }
+        Log.i(TAG, "WifiDirectManager initialized — DNS-SD mode (Android 10+ MAC privacy)")
+        // Android 10以降は requestDeviceInfo() が 02:00:00:00:00:00 を返すため
+        // 自分のMAC取得を試みない。DNS-SDで相手のMACを検索する方式を使う。
+        // registerLocalService() は BleMeshService.initialize() から pubkey付きで呼ばれる。
     }
 
     fun shutdown() {
@@ -164,71 +168,73 @@ class WifiDirectManager(private val context: Context) {
         Log.i(TAG, "WifiDirectManager shutdown")
     }
 
-    // ── 自分の WiFi Direct MAC を取得 ───────────────────────────
-
-    /**
-     * 自分の WiFi Direct MAC アドレスを取得してコールバックする。
-     * Android 10+ では deviceAddress がプライバシー保護で 02:00:00:00:00:00 になるため
-     * requestDeviceInfo() を使う。API 28以下は THIS_DEVICE_CHANGED_ACTION に依存。
-     */
-    /**
-     * discoverPeers() で WiFi Direct サブシステムを起動後、
-     * requestDeviceInfo() を最大5回・1秒間隔でリトライする。
-     * WIFI_P2P_THIS_DEVICE_CHANGED_ACTION が発火しない Android 15 / Xiaomi HyperOS 対策。
-     */
-    private fun kickDiscoverAndRetry(remainingRetries: Int) {
-        if (remainingRetries <= 0) {
-            Log.e(TAG, "requestOwnAddress: all retries exhausted — WiFi Direct address unavailable")
-            return
-        }
-        Log.i(TAG, "kickDiscoverAndRetry: retries left=$remainingRetries — calling discoverPeers()")
-        wifiP2pManager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                Log.i(TAG, "discoverPeers OK — retrying requestDeviceInfo in 1.5s")
-                scope.launch {
-                    delay(1500)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        wifiP2pManager.requestDeviceInfo(channel) { device ->
-                            val addr = device?.deviceAddress
-                            if (!addr.isNullOrEmpty() && addr != "02:00:00:00:00:00") {
-                                myWdAddress = addr
-                                Log.i(TAG, "WD own address (retry after discoverPeers): $addr")
-                                onOwnWdAddressReady?.invoke(addr)
-                            } else {
-                                Log.w(TAG, "requestDeviceInfo still unusable ($addr), retrying...")
-                                kickDiscoverAndRetry(remainingRetries - 1)
-                            }
-                        }
-                    }
-                }
-            }
-            override fun onFailure(reason: Int) {
-                Log.w(TAG, "discoverPeers failed (reason=$reason) — retrying in 2s")
-                scope.launch {
-                    delay(2000)
-                    kickDiscoverAndRetry(remainingRetries - 1)
-                }
-            }
-        })
-    }
-
+    // ── 自分のWiFi Direct MACアドレス取得（Android 10+では使用不可）──────
+    // Android 10以降 requestDeviceInfo() は常に 02:00:00:00:00:00 を返す（プライバシー保護）。
+    // そのため自分のMAC取得は諦め、DNS-SDサービス検索で相手のMACを得る方式に変更。
+    // このメソッドはAPI 29未満の後方互換のためのみ残す。
     fun requestOwnAddress() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            wifiP2pManager.requestDeviceInfo(channel) { device ->
-                val addr = device?.deviceAddress
-                if (!addr.isNullOrEmpty() && addr != "02:00:00:00:00:00") {
-                    myWdAddress = addr
-                    Log.i(TAG, "WD own address (requestDeviceInfo): $addr")
-                    onOwnWdAddressReady?.invoke(addr)
-                } else {
-                    Log.w(TAG, "requestDeviceInfo returned unusable address ($addr) — starting discoverPeers bootstrap")
-                    kickDiscoverAndRetry(5)
-                }
-            }
-        } else {
-            // API 28以下: THIS_DEVICE_CHANGED_ACTION で取得済みなら即返す
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // API 28以下のみ: THIS_DEVICE_CHANGED_ACTION で取得済みなら即返す
             myWdAddress?.let { onOwnWdAddressReady?.invoke(it) }
         }
+        // Android 10以降: DNS-SD経由でのみピアのMACを得るため何もしない
+    }
+    // ── DNS-SD サービス登録・検索 ──────────────────────────────────
+    //
+    // Android 10以降 requestDeviceInfo() は常に 02:00:00:00:00:00 を返すため
+    // 自分のWiFi Direct MACアドレスを知ることができない。
+    // 代わりにDNS-SDでpubkeyを含むサービスを登録し、
+    // 接続したい相手がそのサービスを検索してMACアドレスを得る。
+
+    fun registerLocalService(pubkey: String) {
+        val record = mapOf("pubkey" to pubkey, "v" to "1")
+        val serviceInfo = WifiP2pDnsSdServiceInfo.newInstance(
+            DNS_SD_INSTANCE, DNS_SD_SERVICE_TYPE, record)
+        wifiP2pManager.addLocalService(channel, serviceInfo,
+            object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    val msg = "DNS-SD サービス登録成功 pubkey=${pubkey.take(16)}"
+                    Log.i(TAG, msg); onDiagnostic?.invoke("WD", msg)
+                    wifiP2pManager.discoverPeers(channel,
+                        object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() { Log.i(TAG, "discoverPeers after DNS-SD register: OK") }
+                            override fun onFailure(r: Int) { Log.w(TAG, "discoverPeers after DNS-SD register: reason=$r") }
+                        })
+                }
+                override fun onFailure(reason: Int) {
+                    val msg = "DNS-SD サービス登録失敗 reason=$reason"
+                    Log.w(TAG, msg); onDiagnostic?.invoke("WD", msg)
+                }
+            })
+    }
+
+    fun discoverAndConnect(peerPubkey: String) {
+        val diag: (String) -> Unit = { msg -> Log.i(TAG, msg); onDiagnostic?.invoke("WD", msg) }
+        diag("DNS-SD 検索開始: peerPubkey=${peerPubkey.take(16)}")
+
+        val txtListener = WifiP2pManager.DnsSdTxtRecordListener { _, txtMap, device ->
+            val foundPubkey = txtMap["pubkey"] ?: return@DnsSdTxtRecordListener
+            diag("DNS-SD TXT発見: pubkey=${foundPubkey.take(16)} mac=${device.deviceAddress}")
+            if (foundPubkey == peerPubkey) {
+                diag("ピアWD MAC確定: ${device.deviceAddress} — connect() 開始")
+                connect(device.deviceAddress, peerPubkey)
+            }
+        }
+        val svcListener = WifiP2pManager.DnsSdServiceResponseListener { _, _, _ -> }
+        wifiP2pManager.setDnsSdResponseListeners(channel, svcListener, txtListener)
+
+        val req = WifiP2pDnsSdServiceRequest.newInstance()
+        wifiP2pManager.addServiceRequest(channel, req,
+            object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    wifiP2pManager.discoverServices(channel,
+                        object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() { diag("discoverServices 開始") }
+                            override fun onFailure(r: Int) { diag("discoverServices 失敗 reason=$r") }
+                        })
+                }
+                override fun onFailure(r: Int) { diag("addServiceRequest 失敗 reason=$r") }
+            })
     }
 
     // ── ピアへの接続要求 ─────────────────────────────────────────
