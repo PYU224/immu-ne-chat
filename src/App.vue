@@ -171,25 +171,30 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
       blocked: existing?.blocked ?? false,
     })
   }
-  // フォロー済みかつWiFi Direct未接続の場合: DNS-SD経由でP2P接続を試みる
-  const contact = conversationsStore.contacts.get(peer.pubkey)
-  if (contact?.following && peer.deviceAddress) {
-    const alreadyConnected = await bleService.isWifiDirectConnected(peer.pubkey).catch(() => false)
-    if (!alreadyConnected) {
-      await bleService.sendWdInvite(
-        peer.deviceAddress,
-        accountStore.account?.publicKey ?? '',
-        peer.pubkey
-      ).catch((e: any) => debugLogger.warn('APP', `wd_invite failed: ${e?.message}`))
-    }
-  }
+  // NOTE: WiFi Direct (DNS-SD) は discoverServices() が BLE ラジオと干渉するため一時無効化。
+  // onDnsSdTxtRecordAvailable が安定発火するようになったら下記を解除する。
+  //
+  // const contact = conversationsStore.contacts.get(peer.pubkey)
+  // if (contact?.following && peer.deviceAddress) {
+  //   const alreadyConnected = await bleService.isWifiDirectConnected(peer.pubkey).catch(() => false)
+  //   if (!alreadyConnected) {
+  //     await bleService.sendWdInvite(peer.deviceAddress, accountStore.account?.publicKey ?? '', peer.pubkey)
+  //       .catch((e: any) => debugLogger.warn('APP', `wd_invite failed: \${e?.message}`))
+  //   }
+  // }
   // 保留キューにこの相手へのメッセージがあれば送信
   await conversationsStore.flushPendingQueue(peer.pubkey)
+  await conversationsStore.retryAckWaiting(peer.pubkey)
 }
 
 // ── BLE経由チャットメッセージ受信 ──
-async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number }) {
+async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string }) {
   debugLogger.info('APP', `BLE chat message from ${msg.fromPubkey.slice(0,16)}`)
+  // MSG_ACK: BLE配達確認
+  if (msg.type === 'msg_ack') {
+    await conversationsStore.handleAck(msg.content)  // contentにoriginal msgIdが入っている
+    return
+  }
   // ※ wd_invite は bleMessaging.onWdInvite で処理済み。ここには届かない。
   // 取り消し通知の処理
   if (msg.content.startsWith('{')) {
@@ -211,8 +216,11 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
     } catch { /* 通常メッセージ */ }
   }
   const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
+  // mid がある場合はそれをIDに使用（Nostrとの重複排除）
+  // mid がない場合はタイムスタンプベースのIDを生成
+  const bleMessageId = msg.mid ?? `ble-${Date.now()}-${Math.random()}`
   await conversationsStore.addMessage(conv.id, {
-    id: `ble-${Date.now()}-${Math.random()}`,
+    id: bleMessageId,
     senderPubkey: msg.fromPubkey,
     senderPublicKey: msg.fromPubkey,
     recipientPubkey: accountStore.account?.publicKey ?? '',
@@ -400,16 +408,28 @@ onMounted(async () => {
             }
           } catch { /* 通常DM */ }
         }
-        const isMedia = plaintext.startsWith('__IMG__') || plaintext.startsWith('__FILE__')
+        // _mid が埋め込まれている場合は展開（BLE同時送信との重複排除）
+        let finalContent = plaintext
+        let canonicalId = event.id
+        if (plaintext.startsWith('{"_mid":')) {
+          try {
+            const wrapped = JSON.parse(plaintext)
+            if (wrapped._mid && wrapped.c !== undefined) {
+              canonicalId = wrapped._mid  // BLE受信と同じIDを使用
+              finalContent = wrapped.c
+            }
+          } catch { /* パース失敗時はそのまま */ }
+        }
+        const isMedia = finalContent.startsWith('__IMG__') || finalContent.startsWith('__FILE__')
         debugLogger.success('NOSTR', `DM received from ${event.pubkey.slice(0,16)}`,
-          `size=${plaintext.length}B media=${isMedia}`)
+          `size=${finalContent.length}B media=${isMedia}`)
         await conversationsStore.addMessage(conv.id, {
-          id: event.id,
+          id: canonicalId,
           senderPubkey: event.pubkey,
           senderPublicKey: event.pubkey,
           recipientPubkey: '',
           conversationId: conv.id,
-          content: plaintext,
+          content: finalContent,
           attachments: [],
           read: false,
           status: 'delivered',

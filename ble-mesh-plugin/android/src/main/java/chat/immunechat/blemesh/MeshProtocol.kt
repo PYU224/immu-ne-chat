@@ -33,6 +33,7 @@ enum class MeshMessageType(val value: String) {
     ANNOUNCE("announce"),
     MESSAGE("message"),
     WD_INVITE("wd_invite"),
+    MSG_ACK("msg_ack"),         // メッセージ到達確認（ACK）
     FILE_META("file_meta"),     // ファイル転送開始通知
     FILE_CHUNK("file_chunk"),   // ファイルチャンク
     FILE_ACK("file_ack");       // 受信完了確認
@@ -125,6 +126,87 @@ class MessageDeduplicator(private val maxSize: Int = 512) {
 
     @Synchronized
     fun clear() = seen.clear()
+}
+
+
+// ============================================================
+// ChunkPacket - 大きなメッセージのチャンク分割パケット
+// BLE GATT 上限(512バイト)を超えるメッセージを透過的に分割・組み立てする
+// ============================================================
+data class ChunkPacket(
+    val groupId: String,    // 元メッセージの msgId と同じ
+    val chunkIdx: Int,      // 0始まり
+    val chunkTotal: Int,    // 全チャンク数
+    val data: String        // Base64エンコード済みのチャンクデータ
+) {
+    fun toBytes(): ByteArray = JSONObject().apply {
+        put("t",  "mc")
+        put("gid", groupId)
+        put("ci",  chunkIdx)
+        put("ct",  chunkTotal)
+        put("d",   data)
+    }.toString().toByteArray(Charsets.UTF_8)
+
+    companion object {
+        fun fromBytes(bytes: ByteArray): ChunkPacket? = try {
+            val j = JSONObject(String(bytes, Charsets.UTF_8))
+            if (j.optString("t") != "mc") null
+            else ChunkPacket(
+                groupId    = j.getString("gid"),
+                chunkIdx   = j.getInt("ci"),
+                chunkTotal = j.getInt("ct"),
+                data       = j.getString("d")
+            )
+        } catch (e: Exception) { null }
+    }
+}
+
+// ============================================================
+// ChunkAssembler - 受信チャンクを組み立てる
+// ============================================================
+class ChunkAssembler(private val timeoutMs: Long = 30_000L) {
+
+    private data class Group(
+        val total: Int,
+        val chunks: MutableMap<Int, ByteArray> = mutableMapOf(),
+        val createdAt: Long = System.currentTimeMillis()
+    ) {
+        fun isComplete() = chunks.size == total
+        fun isExpired(now: Long) = now - createdAt > 30_000L
+
+        /** 全チャンクを結合して元のバイト列を返す */
+        fun assemble(): ByteArray {
+            val buf = mutableListOf<Byte>()
+            (0 until total).forEach { i -> buf.addAll(chunks[i]!!.toList()) }
+            return buf.toByteArray()
+        }
+    }
+
+    private val groups = mutableMapOf<String, Group>()
+
+    /**
+     * チャンクを追加する。
+     * @return 全チャンク揃ったら組み立て済みバイト列を返す、まだなら null
+     */
+    @Synchronized
+    fun add(pkt: ChunkPacket): ByteArray? {
+        evictExpired()
+        val group = groups.getOrPut(pkt.groupId) { Group(pkt.chunkTotal) }
+        group.chunks[pkt.chunkIdx] = android.util.Base64.decode(pkt.data, android.util.Base64.NO_WRAP)
+        return if (group.isComplete()) {
+            val assembled = group.assemble()
+            groups.remove(pkt.groupId)
+            assembled
+        } else null
+    }
+
+    @Synchronized
+    fun clear() = groups.clear()
+
+    private fun evictExpired() {
+        val now = System.currentTimeMillis()
+        groups.entries.removeAll { it.value.isExpired(now) }
+    }
 }
 
 // ============================================================

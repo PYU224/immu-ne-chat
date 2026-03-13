@@ -22,10 +22,18 @@ const CONVERSATIONS_KEY = 'immunechat_conversations'
 const CONTACTS_KEY = 'immunechat_contacts'
 const PENDING_QUEUE_KEY = 'immunechat_pending_queue'
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000  // 24時間
+const ACK_WAITING_KEY = 'immunechat_ack_waiting'
+const ACK_TTL_MS = 24 * 60 * 60 * 1000  // 24時間（BLE配達確認待ち）
 
 export const useConversationsStore = defineStore('conversations', () => {
   const conversations = ref<Map<string, Conversation>>(new Map())
   // 未送信メッセージキュー（オフライン時保留、BLE/Nostr接続時自動送信）
+  // BLE配達確認待ちマップ（msgId → {peerPublicKey, content, attachments, sentAt, expiresAt}）
+  const ackWaitingMap = ref<Map<string, {
+    peerPublicKey: string; content: string; attachments: any[];
+    sentAt: number; expiresAt: number;
+  }>>(new Map())
+
   const pendingQueue = ref<Array<{
     id: string; peerPublicKey: string; content: string; attachments: any[];
     createdAt: number; expiresAt: number;
@@ -70,6 +78,7 @@ export const useConversationsStore = defineStore('conversations', () => {
 
     debugLogger.info('APP', `load() followList restored`, `count=${followList.value.size} keys=[${Array.from(followList.value).map(k=>k.slice(0,8)).join(',')}]`)
     // 保留キューを復元
+    await _loadAckWaiting()
     const { value: queueValue } = await Preferences.get({ key: PENDING_QUEUE_KEY })
     if (queueValue) {
       const now = Date.now()
@@ -268,10 +277,17 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (bleAddress && !isLargeContent) {
       try {
         debugLogger.info('APP', `sendMessage via BLE to ${peerPublicKey.slice(0,16)}`, `addr=${bleAddress}`)
-        const ok = await bleMessaging.sendMessage(bleAddress, peerPublicKey, content)
+        const ok = await bleMessaging.sendMessage(bleAddress, peerPublicKey, content, messageId)
         if (ok) {
           message.status = 'sent'
           debugLogger.success('APP', `BLE send OK to ${peerPublicKey.slice(0,16)}`)
+          // ACK待ちキューに追加（受信側からACKが届いたらdeliveredにマーク）
+          const now = Date.now()
+          ackWaitingMap.value.set(messageId, {
+            peerPublicKey, content, attachments,
+            sentAt: now, expiresAt: now + ACK_TTL_MS,
+          })
+          await _saveAckWaiting()
           await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
           return
         }
@@ -284,11 +300,13 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
 
     // ─────────────────────────────────
-    // Transport 2: Nostr（インターネット経由）
+    // Transport 3: Nostr（インターネット経由）
     // ─────────────────────────────────
     try {
       debugLogger.info('APP', `sendMessage via Nostr to ${peerPublicKey.slice(0,16)}`)
-      await nostrService.sendEncryptedDM(peerPublicKey, content)
+      // _mid を埋め込むことで BLE受信済みメッセージと重複排除できる
+      const nostrPayload = isLargeContent ? content : JSON.stringify({ _mid: messageId, c: content })
+      await nostrService.sendEncryptedDM(peerPublicKey, nostrPayload)
       message.status = 'sent'
       message.transport = 'nostr'
       debugLogger.success('APP', `Nostr DM sent to ${peerPublicKey.slice(0,16)}`)
@@ -309,6 +327,86 @@ export const useConversationsStore = defineStore('conversations', () => {
     await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
   }
 
+  // ── ACK待ちキューの永続化 ──
+  async function _saveAckWaiting() {
+    const obj: Record<string, any> = {}
+    ackWaitingMap.value.forEach((v, k) => { obj[k] = v })
+    await Preferences.set({ key: ACK_WAITING_KEY, value: JSON.stringify(obj) })
+  }
+
+  async function _loadAckWaiting() {
+    try {
+      const { value } = await Preferences.get({ key: ACK_WAITING_KEY })
+      if (!value) return
+      const now = Date.now()
+      const obj = JSON.parse(value)
+      const map = new Map<string, any>()
+      for (const [k, v] of Object.entries(obj)) {
+        const entry = v as any
+        if (entry.expiresAt > now) map.set(k, entry)
+      }
+      ackWaitingMap.value = map
+    } catch { /* 無視 */ }
+  }
+
+  /**
+   * ACK受信処理（BleMeshPlugin から MSG_ACK を受け取ったときに呼ぶ）
+   * @param ackedMsgId 元メッセージのID（MeshMessage.payload に入っている）
+   */
+  async function handleAck(ackedMsgId: string) {
+    if (!ackWaitingMap.value.has(ackedMsgId)) return
+    const entry = ackWaitingMap.value.get(ackedMsgId)!
+    ackWaitingMap.value.delete(ackedMsgId)
+    await _saveAckWaiting()
+
+    // メッセージステータスを delivered に更新
+    const conv = getOrCreateConversation(entry.peerPublicKey)
+    const msgs = messages.value.get(conv.id) ?? []
+    const msg = msgs.find(m => m.id === ackedMsgId)
+    if (msg) {
+      msg.status = 'delivered' as any
+      await _saveMessages(conv.id, msgs)
+      debugLogger.success('APP', `ACK received: msg delivered to ${entry.peerPublicKey.slice(0,16)}`)
+    }
+  }
+
+  /**
+   * ACK待ちメッセージを再送（peerFound時に呼ぶ）
+   * pendingQueue の flush と合わせて使う
+   */
+  // 再送クールダウン（同じメッセージを5分以内に再送しない）
+  const RETRY_COOLDOWN_MS = 5 * 60 * 1000
+
+  async function retryAckWaiting(targetPubkey: string) {
+    const now = Date.now()
+    const toRetry = [...ackWaitingMap.value.entries()]
+      .filter(([, v]) => {
+        if (v.peerPublicKey !== targetPubkey) return false
+        if (v.expiresAt <= now) return false
+        // クールダウン: 最後の送信から5分未満は再送しない
+        if (now - v.sentAt < RETRY_COOLDOWN_MS) return false
+        return true
+      })
+    if (toRetry.length === 0) return
+    debugLogger.info('APP', `retryAckWaiting: ${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
+    for (const [msgId, entry] of toRetry) {
+      try {
+        const { bleMessaging } = await import('@/services/bleMessaging')
+        const { bleService } = await import('@/services/bleService')
+        const bleAddr = bleService.getDeviceAddressByPubkey(targetPubkey)
+        if (!bleAddr) break
+        const ok = await bleMessaging.sendMessage(bleAddr, targetPubkey, entry.content, msgId)
+        if (ok) {
+          debugLogger.success('APP', `ACK-retry sent: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
+          // sentAtを更新してクールダウンをリセット
+          ackWaitingMap.value.set(msgId, { ...entry, sentAt: now })
+        }
+        await new Promise(r => setTimeout(r, 300))
+      } catch { break }
+    }
+    await _saveAckWaiting()
+  }
+
   // ── 保留キュー送信（BLEピア発見・Nostr接続確立時に呼ぶ） ──
   async function flushPendingQueue(targetPubkey?: string) {
     const now = Date.now()
@@ -321,9 +419,13 @@ export const useConversationsStore = defineStore('conversations', () => {
     for (const item of toSend) {
       const bleAddr = bleService.getDeviceAddressByPubkey(item.peerPublicKey)
       let ok = false
-      if (bleAddr) ok = await bleMessaging.sendMessage(bleAddr, item.peerPublicKey, item.content).catch(() => false)
-      if (!ok) {
-        try { await nostrService.sendEncryptedDM(item.peerPublicKey, item.content); ok = true } catch { }
+      if (bleAddr) ok = await bleMessaging.sendMessage(bleAddr, item.peerPublicKey, item.content, item.id).catch(() => false)
+      // BLE成功時も保険でNostrに送信、失敗時はNostrにフォールバック
+      const nostrPayload = JSON.stringify({ _mid: item.id, c: item.content })
+      if (ok) {
+        nostrService.sendEncryptedDM(item.peerPublicKey, nostrPayload).catch(() => {})
+      } else {
+        try { await nostrService.sendEncryptedDM(item.peerPublicKey, nostrPayload); ok = true } catch { }
       }
       if (ok) {
         sentIds.push(item.id)
@@ -540,6 +642,9 @@ export const useConversationsStore = defineStore('conversations', () => {
     getMessages,
     sendMessage,
     flushPendingQueue,
+    handleAck,
+    retryAckWaiting,
+    ackWaitingMap,
     markRetracted,
     pendingQueue,
     unsendMessage,

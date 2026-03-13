@@ -26,6 +26,7 @@ export interface BlePayload {
   c?: string     // content（msg時、平文 or 暗号化済み）
   av?: string    // avatarUri
   enc?: boolean  // trueのとき c は暗号化済み (E2EE)
+  mid?: string   // message ID（BLE↔Nostr重複排除用）
 }
 
 export interface IncomingBleRequest {
@@ -42,6 +43,8 @@ export interface IncomingBleMessage {
   content: string
   transport: 'ble'
   ts: number
+  mid?: string   // message ID（重複排除用）
+  type?: string  // 'msg_ack' など特殊パケット種別
 }
 
 export class BleMessagingService {
@@ -76,7 +79,23 @@ export class BleMessagingService {
 
     // wd_invite: payload はWiFi Direct MACアドレス（base64 JSONではない）
     // bleService.sendToAddress(..., 'wd_invite') で送られてくる
+    // MSG_ACK: BleMeshService から JS に渡された ACK パケット
+    // payload に元メッセージの msgId が入っている
+    if ((msg.type as string) === 'msg_ack') {
+      debugLogger.success('BLE', `BleMessaging: ACK received for ${msg.payload.slice(0,16)}`)
+      this.onMessage?.({
+        fromPubkey: msg.srcPubkey,
+        content: msg.payload,   // original msgId
+        transport: 'ble',
+        ts: Date.now(),
+        type: 'msg_ack',
+      })
+      return
+    }
+
     if (msg.type === 'wd_invite') {
+      // 自分が送ったwd_inviteがメッシュでエコーバックされてくるケースを除外
+      if (msg.srcPubkey === this.myPubkey) return
       const wdAddress = msg.payload?.trim() ?? ''
       if (wdAddress) {
         debugLogger.info('BLE', `BleMessaging: wd_invite from ${msg.srcPubkey.slice(0, 16)}`,
@@ -141,6 +160,7 @@ export class BleMessagingService {
             content: payload.c,
             transport: 'ble',
             ts: Date.now(),
+            mid: payload.mid,
           })
         }
         break
@@ -163,7 +183,7 @@ export class BleMessagingService {
   }
 
   /** BLE経由でチャットメッセージ送信（E2EE暗号化） */
-  async sendMessage(deviceAddress: string, dstPubkey: string, content: string): Promise<boolean> {
+  async sendMessage(deviceAddress: string, dstPubkey: string, content: string, msgId?: string): Promise<boolean> {
     let encContent = content
     let isEncrypted = false
     if (this.myPrivkey && dstPubkey) {
@@ -176,7 +196,7 @@ export class BleMessagingService {
     }
     return this._send(deviceAddress, dstPubkey, {
       t: 'msg', dn: this.myDisplayName, h: this.myHandle,
-      c: encContent, enc: isEncrypted,
+      c: encContent, enc: isEncrypted, mid: msgId,
     })
   }
 

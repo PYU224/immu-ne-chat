@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "BleMeshService"
@@ -33,6 +34,11 @@ class BleMeshService(private val context: Context) {
     private val peerTable = ConcurrentHashMap<String, DiscoveredPeer>()
     private val pubkeyToAddress = ConcurrentHashMap<String, String>()
     private val dedup = MessageDeduplicator(512)
+    private val chunkAssembler = ChunkAssembler()
+
+    /** チャンク送信の1データ単位(バイト)。ヘッダー込みで509バイト以内に収まる値 */
+    /** チャンクの生データ上限。Base64+JSONヘッダー込みで509バイト以内に収まる値: floor((509-85)/4)*3 = 318 */
+    private val CHUNK_DATA_BYTES = 318
 
     var onPeerFound: ((DiscoveredPeer) -> Unit)? = null
     var onPeerLost: ((String, String?) -> Unit)? = null
@@ -44,8 +50,6 @@ class BleMeshService(private val context: Context) {
     var onFileReceived: ((String, String, String, String) -> Unit)? = null
     var onWifiDirectPeerDisconnected: ((String) -> Unit)? = null
     var onOwnWdAddressReady: ((String) -> Unit)? = null
-    var onP2pStateChanged: ((Boolean) -> Unit)? = null
-    var onDiagnostic: ((String, String) -> Unit)? = null
 
     val wifiDirectManager: WifiDirectManager by lazy {
         WifiDirectManager(context).also { wd ->
@@ -53,8 +57,6 @@ class BleMeshService(private val context: Context) {
             wd.onPeerConnected        = { pubkey, isGO -> onWifiDirectPeerConnected?.invoke(pubkey, isGO) }
             wd.onPeerDisconnected     = { pubkey -> onWifiDirectPeerDisconnected?.invoke(pubkey) }
             wd.onOwnWdAddressReady    = { addr -> onOwnWdAddressReady?.invoke(addr) }
-            wd.onP2pStateChanged      = { enabled -> onP2pStateChanged?.invoke(enabled) }
-            wd.onDiagnostic           = { tag, msg -> onDiagnostic?.invoke(tag, msg) }
             // Bug 5 fix: file transfer callbacks were missing
             wd.onFileSendProgress     = { transferId, sent, total -> onFileSendProgress?.invoke(transferId, sent, total) }
             wd.onFileReceived         = { transferId, fileName, mimeType, base64 -> onFileReceived?.invoke(transferId, fileName, mimeType, base64) }
@@ -75,10 +77,12 @@ class BleMeshService(private val context: Context) {
         this.myDisplayName = displayName
         this.announceIntervalMs = announceInterval
         this.maxHops = maxHops.coerceIn(1, 3)
-        wifiDirectManager.myPubkey = pubkey
-        wifiDirectManager.initialize()
-        // DNS-SD: pubkeyをWiFi Directサービスとして登録（Android 10+のMAC匿名化対策）
-        wifiDirectManager.registerLocalService(pubkey)
+        wifiDirectManager.myPubkey = pubkey  // Bug 4 fix: required for TCP handshake
+        // WiFi Direct は Android 13 以下で BLE ラジオと干渉するため一時無効化
+        // discoverServices() が BLE スキャンを破壊する (Bug 20)
+        // 再有効化時は wifiDirectEnabled フラグで制御すること
+        // wifiDirectManager.initialize()
+        // wifiDirectManager.requestOwnAddress()
     }
 
     fun start(): Boolean {
@@ -165,6 +169,17 @@ class BleMeshService(private val context: Context) {
                                                    preparedWrite: Boolean, responseNeeded: Boolean,
                                                    offset: Int, value: ByteArray) {
             if (characteristic.uuid == BleUuids.CHAR_MESSAGE) {
+                // チャンクパケットかチェック
+                val chunkPkt = ChunkPacket.fromBytes(value)
+                if (chunkPkt != null) {
+                    val assembled = chunkAssembler.add(chunkPkt)
+                    if (assembled != null) {
+                        // 全チャンク揃った → 組み立て済みバイトを通常処理へ
+                        val msg = MeshMessage.fromBytes(assembled) ?: return
+                        handleIncomingMessage(msg, device.address)
+                    }
+                    return
+                }
                 val msg = MeshMessage.fromBytes(value)
                 if (msg != null) handleIncomingMessage(msg, device.address)
             }
@@ -273,7 +288,18 @@ class BleMeshService(private val context: Context) {
             characteristic: BluetoothGattCharacteristic
         ) {
             if (characteristic.uuid == BleUuids.CHAR_ANNOUNCE) {
-                val msg = MeshMessage.fromBytes(characteristic.value) ?: return
+                val rawValue = characteristic.value ?: return
+                // チャンクパケットかチェック
+                val chunkPkt2 = ChunkPacket.fromBytes(rawValue)
+                if (chunkPkt2 != null) {
+                    val assembled = chunkAssembler.add(chunkPkt2)
+                    if (assembled != null) {
+                        val msg = MeshMessage.fromBytes(assembled) ?: return
+                        handleIncomingMessage(msg, gatt.device.address)
+                    }
+                    return
+                }
+                val msg = MeshMessage.fromBytes(rawValue) ?: return
                 if (msg.type == MeshMessageType.ANNOUNCE) {
                     val peer = peerTable[gatt.device.address]
                     handleAnnounce(msg, gatt.device.address, peer?.rssi ?: -80)
@@ -421,10 +447,19 @@ class BleMeshService(private val context: Context) {
                 handleAnnounce(msg, fromAddress, rssi)
                 relayIfNeeded(msg, fromAddress)
             }
+            MeshMessageType.MSG_ACK -> {
+                // ACK受信: JS側に通知してdeliveredマーク
+                Log.d(TAG, "MSG_ACK received for msgId=${msg.payload}")
+                onMessageReceived?.invoke(msg, fromAddress, 0)
+            }
             MeshMessageType.MESSAGE, MeshMessageType.WD_INVITE -> {
                 val hopCount = maxHops - msg.ttl
                 if (msg.dstPubkey == null || msg.dstPubkey == myPubkey) {
                     onMessageReceived?.invoke(msg, fromAddress, hopCount)
+                    // MESSAGE受信時にACKを返送
+                    if (msg.type == MeshMessageType.MESSAGE && myPubkey.isNotEmpty()) {
+                        sendAck(msg, fromAddress)
+                    }
                 } else {
                     relayIfNeeded(msg, fromAddress)
                 }
@@ -433,6 +468,22 @@ class BleMeshService(private val context: Context) {
                 // WiFi Direct経由のファイル転送はWifiDirectManager側で処理するためここでは無視
             }
         }
+    }
+
+    /** メッセージ到達確認(ACK)を送信者に返送する */
+    private fun sendAck(originalMsg: MeshMessage, fromAddress: String) {
+        val ack = MeshMessage(
+            ttl       = 3,
+            type      = MeshMessageType.MSG_ACK,
+            srcPubkey = myPubkey,
+            dstPubkey = originalMsg.srcPubkey,
+            payload   = originalMsg.msgId   // 元msgIdをpayloadとして返す
+        )
+        val gatt = connectedClients[fromAddress] ?: return
+        Handler(Looper.getMainLooper()).postDelayed({
+            writeRawToGatt(gatt, ack.toBytes())
+            Log.d(TAG, "ACK sent for msgId=${originalMsg.msgId}")
+        }, 50L)
     }
 
     private fun handleAnnounce(msg: MeshMessage, fromAddress: String, rssi: Int) {
@@ -477,20 +528,64 @@ class BleMeshService(private val context: Context) {
         }
     }
 
-    private fun writeMessageToGatt(gatt: BluetoothGatt, data: ByteArray): Boolean {
+    /** 生バイト列を1パケットとして送信（509バイト上限） */
+    private fun writeRawToGatt(gatt: BluetoothGatt, data: ByteArray): Boolean {
         val service = gatt.getService(BleUuids.SERVICE) ?: return false
         val char = service.getCharacteristic(BleUuids.CHAR_MESSAGE) ?: return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return gatt.writeCharacteristic(char, data,
-                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
-                    BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            char.value = data
-            char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            @Suppress("DEPRECATION")
-            return gatt.writeCharacteristic(char)
+        if (data.size > 509) {
+            Log.e(TAG, "writeRawToGatt: data too large (${data.size} bytes), bug?")
+            return false
         }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(char, data,
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
+                        BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                char.value = data
+                char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                @Suppress("DEPRECATION")
+                gatt.writeCharacteristic(char)
+            }
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "writeRawToGatt: IllegalArgumentException: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * MeshMessage を送信する。509バイト以内ならそのまま、超過する場合は
+     * ChunkPacket に分割して順次送信する。
+     * @return 全パケット送信成功なら true
+     */
+    private fun writeMessageToGatt(gatt: BluetoothGatt, data: ByteArray): Boolean {
+        if (data.size <= 509) {
+            return writeRawToGatt(gatt, data)
+        }
+        // ── チャンク分割送信 ──────────────────────────────
+        val groupId = UUID.randomUUID().toString()
+        // データをCHUNK_DATA_BYTESバイトずつ分割
+        val chunks = data.toList().chunked(CHUNK_DATA_BYTES) { it.toByteArray() }
+        val total = chunks.size
+        Log.d(TAG, "writeMessageToGatt: chunking ${data.size} bytes into $total chunks (gid=$groupId)")
+        for ((idx, chunk) in chunks.withIndex()) {
+            val pkt = ChunkPacket(
+                groupId    = groupId,
+                chunkIdx   = idx,
+                chunkTotal = total,
+                data       = android.util.Base64.encodeToString(chunk, android.util.Base64.NO_WRAP)
+            )
+            val pktBytes = pkt.toBytes()
+            Log.d(TAG, "  chunk[$idx/$total] = ${pktBytes.size} bytes")
+            if (!writeRawToGatt(gatt, pktBytes)) {
+                Log.e(TAG, "writeMessageToGatt: chunk $idx send failed")
+                return false
+            }
+            // 連続書き込みの間にわずかなウェイトを入れてGATTキューを詰まらせない
+            Thread.sleep(100)
+        }
+        return true
     }
 
     // ============================================================
@@ -542,18 +637,6 @@ class BleMeshService(private val context: Context) {
         return wifiDirectManager?.sendFile(dstPubkey, transferId, fileName, mimeType, data) ?: false
     }
 
-    /**
-     * DNS-SDでピアのWiFi Directサービスをpubkeyをキーに検索し、接続する。
-     * Android 10+のMAC匿名化問題を回避する唯一の正しいアプローチ。
-     */
-    fun discoverAndConnectWifiDirect(peerPubkey: String) {
-        wifiDirectManager.discoverAndConnect(peerPubkey)
-    }
-
-    /** 自分の WiFi Direct MAC アドレスを返す（未取得なら null） */
-    fun getOwnWifiDirectAddress(): String? = wifiDirectManager.myWdAddress
-
-    /** WiFi Direct で繋がっているか */
     fun isWifiDirectConnected(peerPubkey: String): Boolean {
         return wifiDirectManager.isConnected(peerPubkey)
     }

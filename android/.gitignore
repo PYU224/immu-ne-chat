@@ -24,7 +24,7 @@ ble-mesh-plugin/node_modules/
 # ── Capacitor 生成ファイル ───────────────────────────────────
 # Webアセット（vite buildで再生成される）
 android/app/src/main/assets/public/
-# Capacitorが自動生成するconfig（capacitor.config.tsから再生成される）
+# Capacitorが自動生成するconfig（capacitor.config.tsから再生成）
 android/app/src/main/assets/capacitor.config.json
 android/app/src/main/assets/capacitor.plugins.json
 android/app/src/main/res/xml/config.xml
@@ -59,16 +59,12 @@ android/out/
 proguard/
 
 # ── 署名鍵（リリースビルド用）──────────────────────────────
-# 秘密鍵は絶対にpushしない
 *.jks
 *.keystore
-# ただし fastlane の keystore.properties は除外 (パスのみ記載なら入れてもよい)
-# keystore.properties
 
 # ── ログ・一時ファイル ───────────────────────────────────────
 *.log
 *.hprof
-*.ap_
 
 # ── fastlane ────────────────────────────────────────────────
 fastlane/report.xml
@@ -76,7 +72,6 @@ fastlane/Preview.html
 fastlane/screenshots/
 fastlane/test_output/
 fastlane/readme.md
-# fastlane/metadata/ と fastlane/Fastfile はpushする（IzzyOnDroid用）
 
 # ── lint ────────────────────────────────────────────────────
 android/lint/intermediates/

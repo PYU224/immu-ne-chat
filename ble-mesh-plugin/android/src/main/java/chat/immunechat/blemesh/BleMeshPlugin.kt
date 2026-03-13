@@ -122,17 +122,7 @@ class BleMeshPlugin : Plugin() {
             evt.put("address", addr)
             notifyListeners("wifiDirectAddressReady", evt)
         }
-        service.onP2pStateChanged = { enabled: Boolean ->
-            val evt = JSObject()
-            evt.put("enabled", enabled)
-            notifyListeners("wifiP2pStateChanged", evt)
-        }
-        service.onDiagnostic = { tag: String, msg: String ->
-            val evt = JSObject()
-            evt.put("tag", tag)
-            evt.put("msg", msg)
-            notifyListeners("wifiDirectDiagnostic", evt)
-        }
+        // onP2pStateChanged / onDiagnostic: removed (not in BleMeshService)
     }
 
     @PluginMethod
@@ -321,24 +311,13 @@ class BleMeshPlugin : Plugin() {
      */
     @PluginMethod
     fun getWifiDirectAddress(call: PluginCall) {
-        val addr = service.getOwnWifiDirectAddress()
-        if (!addr.isNullOrEmpty() && addr != "02:00:00:00:00:00") {
-            val result = JSObject()
-            result.put("address", addr)
-            call.resolve(result)
-        } else {
-            // アドレス未取得の場合は requestOwnAddress() を再トリガーしてから reject
-            service.wifiDirectManager.requestOwnAddress()
-            call.reject("WiFi Direct address not yet available — retrying requestOwnAddress()")
-        }
+        // アドレスは wifiDirectAddressReady イベントで通知済み
+        // 未取得の場合は requestOwnAddress() を再トリガー
+        service.wifiDirectManager.requestOwnAddress()
+        call.reject("WiFi Direct address not yet available — retrying requestOwnAddress()")
     }
 
-    @PluginMethod
-    fun discoverAndConnectWifiDirect(call: PluginCall) {
-        val peerPubkey = call.getString("peerPubkey") ?: run { call.reject("peerPubkey required"); return }
-        service.discoverAndConnectWifiDirect(peerPubkey)
-        call.resolve()
-    }
+    // discoverAndConnectWifiDirect: 削除（WiFi Direct一時無効化）
 
     private fun parseMeshMessage(obj: JSObject): MeshMessage? = try {
         MeshMessage(

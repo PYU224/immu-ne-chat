@@ -69,6 +69,10 @@ class WifiDirectManager(private val context: Context) {
     private var serverSocket: ServerSocket? = null
     private val activeSockets = ConcurrentHashMap<String, Socket>()  // pubkey → Socket
     private val running = AtomicBoolean(false)
+    /** DNS-SD discoverServices実行中フラグ（並走防止） */
+    private val isServiceDiscovering = AtomicBoolean(false)
+    /** ピアごとの最終DNS-SD試行時刻（ms）- 30秒以内の再試行を抑制 */
+    private val lastDiscoverAttemptMs = ConcurrentHashMap<String, Long>()
 
     // wdAddr → pubkey のマッピング（BLE 側が connect() 時に渡す）
     private val wdAddrToPubkey = ConcurrentHashMap<String, String>()
@@ -85,13 +89,27 @@ class WifiDirectManager(private val context: Context) {
                 WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                     val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
                     val enabled = state == WifiP2pManager.WIFI_P2P_STATE_ENABLED
-                    Log.i(TAG, "WiFi P2P state: ${if (enabled) "ENABLED" else "DISABLED (code=$state)"}")
+                    val msg = "WiFi P2P state: ${if (enabled) "ENABLED" else "DISABLED (code=$state)"}"
+                    Log.i(TAG, msg)
+                    onDiagnostic?.invoke("WD", msg)
                     onP2pStateChanged?.invoke(enabled)
-                    // P2P が有効になったタイミングでアドレス取得を試みる
                     if (enabled && myWdAddress == null) {
-                        Log.i(TAG, "P2P just enabled — calling requestOwnAddress()")
                         requestOwnAddress()
                     }
+                }
+
+                WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                    val msg = "PEERS_CHANGED — discoverServices 中にピア変化"
+                    Log.i(TAG, msg)
+                    onDiagnostic?.invoke("WD", msg)
+                }
+
+                WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION -> {
+                    val started = intent.getIntExtra(WifiP2pManager.EXTRA_DISCOVERY_STATE, -1) ==
+                        WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED
+                    val msg = "P2P discovery: ${if (started) "STARTED" else "STOPPED"}"
+                    Log.i(TAG, msg)
+                    onDiagnostic?.invoke("WD", msg)
                 }
 
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
@@ -116,8 +134,6 @@ class WifiDirectManager(private val context: Context) {
                         intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        // Android 10+: deviceAddress は 02:00:00:00:00:00 になるため
-                        // requestDeviceInfo() で取得し直す
                         requestOwnAddress()
                     } else {
                         device?.deviceAddress?.let {
@@ -141,6 +157,8 @@ class WifiDirectManager(private val context: Context) {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION)
         }
         // Android 14 (API 34) 以降は RECEIVER_NOT_EXPORTED or RECEIVER_EXPORTED が必須。
         // WiFi P2P のシステムブロードキャストは外部アプリから送られるわけではないので NOT_EXPORTED で OK。
@@ -210,6 +228,21 @@ class WifiDirectManager(private val context: Context) {
 
     fun discoverAndConnect(peerPubkey: String) {
         val diag: (String) -> Unit = { msg -> Log.i(TAG, msg); onDiagnostic?.invoke("WD", msg) }
+
+        // 30秒以内に同じピアへ試行済みならスキップ
+        val lastAttempt = lastDiscoverAttemptMs[peerPubkey] ?: 0L
+        if (System.currentTimeMillis() - lastAttempt < 30_000) {
+            diag("DNS-SD 試行スキップ (30秒デバウンス): peerPubkey=${peerPubkey.take(16)}")
+            return
+        }
+        lastDiscoverAttemptMs[peerPubkey] = System.currentTimeMillis()
+
+        // 既にdiscoverServices実行中なら並走させない
+        if (!isServiceDiscovering.compareAndSet(false, true)) {
+            diag("DNS-SD 試行スキップ (discoverServices実行中)")
+            return
+        }
+
         diag("DNS-SD 検索開始: peerPubkey=${peerPubkey.take(16)}")
 
         val txtListener = WifiP2pManager.DnsSdTxtRecordListener { _, txtMap, device ->
@@ -217,24 +250,72 @@ class WifiDirectManager(private val context: Context) {
             diag("DNS-SD TXT発見: pubkey=${foundPubkey.take(16)} mac=${device.deviceAddress}")
             if (foundPubkey == peerPubkey) {
                 diag("ピアWD MAC確定: ${device.deviceAddress} — connect() 開始")
+                isServiceDiscovering.set(false)
                 connect(device.deviceAddress, peerPubkey)
             }
         }
         val svcListener = WifiP2pManager.DnsSdServiceResponseListener { _, _, _ -> }
         wifiP2pManager.setDnsSdResponseListeners(channel, svcListener, txtListener)
 
-        val req = WifiP2pDnsSdServiceRequest.newInstance()
-        wifiP2pManager.addServiceRequest(channel, req,
-            object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    wifiP2pManager.discoverServices(channel,
-                        object : WifiP2pManager.ActionListener {
-                            override fun onSuccess() { diag("discoverServices 開始") }
-                            override fun onFailure(r: Int) { diag("discoverServices 失敗 reason=$r") }
-                        })
-                }
-                override fun onFailure(r: Int) { diag("addServiceRequest 失敗 reason=$r") }
-            })
+        // 前回のリクエストをクリアしてから新規追加（累積防止）
+        wifiP2pManager.clearServiceRequests(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                val req = WifiP2pDnsSdServiceRequest.newInstance()
+                wifiP2pManager.addServiceRequest(channel, req,
+                    object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            // discoverServices はピア探索を内包するので discoverPeers() は不要
+                            wifiP2pManager.discoverServices(channel,
+                                object : WifiP2pManager.ActionListener {
+                                    override fun onSuccess() { diag("discoverServices 開始") }
+                                    override fun onFailure(r: Int) {
+                                        diag("discoverServices 失敗 reason=$r")
+                                        isServiceDiscovering.set(false)
+                                    }
+                                })
+                        }
+                        override fun onFailure(r: Int) {
+                            diag("addServiceRequest 失敗 reason=$r")
+                            isServiceDiscovering.set(false)
+                        }
+                    })
+            }
+            override fun onFailure(r: Int) {
+                diag("clearServiceRequests 失敗 reason=$r — そのまま追加を試みる")
+                val req = WifiP2pDnsSdServiceRequest.newInstance()
+                wifiP2pManager.addServiceRequest(channel, req,
+                    object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            wifiP2pManager.discoverServices(channel,
+                                object : WifiP2pManager.ActionListener {
+                                    override fun onSuccess() { diag("discoverServices 開始 (fallback)") }
+                                    override fun onFailure(r2: Int) {
+                                        diag("discoverServices 失敗 reason=$r2 (fallback)")
+                                        isServiceDiscovering.set(false)
+                                    }
+                                })
+                        }
+                        override fun onFailure(r2: Int) {
+                            diag("addServiceRequest 失敗 reason=$r2 (fallback)")
+                            isServiceDiscovering.set(false)
+                        }
+                    })
+            }
+        })
+
+        // 10秒後にフラグをリセット（TXTリスナーが発火しなかった場合のフォールバック）
+        scope.launch {
+            delay(45_000)
+            if (isServiceDiscovering.compareAndSet(true, false)) {
+                val msg = "discoverServices タイムアウト (45s) — 30秒後にリトライ"
+                Log.w(TAG, msg); onDiagnostic?.invoke("WD", msg)
+                // 30秒後にデバウンスをリセットして自動リトライ
+                delay(30_000)
+                lastDiscoverAttemptMs.remove(peerPubkey)
+                diag("DNS-SD 自動リトライ: peerPubkey=${peerPubkey.take(16)}")
+                discoverAndConnect(peerPubkey)
+            }
+        }
     }
 
     // ── ピアへの接続要求 ─────────────────────────────────────────

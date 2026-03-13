@@ -42,6 +42,10 @@ export class BleService {
   onWifiDirectPeerDisconnected?: (pubkey: string) => void
 
   ownWdAddress: string | null = null
+  /** wd_invite送信デバウンス: 同一ピアへの再送を60秒間抑制 */
+  private wdInviteSentAt = new Map<string, number>()
+  /** discoverAndConnect デバウンス: 同一ピアへの再試行を30秒間抑制 */
+  private wdConnectAttemptAt = new Map<string, number>()
 
   async startForeground(): Promise<void> {
     try {
@@ -263,23 +267,41 @@ export class BleService {
    *  自分のMACアドレスは不要。相手のpubkeyでサービス検索してMACを得る。
    */
   async sendWdInvite(deviceAddress: string, myPubkey: string, peerPubkey: string): Promise<void> {
+    // 60秒以内に同じピアへ送信済みならスキップ（ループ抑制）
+    const lastSent = this.wdInviteSentAt.get(peerPubkey) ?? 0
+    if (Date.now() - lastSent < 60_000) return
+    this.wdInviteSentAt.set(peerPubkey, Date.now())
+
     debugLogger.info('BLE', `WD接続開始 (DNS-SD) → ${peerPubkey.slice(0,16)}`)
-    // 自分側でDNS-SDによるピア検索＆接続を開始
+    // BLE招待を先に送ってから自分もDNS-SD検索開始（順序が重要）
+    try {
+      await this.sendToAddress(deviceAddress, myPubkey, peerPubkey, 'dns-sd', 'wd_invite', 1)
+      debugLogger.info('BLE', `wd_invite (DNS-SD trigger) sent → ${peerPubkey.slice(0,16)}`)
+    } catch (e: any) {
+      debugLogger.warn('BLE', `wd_invite send failed: ${e?.message} — 3秒後リトライ`)
+      // peerFound直後はGATT未確立で失敗する。3秒後にリトライ
+      setTimeout(async () => {
+        try {
+          await this.sendToAddress(deviceAddress, myPubkey, peerPubkey, 'dns-sd', 'wd_invite', 1)
+          debugLogger.info('BLE', `wd_invite retry OK → ${peerPubkey.slice(0,16)}`)
+        } catch { /* 失敗してもDNS-SD側で対応 */ }
+      }, 3000)
+    }
     try {
       await (BleMesh as any).discoverAndConnectWifiDirect?.({ peerPubkey })
       debugLogger.info('BLE', 'discoverAndConnectWifiDirect 開始')
     } catch (e: any) {
       debugLogger.warn('BLE', `discoverAndConnectWifiDirect error: ${e?.message}`)
     }
-    // BLEで相手にも接続準備を促す（payloadはダミー "dns-sd"）
-    await this.sendToAddress(deviceAddress, myPubkey, peerPubkey, 'dns-sd', 'wd_invite', 1)
-    debugLogger.info('BLE', `wd_invite (DNS-SD trigger) sent → ${peerPubkey.slice(0,16)}`)
   }
 
   /** BLE wd_invite 受信時: 送信者のpubkeyでDNS-SD検索して接続 */
   async connectWifiDirect(wdAddress: string, peerPubkey: string): Promise<void> {
-    // wdAddressは旧フォーマット互換で受け取るが使わない
-    // peerPubkeyでDNS-SD検索して接続
+    // 30秒以内に同じピアへ試行済みならスキップ（ループ抑制）
+    const lastAttempt = this.wdConnectAttemptAt.get(peerPubkey) ?? 0
+    if (Date.now() - lastAttempt < 30_000) return
+    this.wdConnectAttemptAt.set(peerPubkey, Date.now())
+
     debugLogger.info('BLE', `wd_invite受信 → DNS-SD接続開始 peer=${peerPubkey.slice(0,16)}`)
     try {
       await (BleMesh as any).discoverAndConnectWifiDirect?.({ peerPubkey })

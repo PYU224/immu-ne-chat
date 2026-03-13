@@ -82,6 +82,15 @@
             >
               <!-- Markdownレンダリング -->
               <div class="message-content" v-html="renderMarkdown(msg.content)" />
+              <!-- OGPプレビュー -->
+              <template v-if="ogpMap.get(msg.id)?.length">
+                <OgpPreview
+                  v-for="(ogp, oi) in ogpMap.get(msg.id)"
+                  :key="oi"
+                  :ogp="ogp"
+                  class="ogp-preview-wrapper"
+                />
+              </template>
 
               <!-- 添付ファイル -->
               <div v-if="(msg.attachments?.length ?? 0) > 0" class="attachments">
@@ -97,10 +106,10 @@
                 </div>
               </div>
 
-              <!-- メッセージメタ -->
+              <!-- メッセージメタ（右下インライン） -->
               <div class="message-meta">
                 <span class="message-time">{{ formatTime(msg.createdAt) }}</span>
-                <span v-if="isMyMessage(msg)" class="message-status">{{ statusLabel(msg.status) }}</span>
+                <span v-if="isMyMessage(msg)" :class="['message-status', msg.status]">{{ statusLabel(msg.status) }}</span>
               </div>
               <!-- 保留中メッセージの再送ボタン -->
               <span
@@ -126,9 +135,9 @@
             v-model="inputText"
             :placeholder="t('chat.placeholder')"
             :rows="1"
-            auto-grow
+            :auto-grow="true"
             class="message-input"
-            @keydown.enter.exact.prevent="sendMessage"
+            @keydown.enter.exact="onEnterKey"
           />
 
           <ion-button
@@ -168,12 +177,15 @@ import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { marked } from 'marked'
+import { extractUrls, fetchOgp, type OgpData } from '@/services/ogpService'
+import OgpPreview from '@/components/OgpPreview.vue'
 import { useAccountStore } from '@/stores/account'
 import { useConversationsStore } from '@/stores/conversations'
 import type { Message, MessageTransport } from '@/types'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
 import { debugLogger } from '@/services/debugLogger'
+import { Capacitor } from '@capacitor/core'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
 import { useSettingsStore } from '@/stores/settings'
@@ -201,6 +213,30 @@ const displayMessages = computed(() =>
 // BLEで相手が見えている場合はBLE表示
 const isBleAvailable = computed(() => !!bleService.getDeviceAddressByPubkey(peerPubkey.value))
 const isWdConnected = ref(false)
+// モバイル判定: Android/iOS ではEnterで改行、送信ボタンで送信
+const isMobile = Capacitor.getPlatform() !== 'web'
+
+// OGPプレビュー: msg.id → OgpData のマップ
+const ogpMap = ref<Map<string, OgpData[]>>(new Map())
+
+async function loadOgpForMessage(msg: Message) {
+  if (ogpMap.value.has(msg.id)) return
+  // 先にマーク（重複fetch防止）
+  ogpMap.value.set(msg.id, [])
+  const urls = extractUrls(msg.content)
+  if (urls.length === 0) return
+  // 並列で全URL取得（最大5件）
+  const results = await Promise.all(urls.map(u => fetchOgp(u)))
+  const ogps = results.filter((o): o is OgpData => o !== null && o.url !== undefined)
+  // Vue 3 リアクティビティ: Map を新しいインスタンスに置き換えて確実に検知
+  const next = new Map(ogpMap.value)
+  next.set(msg.id, ogps)
+  ogpMap.value = next
+  // OGP読み込みでメッセージ高さが変わるため、最下部付近なら再スクロール
+  if (isNearBottom.value) {
+    nextTick(() => scrollToBottom())
+  }
+}
 
 // WiFi Direct接続状態を定期チェック
 let wdCheckTimer: ReturnType<typeof setInterval> | null = null
@@ -294,11 +330,25 @@ function statusLabel(status: string): string {
   return map[status] ?? status
 }
 
+
+function onEnterKey(e: KeyboardEvent) {
+  if (isMobile) {
+    // モバイル: Enter は改行（デフォルト動作に任せる）
+    return
+  }
+  // PC: Enter で送信（Shift+Enter は textarea のデフォルトで改行）
+  e.preventDefault()
+  sendMessage()
+}
+
 async function sendMessage() {
   const text = inputText.value.trim()
   if (!text) return
   inputText.value = ''
   await conversationsStore.sendMessage(peerPubkey.value, text)
+  // 送信後すぐにOGP取得（watchのタイミング待ちを避ける）
+  const lastMsg = displayMessages.value[displayMessages.value.length - 1]
+  if (lastMsg && !ogpMap.value.has(lastMsg.id)) loadOgpForMessage(lastMsg)
   await nextTick()
   scrollToBottom()
 }
@@ -511,15 +561,20 @@ function onScroll(ev: any) {
 }
 
 watch(displayMessages, (newMsgs, oldMsgs) => {
-  if (!oldMsgs || newMsgs.length <= oldMsgs.length) return
-  const added = newMsgs[newMsgs.length - 1]
-  const isMine = added ? isMyMessage(added) : false
-  if (isMine || isNearBottom.value) {
-    // 自分が送ったか最下部付近にいる場合は自動スクロール
-    nextTick(() => scrollToBottom())
-  } else {
-    hasNewMessages.value = true
+  const lengthChanged = !oldMsgs || newMsgs.length > oldMsgs.length
+  if (lengthChanged) {
+    const added = newMsgs[newMsgs.length - 1]
+    const isMine = added ? isMyMessage(added) : false
+    if (isMine || isNearBottom.value) {
+      nextTick(() => scrollToBottom())
+    } else {
+      hasNewMessages.value = true
+    }
   }
+  // OGP: 長さ変化に関わらず未処理メッセージをチェック（送信側も含む）
+  newMsgs.forEach(msg => {
+    if (!ogpMap.value.has(msg.id)) loadOgpForMessage(msg)
+  })
 })
 
 onUnmounted(() => {
@@ -536,6 +591,11 @@ onMounted(async () => {
   await conversationsStore.markAsRead(conversation.value.id)
   await nextTick()
   scrollToBottom(false)  // 初回は即座にスクロール
+  // 既存メッセージのOGP取得
+  // 初期表示: OGP取得完了後にスクロール位置を最下部に補正
+  await Promise.allSettled(displayMessages.value.map(msg => loadOgpForMessage(msg)))
+  await nextTick()
+  scrollToBottom()
   isNearBottom.value = true
 
   // プロフィールが未取得の場合: BLEピア情報 → Nostr の順で補完
@@ -622,7 +682,7 @@ onMounted(async () => {
   display: flex;
   align-items: flex-end;
   gap: 6px;
-  max-width: 82%;
+  max-width: 86%;
 }
 .msg-row.me {
   align-self: flex-end;
@@ -661,9 +721,11 @@ onMounted(async () => {
 
 /* ── バブル本体 ── */
 .message-bubble {
-  padding: 8px 12px;
+  padding: 8px 12px 6px;
   border-radius: 16px;
   word-break: break-word;
+  /* 長文でも max-width を超えない */
+  overflow-wrap: anywhere;
 }
 .message-bubble.me {
   background: #cce8ff;
@@ -676,19 +738,44 @@ onMounted(async () => {
   color: #1a1a1a;
   box-shadow: 0 1px 2px rgba(0,0,0,0.08);
 }
-.message-content { font-size: 0.95rem; line-height: 1.5; }
-.message-content :deep(p) { margin: 0; }
+.message-content {
+  font-size: 0.95rem;
+  line-height: 1.55;
+  white-space: pre-wrap;      /* 改行を保持 */
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.ogp-preview-wrapper { margin-top: 6px; }
+.message-content :deep(p) { margin: 0 0 0.2em; }
+.message-content :deep(p:last-child) { margin-bottom: 0; }
 .message-content :deep(code) {
   background: rgba(0,0,0,0.08);
-  padding: 2px 4px; border-radius: 4px; font-size: 0.85em;
+  padding: 2px 5px; border-radius: 4px; font-size: 0.85em;
 }
+.message-content :deep(a) {
+  color: #3b82f6;
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+/* 時刻・ステータスを右寄せ・小さく */
 .message-meta {
-  display: flex; gap: 4px;
+  display: flex;
+  gap: 3px;
   justify-content: flex-end;
-  margin-top: 3px;
+  align-items: center;
+  margin-top: 4px;
+  /* 長文のときはバブル幅に合わせて折り返さないよう */
+  flex-shrink: 0;
 }
-.message-time, .message-status { font-size: 10px; color: #888; }
-.message-status.pending { color: #f59e0b; }  /* 保留中はオレンジ */
+.message-time { font-size: 10px; color: rgba(0,0,0,0.38); }
+.message-bubble.me .message-time { color: rgba(0,0,0,0.45); }
+.message-status { font-size: 10px; color: rgba(0,0,0,0.38); }
+.message-status.sending { color: #94a3b8; }
+.message-status.sent    { color: #64748b; }
+.message-status.pending { color: #f59e0b; }
+.message-status.delivered { color: #22c55e; }
+.message-status.retracted { color: #94a3b8; }
 
 /* 添付 */
 .attachments { margin-top: 6px; }
