@@ -73,6 +73,17 @@ async function saveToPrefs(url: string, data: OgpData): Promise<void> {
   } catch { /* 保存失敗は無視 */ }
 }
 
+// ── 文字コード処理 ────────────────────────────────────────
+/** TextDecoder が認識する名前に正規化 */
+function normalizeCharset(raw: string): string {
+  const s = raw.toLowerCase().replace(/[-_]/g, '')
+  if (s === 'shiftjis' || s === 'xsjis' || s === 'sjis' || s === 'shift_jis') return 'shift-jis'
+  if (s === 'eucjp' || s === 'xeucjp') return 'euc-jp'
+  if (s === 'iso2022jp') return 'iso-2022-jp'
+  if (s === 'utf8') return 'utf-8'
+  return raw
+}
+
 // ── DOMParser でOGP抽出 ───────────────────────────────────
 function parseOgpWithDom(html: string, url: string): OgpData | null {
   try {
@@ -137,13 +148,22 @@ async function _fetchOgp(url: string): Promise<OgpData | null> {
 
   // 3. ネット取得
   try {
+    // responseType: 'arraybuffer' でバイト列のまま受け取る。
+    // text モードだと OkHttp が UTF-8 でデコードし、Shift-JIS 等が
+    // U+FFFD に置換されて不可逆になるため。
+    // Capacitor は arraybuffer を Base64 文字列として返す。
     const res = await CapacitorHttp.get({
       url,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36',
+        // デスクトップUAを使う: fc2 wiki等はモバイルUAに対してShift-JIS版を
+        // デスクトップUAに対してUTF-8版を返す。デスクトップ版の方が情報も多い。
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html',
+        // gzip無効化: arraybuffer受け取り時にOkHttpが圧縮済みバイト列を
+        // そのまま返すケースがあるため identity を指定する
+        'Accept-Encoding': 'identity',
       },
-      // responseType を指定しない → Capacitor はデフォルトで text として返す
+      responseType: 'arraybuffer',
       readTimeout: 10000,
       connectTimeout: 6000,
     })
@@ -152,15 +172,46 @@ async function _fetchOgp(url: string): Promise<OgpData | null> {
       memCache.set(url, null); return null
     }
 
-    // res.data が string でない（Capacitorが自動JSONパースした）場合
-    let html: string
+    // Capacitor の arraybuffer は Base64 文字列として届く
+    let bytes: Uint8Array
     if (typeof res.data === 'string') {
-      html = res.data
-    } else if (res.data && typeof res.data === 'object') {
-      // オブジェクトになってしまった場合はHTMLではないのでnull
-      memCache.set(url, null); return null
+      // Base64 → Uint8Array
+      const binaryStr = atob(res.data)
+      bytes = new Uint8Array(binaryStr.length)
+      for (let i = 0; i < binaryStr.length; i++) {
+        bytes[i] = binaryStr.charCodeAt(i)
+      }
+    } else if (res.data instanceof ArrayBuffer) {
+      bytes = new Uint8Array(res.data)
     } else {
       memCache.set(url, null); return null
+    }
+
+    // charset を2段階で検出する：
+    //   1. Content-Type ヘッダー（信頼度高）
+    //   2. <meta charset> タグ（ASCII部分はShift-JIS/EUC-JPでも読める）
+    const ctEntry = Object.entries(res.headers ?? {})
+      .find(([k]) => k.toLowerCase() === 'content-type')
+    const ct = ctEntry?.[1] ?? ''
+    const ctCharset = ct.match(/charset=([^\s;]+)/i)?.[1] ?? ''
+
+    // まず UTF-8 として仮デコードして <meta charset> を探す
+    // （ASCII互換エンコーディングはメタタグ部分は読める）
+    const headPreview = new TextDecoder('utf-8', { fatal: false })
+      .decode(bytes.slice(0, 2000))
+    const metaCharset =
+      headPreview.match(/<meta[^>]+charset=["']?\s*([^"'\s;>]+)/i)?.[1] ??
+      headPreview.match(/charset=([^"'\s;>]+)/i)?.[1] ?? ''
+
+    const rawCharset = ctCharset || metaCharset || 'utf-8'
+    const charset = normalizeCharset(rawCharset)
+
+    // 正しい charset でデコード
+    let html: string
+    try {
+      html = new TextDecoder(charset, { fatal: false }).decode(bytes)
+    } catch {
+      html = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
     }
 
     // HTMLかどうか簡易チェック（先頭200文字だけ見る）
@@ -169,7 +220,6 @@ async function _fetchOgp(url: string): Promise<OgpData | null> {
       memCache.set(url, null); return null
     }
 
-    // res.data 自体が巨大なのでDOMParserに渡す前にメモリを節約する
     // </head> が見つかればその前だけ、なければ先頭12KBに切る
     const headEnd = html.toLowerCase().indexOf('</head>')
     const htmlForParse = headEnd > 0

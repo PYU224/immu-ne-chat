@@ -283,6 +283,16 @@ export const useConversationsStore = defineStore('conversations', () => {
           debugLogger.success('APP', `BLE send OK to ${peerPublicKey.slice(0,16)}`)
           // ACK待ちキューに追加（受信側からACKが届いたらdeliveredにマーク）
           const now = Date.now()
+          // 上限5件: 超えたら最古エントリを削除（同一ピア対象のみ）
+          const ACK_QUEUE_MAX = 5
+          const peerEntries = [...ackWaitingMap.value.entries()]
+            .filter(([, v]) => v.peerPublicKey === peerPublicKey)
+            .sort(([, a], [, b]) => a.sentAt - b.sentAt)
+          if (peerEntries.length >= ACK_QUEUE_MAX) {
+            const [oldestId] = peerEntries[0]
+            ackWaitingMap.value.delete(oldestId)
+            debugLogger.debug('APP', `ACK queue full — dropped oldest: ${oldestId.slice(0,16)}`)
+          }
           ackWaitingMap.value.set(messageId, {
             peerPublicKey, content, attachments,
             sentAt: now, expiresAt: now + ACK_TTL_MS,
@@ -345,7 +355,20 @@ export const useConversationsStore = defineStore('conversations', () => {
         const entry = v as any
         if (entry.expiresAt > now) map.set(k, entry)
       }
-      ackWaitingMap.value = map
+      // 起動時にも上限チェック: ピアごとに最新5件のみ残す
+      const ACK_QUEUE_MAX = 5
+      const byPeer = new Map<string, Array<[string, any]>>()
+      for (const [k, v] of map.entries()) {
+        const pk = v.peerPublicKey
+        if (!byPeer.has(pk)) byPeer.set(pk, [])
+        byPeer.get(pk)!.push([k, v])
+      }
+      const trimmed = new Map<string, any>()
+      for (const entries of byPeer.values()) {
+        entries.sort(([, a], [, b]) => b.sentAt - a.sentAt) // 新しい順
+        entries.slice(0, ACK_QUEUE_MAX).forEach(([k, v]) => trimmed.set(k, v))
+      }
+      ackWaitingMap.value = trimmed
     } catch { /* 無視 */ }
   }
 
@@ -374,8 +397,12 @@ export const useConversationsStore = defineStore('conversations', () => {
    * ACK待ちメッセージを再送（peerFound時に呼ぶ）
    * pendingQueue の flush と合わせて使う
    */
-  // 再送クールダウン（同じメッセージを5分以内に再送しない）
-  const RETRY_COOLDOWN_MS = 5 * 60 * 1000
+  // 再送クールダウン（同じメッセージを1分以内に再送しない）
+  const RETRY_COOLDOWN_MS = 60 * 1000
+  // 1回のpeerFoundで再送する最大件数（GATT輻輳防止）
+  const RETRY_MAX_PER_PEER = 3
+  // 多重実行防止フラグ（同一ピアへの並行実行をブロック）
+  const retryInFlight = new Set<string>()
 
   async function retryAckWaiting(targetPubkey: string) {
     const now = Date.now()
@@ -388,8 +415,13 @@ export const useConversationsStore = defineStore('conversations', () => {
         return true
       })
     if (toRetry.length === 0) return
-    debugLogger.info('APP', `retryAckWaiting: ${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
-    for (const [msgId, entry] of toRetry) {
+    // 多重実行防止: 同一ピアへの retryAckWaiting が並行実行されないようにする
+    if (retryInFlight.has(targetPubkey)) return
+    retryInFlight.add(targetPubkey)
+    // 1回のpeerFoundで送る上限（GATT輻輳防止）
+    const limited = toRetry.slice(0, RETRY_MAX_PER_PEER)
+    debugLogger.info('APP', `retryAckWaiting: ${limited.length}/${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
+    for (const [msgId, entry] of limited) {
       try {
         const { bleMessaging } = await import('@/services/bleMessaging')
         const { bleService } = await import('@/services/bleService')
@@ -401,9 +433,11 @@ export const useConversationsStore = defineStore('conversations', () => {
           // sentAtを更新してクールダウンをリセット
           ackWaitingMap.value.set(msgId, { ...entry, sentAt: now })
         }
-        await new Promise(r => setTimeout(r, 300))
+        // GATTの書き込みキューが詰まらないよう500msインターバル
+        await new Promise(r => setTimeout(r, 500))
       } catch { break }
     }
+    retryInFlight.delete(targetPubkey)
     await _saveAckWaiting()
   }
 

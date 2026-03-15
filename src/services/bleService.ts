@@ -32,6 +32,15 @@ function rssiToDistance(rssi: number): number {
 export class BleService {
   private initialized = false
   private peerMap = new Map<string, NearbyBLEPeer>()
+  // peerLost後もBLEアドレスを一定時間保持するキャッシュ
+  // GATTの物理接続はスキャン途切れ後も継続するため60秒の猶予を持つ
+  private lostPeerCache = new Map<string, { address: string; expireAt: number }>()
+  private static readonly LOST_PEER_TTL_MS = 60_000
+
+  // 自分のidentity（updateIdentity()で再利用）
+  private myPublicKey = ''
+  private myHandle = ''
+  private myDisplayName = ''
 
   onPeersChanged?: (peers: NearbyBLEPeer[]) => void
   onPeerLost?: (pubkey?: string, address?: string) => void
@@ -68,6 +77,11 @@ export class BleService {
     myDisplayName: string,
     maxHops = 3,
   ): Promise<void> {
+    // identity を常に最新に保つ（updateIdentity()で参照）
+    this.myPublicKey = myPublicKey
+    this.myHandle = myHandle
+    this.myDisplayName = myDisplayName
+
     if (this.initialized) {
       debugLogger.debug('BLE', 'initialize() skipped — already initialized')
       return
@@ -141,6 +155,8 @@ export class BleService {
       })
       const foundPeer = this.peerMap.get(p.deviceAddress)
       if (foundPeer) this.onPeerFound?.(foundPeer)
+      // peerFoundしたのでlostキャッシュをクリア（pubkeyが判明したpeerのみ）
+      if (foundPeer?.pubkey) this.lostPeerCache.delete(foundPeer.pubkey)
       this.onPeersChanged?.(this._getSorted())
     })
 
@@ -148,6 +164,13 @@ export class BleService {
       debugLogger.warn('BLE', `peerLost: ${event.deviceAddress}`,
         `pubkey=${event.pubkey?.slice(0,16) ?? 'none'}`)
       this.peerMap.delete(event.deviceAddress)
+      // アドレスを60秒間キャッシュ: GATTは生きているがスキャンが途切れた場合の対策
+      if (event.pubkey && event.deviceAddress) {
+        this.lostPeerCache.set(event.pubkey, {
+          address: event.deviceAddress,
+          expireAt: Date.now() + BleService.LOST_PEER_TTL_MS,
+        })
+      }
       this.onPeerLost?.(event.pubkey, event.deviceAddress)
       this.onPeersChanged?.(this._getSorted())
     })
@@ -255,9 +278,18 @@ export class BleService {
 
   /** pubkeyからデバイスアドレスを逆引き（BLE送信に使用） */
   getDeviceAddressByPubkey(pubkey: string): string | undefined {
+    // 1. アクティブなpeerMapを優先
     for (const peer of this.peerMap.values()) {
       if (peer.pubkey === pubkey) return peer.deviceAddress
     }
+    // 2. 猶予期間内のlostPeerCacheを参照
+    const cached = this.lostPeerCache.get(pubkey)
+    if (cached && Date.now() < cached.expireAt) {
+      debugLogger.debug('BLE', `getDeviceAddressByPubkey: using lostCache for ${pubkey.slice(0,16)}`)
+      return cached.address
+    }
+    // 期限切れなら削除
+    if (cached) this.lostPeerCache.delete(pubkey)
     return undefined
   }
 
@@ -347,6 +379,28 @@ export class BleService {
       .map(p => p.pubkey!)
   }
 
+  /**
+   * プロフィール変更時にBLEアドバタイズの handle / displayName だけを更新する。
+   * initialize()と違いpeer発見テーブルや接続状態はリセットしない。
+   */
+  async updateIdentity(handle: string, displayName: string): Promise<void> {
+    this.myHandle = handle
+    this.myDisplayName = displayName
+    if (!this.initialized) return
+    try {
+      await BleMesh.initialize({
+        pubkey: this.myPublicKey,
+        handle,
+        displayName,
+        announceInterval: 30_000,
+        maxHops: 3,
+      })
+      debugLogger.info('BLE', 'updateIdentity() OK', `handle=${handle}`)
+    } catch (e: any) {
+      debugLogger.warn('BLE', 'updateIdentity() failed', e?.message)
+    }
+  }
+
   isReady(): boolean { return this.initialized }
 
   async stop(): Promise<void> {
@@ -355,6 +409,7 @@ export class BleService {
     await BleMesh.stop()
     await BleMesh.removeAllListeners()
     this.peerMap.clear()
+    this.lostPeerCache.clear()
     this.initialized = false
   }
 }

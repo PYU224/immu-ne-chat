@@ -6,7 +6,9 @@ import chat.immunechat.blemesh.BleMeshPlugin
 
 class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Capacitorプラグインはsuperよりも前に登録する
         registerPlugin(BleMeshPlugin::class.java)
+        registerPlugin(WifiAwarePlugin::class.java)
         super.onCreate(savedInstanceState)
     }
 }

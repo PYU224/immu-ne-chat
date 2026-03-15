@@ -42,7 +42,8 @@
     "status_failed": "Failed",
     "transport_nostr": "via Nostr",
     "transport_ble": "via Bluetooth",
-    "transport_wifidirect": "via Wi-Fi Direct"
+    "transport_wifidirect": "via Wi-Fi Direct",
+    "transport_aware": "via Wi-Fi Aware"
   },
   "profile": {
     "title": "Profile",

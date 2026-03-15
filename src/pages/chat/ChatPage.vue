@@ -185,6 +185,7 @@ import type { Message, MessageTransport } from '@/types'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
 import { debugLogger } from '@/services/debugLogger'
+import { WifiAware } from '@/plugins/WifiAware'
 import { Capacitor } from '@capacitor/core'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
@@ -213,6 +214,7 @@ const displayMessages = computed(() =>
 // BLEで相手が見えている場合はBLE表示
 const isBleAvailable = computed(() => !!bleService.getDeviceAddressByPubkey(peerPubkey.value))
 const isWdConnected = ref(false)
+const isWifiAwareAvailable = ref(false)  // WiFi Aware対応機かどうか
 // モバイル判定: Android/iOS ではEnterで改行、送信ボタンで送信
 const isMobile = Capacitor.getPlatform() !== 'web'
 
@@ -240,15 +242,28 @@ async function loadOgpForMessage(msg: Message) {
 
 // WiFi Direct接続状態を定期チェック
 let wdCheckTimer: ReturnType<typeof setInterval> | null = null
-const currentTransport = computed<MessageTransport>(() => isBleAvailable.value ? 'ble' : 'nostr')
+const currentTransport = computed<MessageTransport>(() => {
+  if (isWdConnected.value) return 'wifidirect' as any
+  if (isWifiAwareAvailable.value) return 'aware' as any
+  if (isBleAvailable.value) return 'ble'
+  return 'nostr'
+})
 
 const transportColor = computed(() => {
-  const map: Record<string, string> = { nostr: 'primary', ble: 'warning', wifidirect: 'success', 'wifi-direct': 'success' }
+  const map: Record<string, string> = {
+    nostr: 'primary', ble: 'warning',
+    aware: 'success',
+    wifidirect: 'success', 'wifi-direct': 'success',
+  }
   return map[currentTransport.value] ?? 'medium'
 })
 
 const transportIcon = computed(() => {
-  const map: Record<string, string> = { nostr: globeOutline, ble: bluetoothOutline, wifidirect: wifiOutline, 'wifi-direct': wifiOutline }
+  const map: Record<string, string> = {
+    nostr: globeOutline, ble: bluetoothOutline,
+    aware: wifiOutline,
+    wifidirect: wifiOutline, 'wifi-direct': wifiOutline,
+  }
   return map[currentTransport.value] ?? globeOutline
 })
 
@@ -588,6 +603,13 @@ onMounted(async () => {
   wdCheckTimer = setInterval(async () => {
     isWdConnected.value = await bleService.isWifiDirectConnected(peerPubkey.value).catch(() => false)
   }, 2000)
+
+  // WiFi Aware 対応チェック（1回のみ）
+  WifiAware.isAvailable().then(r => {
+    isWifiAwareAvailable.value = r.available
+  }).catch(() => {
+    isWifiAwareAvailable.value = false
+  })
   await conversationsStore.markAsRead(conversation.value.id)
   await nextTick()
   scrollToBottom(false)  // 初回は即座にスクロール

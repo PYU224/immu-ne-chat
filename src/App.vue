@@ -156,9 +156,18 @@ async function handleConnectResponse(fromPubkey: string, accepted: boolean) {
   }
 }
 
+// peerFoundデバウンス: 同一ピアは10秒以内の再発火を無視（GATT輻輳防止）
+const peerFoundDebounce = new Map<string, number>()
+const PEER_FOUND_DEBOUNCE_MS = 10_000
+
 // ── BLEピア発見時: 保留キューをフラッシュ + プロフィール同期 ──
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
   if (!peer.pubkey) return
+  // デバウンス: 同一ピアを10秒以内に複数回発火してもACKリトライは1回だけ実行
+  const now = Date.now()
+  const lastSeen = peerFoundDebounce.get(peer.pubkey) ?? 0
+  if (now - lastSeen < PEER_FOUND_DEBOUNCE_MS) return
+  peerFoundDebounce.set(peer.pubkey, now)
   // プロフィール更新（BLEビーコンに含まれる情報で上書き）
   if (peer.displayName || peer.handle) {
     const existing = conversationsStore.contacts.get(peer.pubkey)

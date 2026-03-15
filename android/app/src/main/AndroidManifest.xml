@@ -5,6 +5,8 @@
     <!-- ネットワーク -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- WiFi Aware TCP ネットワーク確立に必須 -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
     <!-- BLE (Android 12+ / API 31+) -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
@@ -23,7 +25,7 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
-    <!-- Android 13+ WiFi Direct -->
+    <!-- Android 13+ WiFi Direct / WiFi Aware -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="33" />
@@ -33,6 +35,9 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
+
+    <!-- WiFi Aware (required=false で非対応機でもインストール可) -->
+    <uses-feature android:name="android.hardware.wifi.aware" android:required="false" />
 
     <!-- 通知 (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

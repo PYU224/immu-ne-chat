@@ -7,6 +7,9 @@ android {
     defaultConfig {
         applicationId "chat.immunechat.app"
         minSdkVersion rootProject.ext.minSdkVersion
+        // ↑ variables.gradle の minSdkVersion が 26 以上であることを確認してください。
+        //   WiFi Aware は API 26 (Android 8.0) 以上が必須です。
+        //   26 未満の場合は variables.gradle 側を minSdkVersion = 26 に変更してください。
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
@@ -25,7 +28,7 @@ android {
     }
 
     kotlinOptions {
-    jvmTarget = '21'
+        jvmTarget = '21'
     }
 }
 

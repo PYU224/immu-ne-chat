@@ -42,7 +42,8 @@
     "status_failed": "送信失敗",
     "transport_nostr": "Nostr経由",
     "transport_ble": "Bluetooth経由",
-    "transport_wifidirect": "WiFi Direct経由"
+    "transport_wifidirect": "WiFi Direct経由",
+    "transport_aware": "WiFi Aware経由"
   },
   "profile": {
     "title": "プロフィール",
