@@ -54,6 +54,25 @@ export interface NetworkLostEvent {
   peerId: string
 }
 
+export interface FileReceivedEvent {
+  peerId: string
+  fileName: string
+  mimeType: string
+  size: number
+  data: string  // data:mime;base64,xxx
+}
+
+export interface FileSentEvent {
+  peerId: string
+  fileName: string
+  size: number
+}
+
+export interface FileErrorEvent {
+  peerId: string
+  error: string
+}
+
 // ── プラグインインターフェース ────────────────────────────
 
 export interface WifiAwarePlugin {
@@ -86,6 +105,17 @@ export interface WifiAwarePlugin {
 
   /** セッションをすべて停止・クリーンアップ */
   stopSession(): Promise<WifiAwareStatusResult>
+
+  /**
+   * WiFi Aware TCP Data Path経由でファイルを送信（高速・数百Mbps）
+   * NAN Messageと違い255バイト制限なし
+   */
+  sendFile(options: {
+    peerId: string
+    fileName: string
+    data: string       // data:mime;base64,xxx 形式
+    mimeType: string
+  }): Promise<WifiAwareStatusResult>
 
   // ── イベントリスナー ──────────────────────────────────
 
@@ -124,6 +154,30 @@ export interface WifiAwarePlugin {
     event: 'sessionTerminated',
     listenerFunc: () => void
   ): Promise<{ remove: () => void }>
+
+  /** WiFi Aware メッセージ送信失敗（サイレント失敗の検出） */
+  addListener(
+    event: 'messageSendFailed',
+    listenerFunc: (data: { mid: string; peerId: string }) => void
+  ): Promise<{ remove: () => void }>
+
+  /** ファイル受信完了 */
+  addListener(
+    event: 'fileReceived',
+    listenerFunc: (data: FileReceivedEvent) => void
+  ): Promise<{ remove: () => void }>
+
+  /** ファイル送信完了 */
+  addListener(
+    event: 'fileSent',
+    listenerFunc: (data: FileSentEvent) => void
+  ): Promise<{ remove: () => void }>
+
+  /** ファイル転送エラー */
+  addListener(
+    event: 'fileError',
+    listenerFunc: (data: FileErrorEvent) => void
+  ): Promise<{ remove: () => void }>
 }
 
 // ── プラグイン登録 ────────────────────────────────────────
@@ -135,6 +189,7 @@ export const WifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
     startPublish: async () => { throw new Error('WiFi Aware is not available on web') },
     startSubscribe: async () => { throw new Error('WiFi Aware is not available on web') },
     sendMessage: async () => { throw new Error('WiFi Aware is not available on web') },
+    sendFile: async () => { throw new Error('WiFi Aware is not available on web') },
     requestNetwork: async () => { throw new Error('WiFi Aware is not available on web') },
     stopSession: async () => ({ status: 'stopped' }),
     addListener: async () => ({ remove: () => {} }),

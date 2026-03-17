@@ -121,6 +121,11 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   // ---------- 会話 ----------
 
+  /** 会話を取得（存在しない場合はnullを返す） */
+  function getConversationByPeer(peerPublicKey: string): Conversation | null {
+    return Array.from(conversations.value.values()).find((c: Conversation) => c.peerPublicKey === peerPublicKey) ?? null
+  }
+
   function getOrCreateConversation(peerPublicKey: string): Conversation {
     // 既存の会話を探す
     for (const conv of conversations.value.values()) {
@@ -258,9 +263,10 @@ export const useConversationsStore = defineStore('conversations', () => {
     // ─────────────────────────────────
     // Transport 1: WiFi Aware（対応機種・近距離・高速・BLEリソース非競合）
     // ─────────────────────────────────
+    // WiFi Aware: NAN上限255バイトのため画像・ファイルはスキップ
+    // テキストのみWiFi Awareで送信（高速・BLEリソース非競合）
     if (!isLargeContent) {
       try {
-        // peerPublicKeyをpeerIdとして使用（BLEのpubkeyと統一）
         await WifiAware.sendMessage({ peerId: peerPublicKey, data: content, mid: messageId })
         message.status = 'sent'
         message.transport = 'wifiaware' as any
@@ -268,20 +274,54 @@ export const useConversationsStore = defineStore('conversations', () => {
         await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
         return
       } catch {
-        // WiFi Aware未接続・未対応は無視してBLEにフォールバック
+        // WiFi Aware未接続・未対応は無視してBLE/Nostrにフォールバック
+      }
+    }
+
+    // ─────────────────────────────────
+    // Transport 1b: WiFi Aware TCP Data Path（画像・ファイル、高速）
+    // NAN Messageと異なりTCPソケット経由で255バイト制限なし
+    // ─────────────────────────────────
+    if (isLargeContent) {
+      try {
+        // ファイル名とmimeTypeをcontentから抽出
+        const attJson = JSON.parse(content.replace(/^__IMG__|^__FILE__/, ''))
+        const { name: fileName, mimeType, uri: dataUrl } = attJson
+        await WifiAware.sendFile({
+          peerId: peerPublicKey,
+          fileName: fileName ?? 'file',
+          data: dataUrl ?? '',
+          mimeType: mimeType ?? 'application/octet-stream',
+        })
+        message.status = 'sent'
+        message.transport = 'wifiaware' as any
+        debugLogger.success('APP', `WiFi Aware sendFile OK: ${fileName} to ${peerPublicKey.slice(0,16)}`)
+        await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
+        return
+      } catch {
+        // WiFi Aware未接続・未対応はNostrにフォールバック
+        debugLogger.info('APP', 'WiFi Aware sendFile skipped → Nostr fallback')
       }
     }
 
     // ─────────────────────────────────
     // Transport 2: BLE（近距離・オフライン対応、テキストのみ）
+    // 同一pubkeyの複数端末（スマホ+タブレット等）全てに送信
     // ─────────────────────────────────
     if (bleAddress && !isLargeContent) {
       try {
-        debugLogger.info('APP', `sendMessage via BLE to ${peerPublicKey.slice(0,16)}`, `addr=${bleAddress}`)
-        const ok = await bleMessaging.sendMessage(bleAddress, peerPublicKey, content, messageId)
-        if (ok) {
+        // 同一pubkeyの全BLEアドレスに送信
+        const allBleAddresses = bleService.getAllDeviceAddressesByPubkey(peerPublicKey)
+        const sendTargets = allBleAddresses.length > 0 ? allBleAddresses : [bleAddress]
+        let anyOk = false
+        for (const addr of sendTargets) {
+          debugLogger.info('APP', `sendMessage via BLE to ${peerPublicKey.slice(0,16)}`, `addr=${addr}`)
+          const ok = await bleMessaging.sendMessage(addr, peerPublicKey, content, messageId)
+          if (ok) anyOk = true
+        }
+        if (anyOk) {
           message.status = 'sent'
-          debugLogger.success('APP', `BLE send OK to ${peerPublicKey.slice(0,16)}`)
+          debugLogger.success('APP', `BLE send OK to ${peerPublicKey.slice(0,16)} (${sendTargets.length}台)`)
           // ACK待ちキューに追加（受信側からACKが届いたらdeliveredにマーク）
           const now = Date.now()
           // 上限5件: 超えたら最古エントリを削除（同一ピア対象のみ）
@@ -302,7 +342,7 @@ export const useConversationsStore = defineStore('conversations', () => {
           await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
           return
         }
-        debugLogger.warn('APP', 'BLE send returned false, falling back to Nostr')
+        debugLogger.warn('APP', 'BLE send failed for all addresses, falling back to Nostr')
       } catch (e: any) {
         debugLogger.warn('APP', 'BLE send threw error, falling back to Nostr', e?.message)
       }
@@ -541,12 +581,15 @@ export const useConversationsStore = defineStore('conversations', () => {
     for (const item of toSend) {
       let ok = false
       // Transport 1: WiFi Aware（peerHandleが既に登録済みなら最速）
-      try {
-        await WifiAware.sendMessage({ peerId: item.peerPublicKey, data: item.content, mid: item.id })
-        ok = true
-        debugLogger.success('APP', `pending → WiFi Aware OK: ${item.id.slice(0,16)}`)
-      } catch {
-        // WiFi Aware未接続はフォールバック
+      const isItemLarge = item.content.startsWith('__IMG__') || item.content.startsWith('__FILE__')
+      if (!isItemLarge) {
+        try {
+          await WifiAware.sendMessage({ peerId: item.peerPublicKey, data: item.content, mid: item.id })
+          ok = true
+          debugLogger.success('APP', `pending → WiFi Aware OK: ${item.id.slice(0,16)}`)
+        } catch {
+          // WiFi Aware未接続はフォールバック
+        }
       }
       // Transport 2: BLE
       if (!ok) {
@@ -771,6 +814,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     blockTimestamps,
     load,
     getOrCreateConversation,
+    getConversationByPeer,
     deleteConversation,
     getConversationsSorted,
     addMessage,

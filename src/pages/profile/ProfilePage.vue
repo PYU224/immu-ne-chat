@@ -761,8 +761,8 @@ async function confirmDelete() {
   display: flex; align-items: center;
   gap: 1.1rem; padding: 1.4rem 1.2rem 0.8rem;
 }
-.profile-names { display: flex; flex-direction: column; gap: 3px; }
-.display-name { font-size: 1.4rem; font-weight: 700; margin: 0; }
+.profile-names { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.display-name { font-size: 1.4rem; font-weight: 700; margin: 0; word-break: break-word; }
 .handle-text { font-size: 0.95rem; color: var(--ion-color-medium); margin: 0; }
 
 /* 編集モード */
@@ -900,12 +900,13 @@ async function confirmDelete() {
   word-break: break-all;
 }
 .bio-text {
-  font-size: 0.85rem;
-  color: var(--ion-color-medium);
-  margin: 2px 0 0;
-  text-align: center;
+  font-size: 0.875rem;
+  color: var(--ion-color-step-600, #666);
+  margin: 4px 0 0;
+  text-align: left;
   white-space: pre-wrap;
   word-break: break-word;
-  max-width: 260px;
+  width: 100%;
+  line-height: 1.5;
 }
 </style>

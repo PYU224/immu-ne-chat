@@ -25,7 +25,7 @@
               v-for="tag in TAGS" :key="tag"
               :class="['tag-btn', `tag-${tag.toLowerCase()}`, { active: filterTag === tag }]"
               @click="filterTag = filterTag === tag ? null : tag"
-            >{{ tag }}</button>
+            >{{ tag === 'WIFI' ? 'WIFI_AWARE' : tag }}</button>
             <button :class="['tag-btn', { active: filterTag === null }]" @click="filterTag = null">ALL</button>
           </div>
           <!-- レベルフィルター -->
@@ -64,7 +64,7 @@
         >
           <div class="log-main">
             <span class="log-time">{{ formatTime(entry.ts) }}</span>
-            <span :class="['log-tag', `tag-${entry.tag.toLowerCase()}`]">{{ entry.tag }}</span>
+            <span :class="['log-tag', `tag-${entry.tag.toLowerCase()}`]">{{ entry.tag === 'WIFI' ? 'WIFI_AWARE' : entry.tag }}</span>
             <span :class="['log-level', `lv-${entry.level.toLowerCase()}`]">{{ levelIcon(entry.level) }}</span>
             <span class="log-msg">{{ entry.msg }}</span>
           </div>

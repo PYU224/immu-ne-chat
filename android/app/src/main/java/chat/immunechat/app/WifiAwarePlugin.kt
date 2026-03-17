@@ -31,11 +31,10 @@ class WifiAwarePlugin : Plugin() {
     private var publishSession: PublishDiscoverySession? = null
     private var subscribeSession: SubscribeDiscoverySession? = null
 
-    private var myPeerId: String = ""
     // peerId → PeerHandle マッピング
     private val peerHandles = ConcurrentHashMap<String, PeerHandle>()
-    // peerId → セッション種別（"publish" or "subscribe"）
-    private val peerSessionType = ConcurrentHashMap<String, String>()
+    // 送信中メッセージ追跡 (token → Pair(mid, peerId)) onMessageSendFailed用
+    private val pendingMsgTokens = ConcurrentHashMap<Int, Pair<String, String>>()
 
     // TCP用ポート管理
     private var serverSocket: ServerSocket? = null
@@ -44,17 +43,6 @@ class WifiAwarePlugin : Plugin() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // ── 初期化 ──────────────────────────────────────────
-
-    // ── JSデバッグログ転送 ───────────────────────────────
-    private fun logToJS(level: String, msg: String, detail: String = "") {
-        Log.d(TAG, "[$level] $msg $detail")
-        val obj = JSObject()
-            .put("level", level)
-            .put("msg", msg)
-            .put("detail", detail)
-        notifyListeners("diagnosticLog", obj)
-    }
-
     override fun load() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             Log.w(TAG, "WiFi Aware requires API 26+")
@@ -84,7 +72,6 @@ class WifiAwarePlugin : Plugin() {
         val myId = call.getString("peerId") ?: run {
             call.reject("peerId required"); return
         }
-        myPeerId = myId
 
         val mgr = awareManager ?: run { call.reject("WiFi Aware not available"); return }
 
@@ -105,21 +92,27 @@ class WifiAwarePlugin : Plugin() {
                     }
 
                     override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
-                        // 受信したpeerHandleを記録（Publisher側はここで初めてSubscriberを知る）
-                        val msg = try { org.json.JSONObject(String(message)) } catch (e: Exception) { null }
-                        val senderId = msg?.optString("_from") ?: run {
-                            peerHandles.entries.firstOrNull { it.value == peerHandle }?.key
-                                ?: "peer_pub_${System.currentTimeMillis()}"
-                        }
-                        if (!peerHandles.containsKey(senderId)) {
-                            peerHandles[senderId] = peerHandle
-                            peerSessionType[senderId] = "publish"
-                        }
                         handleIncomingMessage(peerHandle, message)
                     }
 
+                    override fun onMessageSendSucceeded(messageId: Int) {
+                        val (mid, _) = pendingMsgTokens.remove(messageId) ?: return
+                        Log.d(TAG, "Message send succeeded: mid=$mid")
+                    }
+
+                    override fun onMessageSendFailed(messageId: Int) {
+                        val (mid, peerId) = pendingMsgTokens.remove(messageId) ?: return
+                        Log.w(TAG, "Message send failed: mid=$mid peerId=$peerId")
+                        notifyListeners("messageSendFailed", JSObject()
+                            .put("mid", mid)
+                            .put("peerId", peerId)
+                        )
+                    }
+
                     override fun onSessionTerminated() {
-                        logToJS("warn", "WiFi Aware: Publish session terminated")
+                        Log.d(TAG, "Publish session terminated")
+                        // セッション終了時にpeerHandlesをクリア（古いハンドルを使い続けないため）
+                        peerHandles.clear()
                         notifyListeners("sessionTerminated", JSObject())
                     }
                 }, mainHandler)
@@ -162,9 +155,7 @@ class WifiAwarePlugin : Plugin() {
                     ) {
                         val peerId = String(serviceSpecificInfo)
                         peerHandles[peerId] = peerHandle
-                        logToJS("success", "WiFi Aware: Peer discovered", peerId)
-                        peerHandles[peerId] = peerHandle
-                        peerSessionType[peerId] = "subscribe"  // subscribeセッションで発見
+                        Log.d(TAG, "Peer discovered: $peerId")
 
                         notifyListeners("peerDiscovered", JSObject()
                             .put("peerId", peerId)
@@ -175,41 +166,22 @@ class WifiAwarePlugin : Plugin() {
                         handleIncomingMessage(peerHandle, message)
                     }
 
+                    override fun onMessageSendSucceeded(messageId: Int) {
+                        pendingMsgTokens.remove(messageId)
+                    }
+
+                    override fun onMessageSendFailed(messageId: Int) {
+                        val (mid, peerId) = pendingMsgTokens.remove(messageId) ?: return
+                        Log.w(TAG, "[Sub] Message send failed: mid=$mid")
+                        notifyListeners("messageSendFailed", JSObject()
+                            .put("mid", mid)
+                            .put("peerId", peerId)
+                        )
+                    }
+
                     override fun onSessionTerminated() {
+                        peerHandles.clear()
                         notifyListeners("sessionTerminated", JSObject())
-                        // セッション終了時に自動再起動（ハンドラに遅延実行）
-                        mainHandler.postDelayed({
-                            val myId = peerHandles.entries
-                                .firstOrNull { peerSessionType[it.key] == "subscribe" }?.key
-                                ?: return@postDelayed
-                            subscribeSession = null
-                            peerHandles.entries.removeIf { peerSessionType[it.key] == "subscribe" }
-                            // 再Subscribe
-                            awareSession?.let { session ->
-                                val config = SubscribeConfig.Builder()
-                                    .setServiceName(SERVICE_NAME)
-                                    .build()
-                                session.subscribe(config, object : DiscoverySessionCallback() {
-                                    override fun onSubscribeStarted(subSession: SubscribeDiscoverySession) {
-                                        subscribeSession = subSession
-                                        logToJS("success", "WiFi Aware: Subscribe restarted")
-                                    }
-                                    override fun onServiceDiscovered(ph: PeerHandle, ssi: ByteArray, mf: List<ByteArray>) {
-                                        val pid = String(ssi)
-                                        peerHandles[pid] = ph
-                                        peerSessionType[pid] = "subscribe"
-                                        logToJS("success", "WiFi Aware: Peer re-discovered", pid)
-                                        notifyListeners("peerDiscovered", JSObject().put("peerId", pid))
-                                    }
-                                    override fun onMessageReceived(ph: PeerHandle, message: ByteArray) {
-                                        handleIncomingMessage(ph, message)
-                                    }
-                                    override fun onSessionTerminated() {
-                                        notifyListeners("sessionTerminated", JSObject())
-                                    }
-                                }, mainHandler)
-                            }
-                        }, 2000)
                     }
                 }, mainHandler)
             }
@@ -231,32 +203,22 @@ class WifiAwarePlugin : Plugin() {
             call.reject("Peer not found: $peerId"); return
         }
 
-        // _mid/_via/_from ラッパー付与（重複排除対応、Publisher側でのpeerId特定用）
+        // _mid/_via ラッパー付与（重複排除対応）
         val wrapped = JSONObject()
             .put("_mid", mid)
             .put("_via", "aware")
-            .put("_from", peerId.let { pid ->
-                // 自分のpeerIdを_fromに入れる（相手がPublisherの場合に使用）
-                // 自分はsubscribeで相手を発見した = 相手のpeerIdがpeerId変数
-                // 自分自身のpeerIdは直接取れないが、相手の逆引きとして機能する
-                myPeerId
-            })
             .put("content", data)
             .toString()
 
-        // peerHandleを取得したセッションを使用（セッション間違いで届かなくなるのを防ぐ）
-        val sessionType = peerSessionType[peerId] ?: "subscribe"
-        val session = if (sessionType == "publish") {
-            publishSession ?: subscribeSession
-        } else {
-            subscribeSession ?: publishSession
-        } ?: run {
+        val session = publishSession ?: subscribeSession ?: run {
             call.reject("No active discovery session"); return
         }
 
-        // メッセージIDをユニークな整数に変換（NAN API要件）
-        val msgId = (mid.hashCode() and 0x7FFFFFFF)
-        session.sendMessage(peerHandle, msgId, wrapped.toByteArray())
+        // onMessageSendFailed でサイレント失敗を検出するため messageId を登録
+        val msgToken = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+        pendingMsgTokens[msgToken] = Pair(mid, peerId)
+
+        session.sendMessage(peerHandle, msgToken, wrapped.toByteArray())
         call.resolve(JSObject().put("mid", mid).put("status", "sent"))
     }
 
@@ -335,38 +297,13 @@ class WifiAwarePlugin : Plugin() {
             val mid     = json.optString("_mid")
             val via     = json.optString("_via", "aware")
             val content = json.optString("content")
-            // 送信者が_fromに自分のpubkeyを入れているのでそれを使用
-            val fromField = json.optString("_from").takeIf { it.isNotEmpty() }
 
-            val peerId = fromField
-                ?: peerHandles.entries.firstOrNull { it.value == peerHandle }?.key
-                ?: run {
-                    // フォールバック: peerHandleを登録して後で名前解決できるよう保持
+            val peerId = peerHandles.entries
+                .firstOrNull { it.value == peerHandle }?.key ?: run {
                     val tempId = "peer_${System.currentTimeMillis()}"
                     peerHandles[tempId] = peerHandle
-                    peerSessionType[tempId] = "unknown"
-                    Log.w(TAG, "Could not resolve peerId from _from or peerHandles, using tempId")
                     tempId
                 }
-
-            // _fromがあれば正式なpeerHandleとしてpeerHandlesに登録
-            // ※ 既にpeerSessionTypeが設定されている場合は上書きしない（返信方向が変わるのを防ぐ）
-            if (fromField != null && !peerHandles.containsKey(fromField)) {
-                peerHandles[fromField] = peerHandle
-                // どちらのセッションでこのpeerHandleを受け取ったかを記録
-                val sessionType = when {
-                    publishSession != null && subscribeSession == null -> "publish"
-                    subscribeSession != null && publishSession == null -> "subscribe"
-                    // 両方ある場合: onMessageReceivedを呼んだのがどちらか判定できないためフォールバック
-                    else -> peerSessionType.getOrDefault(fromField, "subscribe")
-                }
-                peerSessionType[fromField] = sessionType
-            } else if (fromField != null && peerHandles.containsKey(fromField)) {
-                // peerHandleが変わった場合（セッション再起動後）は更新
-                peerHandles[fromField] = peerHandle
-            }
-
-            logToJS("info", "messageReceived from $peerId")
 
             notifyListeners("messageReceived", JSObject()
                 .put("mid", mid)

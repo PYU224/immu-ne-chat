@@ -34,7 +34,7 @@ export interface PeerProfile {
 // --- メッセージ ---
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'failed' | 'retracted' | 'pending'
 // 'wifi-direct' と 'wifidirect' 両方受け付ける
-export type TransportType = 'nostr' | 'ble' | 'wifi-direct' | 'wifidirect'
+export type TransportType = 'nostr' | 'ble' | 'wifi-direct' | 'wifidirect' | 'wifiaware'
 export type MessageTransport = TransportType
 
 export interface Message {

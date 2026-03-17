@@ -14,7 +14,7 @@
         <div class="layer-chips">
           <ion-chip :color="layerStatus.wifi === 'active' ? 'success' : layerStatus.wifi === 'scanning' ? 'warning' : 'medium'" class="layer-chip">
             <ion-icon :icon="wifiOutline" />
-            <ion-label>WiFi Direct</ion-label>
+            <ion-label>WiFi Aware</ion-label>
             <ion-spinner v-if="layerStatus.wifi === 'scanning'" name="dots" class="chip-spinner" />
           </ion-chip>
           <ion-chip :color="layerStatus.ble === 'active' ? 'success' : layerStatus.ble === 'scanning' ? 'primary' : 'medium'" class="layer-chip">
@@ -50,11 +50,11 @@
 
       <!-- ピアリスト（レイヤー別グループ表示） -->
       <template v-if="sortedPeers.length > 0">
-        <!-- WiFi Direct -->
+        <!-- WiFi Aware -->
         <template v-if="wifiPeers.length > 0">
           <div class="layer-section-header">
             <ion-icon :icon="wifiOutline" color="success" />
-            <span>WiFi Direct (超近距離 ~10m)</span>
+            <span>WiFi Aware (近距離 ~100m)</span>
           </div>
           <ion-list>
             <ion-item v-for="peer in wifiPeers" :key="peerKey(peer)" button @click="onPeerTap(peer)">
@@ -157,8 +157,8 @@
           <!-- トランスポート表示 -->
           <div class="modal-transport">
             <ion-chip :color="selectedPeer.transport === 'wifi-direct' ? 'success' : selectedPeer.transport === 'ble' ? 'primary' : 'tertiary'" size="small">
-              <ion-icon :icon="selectedPeer.transport === 'wifi-direct' ? wifiOutline : selectedPeer.transport === 'ble' ? bluetoothOutline : globeOutline" />
-              <ion-label>{{ selectedPeer.transport === 'wifi-direct' ? 'WiFi Direct' : selectedPeer.transport === 'ble' ? 'BLE' : 'Nostr' }}</ion-label>
+              <ion-icon :icon="selectedPeer.transport === 'wifiaware' ? wifiOutline : selectedPeer.transport === 'ble' ? bluetoothOutline : globeOutline" />
+              <ion-label>{{ selectedPeer.transport === 'wifiaware' ? 'WiFi Aware' : selectedPeer.transport === 'ble' ? 'BLE' : 'Nostr' }}</ion-label>
             </ion-chip>
             <span class="modal-dist" v-if="selectedPeer.estimatedDistanceMeters != null">
               {{ formatDistance(selectedPeer.estimatedDistanceMeters) }}
@@ -279,7 +279,7 @@ const allPeers = computed(() =>
 )
 const wifiPeers = computed(() =>
   allPeers.value
-    .filter(p => p.transport === 'wifi-direct')
+    .filter(p => p.transport === 'wifiaware')
     .sort((a, b) => (a.estimatedDistanceMeters ?? 999) - (b.estimatedDistanceMeters ?? 999))
 )
 const blePeers = computed(() =>
@@ -457,7 +457,7 @@ async function blockPeer() {
 
 // ════════════════════════════════════════════════
 //  メインスキャン関数
-//  WiFi Direct → BLE → Nostr の順に並列起動し、
+//  WiFi Aware → BLE → Nostr の順に並列起動し、
 //  近い範囲から順に結果を表示
 // ════════════════════════════════════════════════
 async function scan() {
@@ -506,11 +506,11 @@ async function scan() {
         } : existing?.profile
 
         const newPeer: NearbyPeer = {
-          peerId: blePeer.deviceAddress, pubkey: blePeer.pubkey, publicKey: blePeer.pubkey,
+          peerId: blePeer.deviceAddress || blePeer.pubkey || '', pubkey: blePeer.pubkey, publicKey: blePeer.pubkey,
           handle: blePeer.handle ?? cachedContact?.handle, 
           displayName: blePeer.displayName ?? cachedContact?.displayName,
           estimatedDistanceMeters: blePeer.distanceMeters,
-          transport: 'ble', discoveredAt: blePeer.discoveredAt,
+          transport: (blePeer.transport ?? 'ble') as any, discoveredAt: blePeer.discoveredAt,
           profile: cachedProfile,
           avatar: cachedContact?.avatarUri,  // キャッシュから即座に表示
         }
@@ -553,7 +553,7 @@ async function scan() {
 
     // ── Layer 2: WiFi Direct (将来実装 - BLEより短距離) ──
   // TODO: WiFiDirectService.scan() を実装してここに追加
-  // transport: 'wifi-direct' のピアはBLEより上に表示される
+  // transport: 'wifiaware' のピアはBLEより上に表示される
   layerStatus.wifi = 'idle' // 未実装
 
   // ── Layer 3: Nostr geohash (最長距離) ──

@@ -17,7 +17,7 @@ import { debugLogger } from './debugLogger'
 import { encryptBlePayload, decryptBlePayload } from './bleEncryption'
 import type { MeshMessage } from '../../ble-mesh-plugin/src/definitions'
 
-export type BlePayloadType = 'cr' | 'ca' | 'cd' | 'msg'
+export type BlePayloadType = 'cr' | 'ca' | 'cd' | 'msg' | 'sync'
 
 export interface BlePayload {
   t: BlePayloadType
@@ -53,7 +53,7 @@ export class BleMessagingService {
   onMessage?: (msg: IncomingBleMessage) => void
   /** WiFi Direct 招待受信コールバック (type='wd_invite', payload=WD MACアドレス) */
   onWdInvite?: (fromPubkey: string, wdAddress: string) => void
-  /** 同一アカウント端末間のソーシャル同期受信コールバック */
+  /** 同一アカウント端末からの同期ペイロード受信コールバック */
   onSyncMessage?: (payload: string) => void
 
   private myPubkey = ''
@@ -133,6 +133,12 @@ export class BleMessagingService {
     debugLogger.info('BLE', `BleMessaging: received type=${payload.t}`,
       `from=${payload.h} hops=${hopCount}`)
 
+    // type='sync': 同一アカウント端末からのプロフィール同期
+    if (payload.t === 'sync' && payload.c) {
+      this.onSyncMessage?.(payload.c)
+      return
+    }
+
     switch (payload.t) {
       case 'cr': // connect_request
         this.onConnectRequest?.({
@@ -157,11 +163,6 @@ export class BleMessagingService {
 
       case 'msg': // chat message
         if (payload.c) {
-          // ソーシャル同期メッセージを横取り
-          if (typeof payload.c === 'string' && payload.c.startsWith('{"type":"immunechat_social_sync"')) {
-            this.onSyncMessage?.(payload.c)
-            break
-          }
           this.onMessage?.({
             fromPubkey: msg.srcPubkey,
             content: payload.c,
@@ -207,11 +208,10 @@ export class BleMessagingService {
     })
   }
 
-  /** ソーシャル同期などの内部payloadをBLE経由で送信（暗号化なし） */
+  /** 同期ペイロードをBLE経由で送信（E2EE不要・type='sync'） */
   async sendRawMessage(deviceAddress: string, dstPubkey: string, payload: string): Promise<boolean> {
     return this._send(deviceAddress, dstPubkey, {
-      t: 'msg', dn: this.myDisplayName, h: this.myHandle,
-      c: payload, enc: false, mid: `sync-${Date.now()}`,
+      t: 'sync', dn: this.myDisplayName, h: this.myHandle, c: payload,
     })
   }
 

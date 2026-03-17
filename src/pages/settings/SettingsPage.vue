@@ -106,6 +106,30 @@
           </ion-select>
         </ion-item>
 
+        <!-- 手動プロフィール同期 -->
+        <ion-item>
+          <ion-label>
+            今すぐ同期
+            <p>近くの同一アカウント端末にプロフィール・フォロー情報を今すぐ送信します</p>
+          </ion-label>
+          <ion-button slot="end" @click="syncNow" :disabled="isSyncing" size="small">
+            <ion-icon :icon="isSyncing ? hourglassOutline : syncOutline" slot="start" />
+            {{ isSyncing ? '同期中...' : '同期' }}
+          </ion-button>
+        </ion-item>
+
+        <!-- Nostrプロフィール再公開 -->
+        <ion-item>
+          <ion-label>
+            プロフィールをNostrに再送信
+            <p>bio・ハンドル名の変更がWiFi Awareや相手の画面に反映されない場合に使用してください</p>
+          </ion-label>
+          <ion-button slot="end" @click="republishProfile" :disabled="isPublishing" size="small" color="secondary">
+            <ion-icon :icon="cloudUploadOutline" slot="start" />
+            {{ isPublishing ? '送信中...' : '再送信' }}
+          </ion-button>
+        </ion-item>
+
         <!-- リンクプレビュー -->
         <ion-item>
           <ion-label>
@@ -205,9 +229,9 @@ import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
   IonList, IonListHeader, IonItem, IonLabel, IonInput,
   IonToggle, IonSelect, IonSelectOption, IonRange,
-  IonIcon, IonNote, IonBadge,
+  IonIcon, IonNote, IonBadge, IonButton,
 } from '@ionic/vue'
-import { chevronForwardOutline, terminalOutline } from 'ionicons/icons'
+import { chevronForwardOutline, terminalOutline, syncOutline, cloudUploadOutline, hourglassOutline } from 'ionicons/icons'
 import { ref, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useSettingsStore } from '@/stores/settings'
@@ -216,9 +240,16 @@ import { debugLogger } from '@/services/debugLogger'
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { i18n } from '@/main'
+import { useAccountStore } from '@/stores/account'
+import { useConversationsStore } from '@/stores/conversations'
+import { nostrService } from '@/services/nostrService'
+import { bleMessaging } from '@/services/bleMessaging'
+import { bleService } from '@/services/bleService'
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
+const accountStore = useAccountStore()
+const conversationsStore = useConversationsStore()
 const { settings } = storeToRefs(settingsStore)
 
 // 接続通知トグル（undefined → true をデフォルトとして扱う）
@@ -228,6 +259,8 @@ const connectionNotificationsEnabled = ref<boolean>(
 const messageNotificationsEnabled = ref<boolean>(
   settings.value.messageNotificationsEnabled !== false
 )
+const isSyncing = ref(false)
+const isPublishing = ref(false)
 
 onMounted(() => {
   connectionNotificationsEnabled.value = settings.value.connectionNotificationsEnabled !== false
@@ -261,6 +294,54 @@ async function onMessageNotifChange() {
 
 function editRelays() {
   // TODO: リレー編集画面
+}
+
+/** 近くの同一アカウント端末に今すぐ同期 */
+async function syncNow() {
+  const myPubkey = accountStore.account?.publicKey
+  if (!myPubkey || isSyncing.value) return
+  isSyncing.value = true
+  let sent = 0
+  try {
+    const payload = conversationsStore.buildSyncPayload(myPubkey)
+
+    // 方法1: WiFi Aware経由（同一pubkeyの端末が近くにいれば peerHandles に登録済み）
+    // BLEと異なりWiFi Awareは自己pubkeyフィルターがないのでこちらを優先
+    try {
+      const { WifiAware } = await import('@/plugins/WifiAware')
+      await WifiAware.sendMessage({ peerId: myPubkey, data: payload })
+      sent++
+      debugLogger.success('APP', '手動同期: WiFi Aware経由で送信')
+    } catch {
+      // WiFi Aware未接続・同一アカウント端末未発見は無視
+    }
+
+    // 方法2: BLE経由（getAllDeviceAddressesByPubkey で同一pubkeyアドレスを取得）
+    // BleMeshService.kt の修正後は同一pubkey端末もpeerTableに登録されるようになる
+    const allAddresses = bleService.getAllDeviceAddressesByPubkey(myPubkey)
+    for (const addr of allAddresses) {
+      const ok = await bleMessaging.sendRawMessage(addr, myPubkey, payload).catch(() => false)
+      if (ok) sent++
+    }
+
+    debugLogger.success('APP', `手動同期: ${sent}台に送信`)
+  } finally {
+    isSyncing.value = false
+  }
+}
+
+/** プロフィールをNostrに再公開 */
+async function republishProfile() {
+  if (isPublishing.value) return
+  isPublishing.value = true
+  try {
+    await nostrService.publishProfile()
+    debugLogger.success('APP', 'プロフィールをNostrに再送信しました')
+  } catch (e: any) {
+    debugLogger.warn('APP', 'プロフィール再送信失敗', e?.message)
+  } finally {
+    isPublishing.value = false
+  }
 }
 
 const router = useRouter()

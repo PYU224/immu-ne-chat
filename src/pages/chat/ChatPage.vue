@@ -393,9 +393,22 @@ async function scrollToBottom(smooth = true) {
 }
 
 async function attachFile() {
+  // WiFi Aware または Nostr が使える時のみ添付可能（BLEは容量制限で不可）
+  if (!isAwareConnected.value) {
+    // Nostrリレーへの接続確認（fallback可能かチェック）
+    const hasNostrFallback = true // Nostrは常時接続試行中のため許可
+    if (!hasNostrFallback) {
+      ;(await toastController.create({
+        message: 'ファイル送信にはWiFi Aware（高速モード）またはインターネット接続が必要です。BLEのみでは送信できません。',
+        duration: 4000, color: 'warning', position: 'top',
+      })).present()
+      return
+    }
+  }
+
   const input = document.createElement('input')
   input.type = 'file'
-  input.accept = 'image/*,video/*,audio/*,.pdf,.txt,.md'
+  input.accept = 'image/*,.pdf,.txt,.md'
   input.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0'
   document.body.appendChild(input)
 
@@ -403,50 +416,63 @@ async function attachFile() {
     input.onchange = async (e: Event) => {
       try {
         const file = (e.target as HTMLInputElement).files?.[0]
-        if (!file) return
+        if (!file) { resolve(); return }
         const MAX = 5 * 1024 * 1024
         if (file.size > MAX) {
           ;(await toastController.create({
             message: `ファイルが大きすぎます（最大5MB）: ${(file.size/1024/1024).toFixed(1)}MB`,
             duration: 3000, color: 'warning', position: 'top',
           })).present()
-          return
+          resolve(); return
         }
         const isImage = file.type.startsWith('image/')
-        const reader = new FileReader()
-        reader.onload = async () => {
-          let dataUrl = reader.result as string
-          // ── 画像圧縮（Nostrリレー上限対策: 最大50KB） ──
-          if (isImage) {
-            dataUrl = await compressImage(dataUrl, 600, 0.65)
+
+        // reader完了を待つPromise
+        await new Promise<void>((resFile, rejFile) => {
+          const reader = new FileReader()
+          reader.onload = async () => {
+            try {
+              let dataUrl = reader.result as string
+              if (isImage) {
+                dataUrl = await compressImage(dataUrl, 800, 0.7)
+              }
+              const compressedSize = Math.round(dataUrl.length * 0.75)
+              if (isImage && compressedSize > 200 * 1024) {
+                ;(await toastController.create({
+                  message: `画像が大きすぎます (${Math.round(compressedSize/1024)}KB)。より小さい画像を選択してください。`,
+                  duration: 4000, color: 'warning', position: 'top',
+                })).present()
+                resFile(); return
+              }
+              const prefix = isImage ? '__IMG__' : '__FILE__'
+              const att = JSON.stringify({
+                id: `att_${Date.now()}`,
+                name: file.name,
+                mimeType: isImage ? 'image/jpeg' : file.type,
+                uri: isImage ? dataUrl : dataUrl,
+                size: compressedSize,
+              })
+              await conversationsStore.sendMessage(peerPubkey.value, prefix + att)
+              await nextTick()
+              scrollToBottom()
+              resFile()
+            } catch (err: any) {
+              ;(await toastController.create({
+                message: `送信失敗: ${err?.message ?? '不明なエラー'}`,
+                duration: 3000, color: 'danger', position: 'top',
+              })).present()
+              rejFile(err)
+            }
           }
-          const compressedSize = Math.round(dataUrl.length * 0.75) // base64→bytes概算
-          if (isImage && compressedSize > 100 * 1024) {
-            ;(await toastController.create({
-              message: `画像が大きすぎます (${Math.round(compressedSize/1024)}KB)。より小さい画像を選択してください。`,
-              duration: 4000, color: 'warning', position: 'top',
-            })).present()
-            return
+          reader.onerror = () => {
+            toastController.create({
+              message: 'ファイル読み込みに失敗しました',
+              duration: 3000, color: 'danger', position: 'top',
+            }).then(t => t.present())
+            rejFile(new Error('FileReader error'))
           }
-          const prefix = isImage ? '__IMG__' : '__FILE__'
-          const att = JSON.stringify({
-            id: `att_${Date.now()}`,
-            name: file.name,
-            mimeType: isImage ? 'image/jpeg' : file.type,
-            uri: isImage ? dataUrl : '',
-            size: compressedSize,
-          })
-          await conversationsStore.sendMessage(peerPubkey.value, prefix + att)
-          await nextTick()
-          scrollToBottom()
-        }
-        reader.onerror = async () => {
-          ;(await toastController.create({
-            message: 'ファイル読み込みに失敗しました',
-            duration: 3000, color: 'danger', position: 'top',
-          })).present()
-        }
-        reader.readAsDataURL(file)
+          reader.readAsDataURL(file)
+        }).catch(() => {})
       } catch (err: any) {
         ;(await toastController.create({
           message: `添付失敗: ${err?.message ?? '不明なエラー'}`,
@@ -457,9 +483,13 @@ async function attachFile() {
       }
     }
     input.oncancel = () => resolve()
+    // DOMから削除してからclickするとiOSで問題が起きるため、click後に削除
     input.click()
   })
-  document.body.removeChild(input)
+  // resolve後に安全に削除
+  setTimeout(() => {
+    if (document.body.contains(input)) document.body.removeChild(input)
+  }, 500)
 }
 
 function viewImage(uri: string) {

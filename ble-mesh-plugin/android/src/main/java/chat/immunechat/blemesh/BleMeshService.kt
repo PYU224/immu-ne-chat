@@ -32,7 +32,8 @@ class BleMeshService(private val context: Context) {
     private var gattServer: BluetoothGattServer? = null
     private val connectedClients = ConcurrentHashMap<String, BluetoothGatt>()
     private val peerTable = ConcurrentHashMap<String, DiscoveredPeer>()
-    private val pubkeyToAddress = ConcurrentHashMap<String, String>()
+    // pubkey → 複数アドレス（同一アカウントの複数端末対応）
+    private val pubkeyToAddresses = ConcurrentHashMap<String, MutableList<String>>()
     private val dedup = MessageDeduplicator(512)
     private val chunkAssembler = ChunkAssembler()
 
@@ -103,7 +104,7 @@ class BleMeshService(private val context: Context) {
         gattServer?.close()
         gattServer = null
         peerTable.clear()
-        pubkeyToAddress.clear()
+        pubkeyToAddresses.clear()
         dedup.clear()
     }
 
@@ -495,7 +496,9 @@ class BleMeshService(private val context: Context) {
             val handle = payloadJson.optString("handle", "")
             val displayName = payloadJson.optString("displayName", "")
 
-            if (pubkey == myPubkey) return
+            // 同一アカウントでもアドレスマッピングは登録する（デバイス間同期のため）
+            // ただし onPeerFound は発火しない（自分を近くのユーザーに表示しない）
+            val isSelfDevice = (pubkey == myPubkey)
 
             val hopCount = maxHops - msg.ttl
             val isRelayed = hopCount > 0
@@ -509,10 +512,14 @@ class BleMeshService(private val context: Context) {
                 this.rssi = rssi
                 this.reachability = if (isRelayed) "relayed" else "direct"
             }
-            pubkeyToAddress[pubkey] = fromAddress
+            pubkeyToAddresses.getOrPut(pubkey) { mutableListOf() }.let { list ->
+                if (!list.contains(fromAddress)) list.add(fromAddress)
+            }
 
-            Log.d(TAG, "Peer announced: handle=$handle pubkey=${pubkey.take(16)}...")
-            onPeerFound?.invoke(peer)
+            Log.d(TAG, "Peer announced: handle=$handle pubkey=${pubkey.take(16)}... self=$isSelfDevice")
+            if (!isSelfDevice) {
+                onPeerFound?.invoke(peer)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse announce: ${e.message}")
         }
@@ -599,8 +606,17 @@ class BleMeshService(private val context: Context) {
     }
 
     fun sendToPubkey(dstPubkey: String, msg: MeshMessage): Boolean {
-        val address = pubkeyToAddress[dstPubkey] ?: return false
-        return sendToAddress(address, msg)
+        val addresses = pubkeyToAddresses[dstPubkey] ?: return false
+        var anyOk = false
+        for (addr in addresses) {
+            if (sendToAddress(addr, msg)) anyOk = true
+        }
+        return anyOk
+    }
+
+    /** pubkeyに対応する全デバイスアドレスを返す（JS側からの多対1送信用） */
+    fun getAllAddressesForPubkey(pubkey: String): List<String> {
+        return pubkeyToAddresses[pubkey] ?: emptyList()
     }
 
     fun broadcast(msg: MeshMessage) {

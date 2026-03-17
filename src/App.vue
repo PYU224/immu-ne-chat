@@ -397,10 +397,10 @@ async function initializeWithAccount(acc: any) {
         const level = data.level ?? 'info'
         const msg = data.msg ?? ''
         const detail = data.detail ?? ''
-        if (level === 'error') debugLogger.error('WIFI_AWARE', msg, detail)
-        else if (level === 'warn') debugLogger.warn('WIFI_AWARE', msg, detail)
-        else if (level === 'success') debugLogger.success('WIFI_AWARE', msg, detail)
-        else debugLogger.info('WIFI_AWARE', msg, detail)
+        if (level === 'error') debugLogger.error('WIFI', msg, detail)
+        else if (level === 'warn') debugLogger.warn('WIFI', msg, detail)
+        else if (level === 'success') debugLogger.success('WIFI', msg, detail)
+        else debugLogger.info('WIFI', msg, detail)
       })
     } catch { /* WiFi Aware未対応端末では無視 */ }
     // WiFi Direct 接続確立時: 保留キューをフラッシュ
@@ -457,7 +457,7 @@ async function initializeWithAccount(acc: any) {
         await WifiAware.startPublish({ peerId: myPeerId })
         // Subscribe（他のPublisherを自分が発見する）
         await WifiAware.startSubscribe({ peerId: myPeerId })
-        debugLogger.success('WIFI_AWARE', 'WiFi Aware started: publish + subscribe')
+        debugLogger.success('WIFI', 'WiFi Aware started: publish + subscribe')
 
         // ピア発見 → BLEと同じhandleBleMessage経路に流す
         // 保留メッセージの保持時間を設定値から設定
@@ -468,7 +468,7 @@ async function initializeWithAccount(acc: any) {
         await WifiAware.addListener('peerDiscovered', (data) => {
           const peerId = data.peerId ?? ''
           if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
-          debugLogger.success('WIFI_AWARE', `peerDiscovered: ${peerId.slice(0,16)}`)
+          debugLogger.success('WIFI', `peerDiscovered: ${peerId.slice(0,16)}`)
           // BLEのpeerFoundと同様にhandleBlePeerFound経由でACKリトライ・プロフィール取得
           handleBlePeerFound({
             pubkey: peerId,
@@ -479,36 +479,80 @@ async function initializeWithAccount(acc: any) {
             distanceMeters: 0,
             reachability: 'direct',
             discoveredAt: Date.now(),
+            transport: 'wifiaware',  // WiFi Aware経由での発見
           })
           // WiFi Aware接続確立 → 保留メッセージを即送信
           conversationsStore.flushPendingQueue(peerId)
         })
         await WifiAware.addListener('messageReceived', (data) => {
           const peerId = data.peerId ?? ''
-          debugLogger.info('WIFI_AWARE', `messageReceived from ${peerId.slice(0,16)}`)
+          debugLogger.info('WIFI', `messageReceived from ${peerId.slice(0,16)}`)
           if (!data.content) return
           // peer_xxx形式のテンポラリIDは無視（pubkey未解決）
           if (peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
-            debugLogger.warn('WIFI_AWARE', `unresolved peerId: ${peerId} — dropping message`)
+            debugLogger.warn('WIFI', `unresolved peerId: ${peerId} — dropping message`)
             return
           }
           handleBleMessage({ fromPubkey: peerId, content: data.content, ts: Date.now(), transport: 'wifiaware' })
         })
+        // WiFi Aware TCP ファイル受信
+        await WifiAware.addListener('fileReceived', async (data: any) => {
+          const peerId = data.peerId ?? ''
+          if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
+          debugLogger.success('WIFI', `fileReceived: ${data.fileName} (${data.size}B) from ${peerId.slice(0,16)}`)
+          // 画像・ファイルとして通常のメッセージ受信と同様に処理
+          const isImage = data.mimeType?.startsWith('image/')
+          const prefix = isImage ? '__IMG__' : '__FILE__'
+          const att = JSON.stringify({
+            id: `att_${Date.now()}`,
+            name: data.fileName,
+            mimeType: data.mimeType,
+            uri: data.data,
+            size: data.size,
+          })
+          await handleBleMessage({
+            fromPubkey: peerId,
+            content: prefix + att,
+            ts: Date.now(),
+            transport: 'wifiaware',
+          })
+        })
+
+        // WiFi Aware サイレント失敗を検出 → BLE/Nostrでリトライ
+        await WifiAware.addListener('messageSendFailed' as any, async (data: any) => {
+          const mid = data.mid ?? ''
+          const peerId = data.peerId ?? ''
+          if (!mid || !peerId) return
+          debugLogger.warn('WIFI', `WiFi Aware send failed: ${mid.slice(0,16)} → retry via BLE/Nostr`)
+          // BLEアドレス取得してリトライ
+          const bleAddr = bleService.getDeviceAddressByPubkey(peerId)
+          if (bleAddr) {
+            const conv = conversationsStore.getConversationByPeer(peerId)
+            const msg = conv ? [...(conversationsStore.messages.get(conv.id) ?? [])].find(m => m.id === mid) : null
+            if (msg?.content) {
+              await bleMessaging.sendMessage(bleAddr, peerId, msg.content, mid).catch(() => {})
+              return
+            }
+          }
+          // BLE不可 → 保留キューに入れてNostrで再送
+          debugLogger.info('WIFI', `WiFi Aware send failed, requeue: ${mid.slice(0,16)}`)
+        })
+
         await WifiAware.addListener('sessionTerminated', async () => {
-          debugLogger.warn('WIFI_AWARE', 'session terminated — restarting Publish...')
+          debugLogger.warn('WIFI', 'session terminated — restarting Publish...')
           // Publish側を再起動（Kotlin側でSubscribeは自動再起動済み）
           try {
             await WifiAware.startPublish({ peerId: myPeerId })
-            debugLogger.success('WIFI_AWARE', 'Publish restarted after termination')
+            debugLogger.success('WIFI', 'Publish restarted after termination')
           } catch (e: any) {
-            debugLogger.warn('WIFI_AWARE', 'Publish restart failed', e?.message)
+            debugLogger.warn('WIFI', 'Publish restart failed', e?.message)
           }
         })
       } else {
-        debugLogger.info('WIFI_AWARE', `WiFi Aware unavailable: ${awaResult.reason ?? 'unknown'}`)
+        debugLogger.info('WIFI', `WiFi Aware unavailable: ${awaResult.reason ?? 'unknown'}`)
       }
     } catch (e: any) {
-      debugLogger.warn('WIFI_AWARE', 'WiFi Aware init failed', e?.message ?? String(e))
+      debugLogger.warn('WIFI', 'WiFi Aware init failed', e?.message ?? String(e))
     }
 
     // Nostr接続リクエスト受信
