@@ -77,28 +77,18 @@ export const useAccountStore = defineStore('account', () => {
     account.value = updated
   }
 
-  function exportAccountData(): string {
+  function exportAccountData(socialData?: object): string {
     if (!account.value) throw new Error('No account')
-    // avatarはbase64画像でQR上限(7KB)を超えるため除外
-    // インポート後にNostr等から再取得する想定
     return JSON.stringify({
       version: 1,
       privateKey: account.value.privateKey,
       handle: account.value.handle,
       displayName: account.value.displayName,
+      // avatar はQRサイズ制限のため除外（BLE/WiFi Aware同期で別途転送）
       bio: account.value.bio,
       createdAt: account.value.createdAt,
-    })
-  }
-
-  /** 公開鍵のみをQR用にエクスポート（コンタクト追加用） */
-  function exportContactQR(): string {
-    if (!account.value) throw new Error('No account')
-    return JSON.stringify({
-      type: 'contact',
-      pubkey: account.value.publicKey,
-      handle: account.value.handle,
-      displayName: account.value.displayName,
+      // フォロー・ブロック・コンタクト（省略可）
+      ...(socialData ?? {}),
     })
   }
 
@@ -164,7 +154,6 @@ export const useAccountStore = defineStore('account', () => {
     createAccount,
     updateProfile,
     exportAccountData,
-    exportContactQR,
     importAccountData,
     importAccount: importAccountData,  // エイリアス
     removeAccount,

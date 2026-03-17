@@ -27,15 +27,9 @@
           <div class="profile-names">
             <p class="display-name">{{ account.displayName }}</p>
             <p class="handle-text">@{{ account.handle }}</p>
+            <p v-if="account.bio" class="bio-text" v-html="renderBio(account.bio)"></p>
           </div>
         </div>
-        <!-- bio表示（URLはリンク化） -->
-        <div
-          v-if="account.bio"
-          class="bio-view"
-          v-html="renderBio(account.bio)"
-          @click="openBioLink($event)"
-        />
       </template>
 
       <!-- ── 編集モード ── -->
@@ -60,17 +54,17 @@
           <input v-model="editDisplayName" class="field-input" type="text" placeholder="例: てすやする" />
         </div>
 
-        <!-- プロフィール文 -->
+        <!-- bio -->
         <div class="field-group">
-          <label class="field-label">プロフィール（自由記述・URLも書けます）</label>
+          <label class="field-label">自己紹介（任意）</label>
           <textarea
             v-model="editBio"
             class="field-input bio-textarea"
-            placeholder="自己紹介やリンクなど（任意）"
+            placeholder="あなたについて一言..."
             rows="3"
-            maxlength="500"
-          />
-          <span class="field-count">{{ editBio.length }}/500</span>
+            maxlength="160"
+          ></textarea>
+          <p class="field-hint">{{ editBio.length }}/160</p>
         </div>
 
         <!-- @ID -->
@@ -156,21 +150,21 @@
           <ion-icon :icon="qrCodeOutline" slot="start" color="primary" />
           <ion-label>
             コンタクトQRを表示
-            <p>相手にスキャンしてもらってフォローしてもらう</p>
-          </ion-label>
-        </ion-item>
-        <ion-item button @click="scanQR">
-          <ion-icon :icon="scanOutline" slot="start" />
-          <ion-label>
-            QRコードをスキャン
-            <p>コンタクト追加・アカウントインポート</p>
+            <p>自分の公開鍵のみ（他人に見せてOK）</p>
           </ion-label>
         </ion-item>
         <ion-item button @click="openQR">
           <ion-icon :icon="qrCodeOutline" slot="start" color="warning" />
           <ion-label>
             アカウント移行QRを表示
-            <p>秘密鍵を含む — 別デバイスへの移行専用</p>
+            <p>秘密鍵・フォロー関係を別デバイスへ移行</p>
+          </ion-label>
+        </ion-item>
+        <ion-item button @click="openScanModal">
+          <ion-icon :icon="scanOutline" slot="start" />
+          <ion-label>
+            QRコードをスキャン
+            <p>コンタクト追加・アカウントインポート</p>
           </ion-label>
         </ion-item>
       </ion-list>
@@ -219,18 +213,15 @@
         </div>
         <div class="qr-container">
           <img v-if="qrDataUrl" :src="qrDataUrl" class="qr-image" alt="QR Code" />
-          <div v-else class="qr-error-box">
-            <ion-spinner name="crescent" />
-            <p class="qr-error-hint">生成中...</p>
-          </div>
+          <ion-spinner v-else />
         </div>
         <p class="qr-sub">@{{ account?.handle }} / {{ account?.displayName }}</p>
-        <p class="qr-usage">スキャンしたデバイスでアカウントをインポートできます（プロフィール画像は別途再設定が必要です）</p>
+        <p class="qr-usage">スキャンしたデバイスでこのアカウントが使えるようになります</p>
       </ion-content>
     </ion-modal>
 
 
-    <!-- コンタクト用QRモーダル -->
+    <!-- コンタクトQRモーダル -->
     <ion-modal :is-open="showContactQR" @didDismiss="showContactQR = false">
       <ion-header>
         <ion-toolbar>
@@ -241,44 +232,35 @@
         </ion-toolbar>
       </ion-header>
       <ion-content class="ion-padding ion-text-center">
-        <div class="qr-notice-box" style="margin-bottom: 1rem;">
-          <ion-icon :icon="informationCircleOutline" color="primary" />
-          <p>このQRコードには<strong>公開鍵のみ</strong>が含まれています。相手に見せてフォローしてもらえます。秘密情報は含まれません。</p>
-        </div>
+        <p style="font-size:0.85rem;color:var(--ion-color-medium);margin-bottom:12px">
+          このQRは<strong>公開情報のみ</strong>です。相手に読み取らせてフォローしてもらえます。
+        </p>
         <div class="qr-container">
-          <img v-if="contactQrDataUrl" :src="contactQrDataUrl" class="qr-image" alt="Contact QR Code" />
-          <div v-else class="qr-error-box">
-            <ion-spinner name="crescent" />
-            <p class="qr-error-hint">生成中...</p>
-          </div>
+          <img v-if="contactQrDataUrl" :src="contactQrDataUrl" class="qr-image" alt="Contact QR" />
+          <ion-spinner v-else />
         </div>
         <p class="qr-sub">@{{ account?.handle }} / {{ account?.displayName }}</p>
-        <p class="qr-usage">公開鍵: {{ account?.publicKey?.slice(0, 16) }}...</p>
       </ion-content>
     </ion-modal>
 
-
-    <!-- リアルタイムQRスキャナーモーダル -->
-    <ion-modal :is-open="showScanner" @didPresent="startScanner" @didDismiss="stopScanner">
+    <!-- QRスキャンモーダル -->
+    <ion-modal :is-open="showScanModal" @didDismiss="closeScanModal">
       <ion-header>
         <ion-toolbar>
           <ion-title>QRコードをスキャン</ion-title>
           <ion-buttons slot="end">
-            <ion-button @click="stopScanner">閉じる</ion-button>
+            <ion-button @click="closeScanModal">閉じる</ion-button>
           </ion-buttons>
         </ion-toolbar>
       </ion-header>
-      <ion-content>
-        <div class="scanner-container">
-          <video ref="scannerVideoRef" class="scanner-video" autoplay playsinline muted />
-          <canvas ref="scannerCanvasRef" style="display:none" />
-          <div class="scanner-frame">
-            <div class="scanner-corner tl" />
-            <div class="scanner-corner tr" />
-            <div class="scanner-corner bl" />
-            <div class="scanner-corner br" />
-          </div>
-          <p class="scanner-hint">QRコードを枠内に合わせてください</p>
+      <ion-content class="ion-padding ion-text-center">
+        <p style="font-size:0.82rem;color:var(--ion-color-medium);margin-bottom:12px">
+          コンタクトQR（公開鍵）またはアカウント移行QRに対応しています
+        </p>
+        <div class="video-wrapper">
+          <video ref="scanVideoRef" class="scan-video" autoplay playsinline muted />
+          <canvas ref="scanCanvasRef" style="display:none" />
+          <div class="scan-overlay"><div class="scan-frame" /></div>
         </div>
       </ion-content>
     </ion-modal>
@@ -333,20 +315,16 @@ import {
 import {
   cameraOutline, copyOutline, qrCodeOutline, scanOutline, trashOutline,
   peopleOutline, banOutline, chevronForwardOutline, warningOutline,
-  informationCircleOutline, linkOutline,
+  informationCircleOutline,
 } from 'ionicons/icons'
 import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Clipboard } from '@capacitor/clipboard'
 import QRCode from 'qrcode'
-import jsQR from 'jsqr'
-import { Browser } from '@capacitor/browser'
 import { useAccountStore } from '@/stores/account'
 import { useConversationsStore } from '@/stores/conversations'
 import { nostrService } from '@/services/nostrService'
-import { bleService } from '@/services/bleService'
-import { bleMessaging } from '@/services/bleMessaging'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -357,15 +335,16 @@ const account = computed(() => accountStore.account)
 const editing = ref(false)
 const showQR = ref(false)
 const showContactQR = ref(false)
-const contactQrDataUrl = ref('')
-const showScanner = ref(false)
-const scannerVideoRef = ref<HTMLVideoElement | null>(null)
-const scannerCanvasRef = ref<HTMLCanvasElement | null>(null)
-let scannerStream: MediaStream | null = null
-let scannerAnimId: number | null = null
+const showScanModal = ref(false)
 const showFollowSheet = ref(false)
 const showBlockSheet = ref(false)
 const qrDataUrl = ref('')
+const contactQrDataUrl = ref('')
+// QRスキャン
+const scanVideoRef = ref<HTMLVideoElement | null>(null)
+const scanCanvasRef = ref<HTMLCanvasElement | null>(null)
+let scanMediaStream: MediaStream | null = null
+let scanIntervalId: ReturnType<typeof setInterval> | null = null
 
 const editHandle = ref('')
 const editDisplayName = ref('')
@@ -408,6 +387,19 @@ function cancelEdit() {
   editDisplayName.value = ''
   editBio.value = ''
   editAvatarUri.value = undefined
+}
+
+// bioのURL検出・リンク化
+function renderBio(bio: string): string {
+  const escaped = bio
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+  const urlRe = /(https?:\/\/[^\s<>]+)/g
+  return escaped.replace(urlRe, (url) => {
+    const display = url.length > 40 ? url.slice(0, 37) + '...' : url
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="bio-link">${display}</a>`
+  })
 }
 
 function sanitizeHandle() {
@@ -576,20 +568,10 @@ async function saveProfile() {
   await accountStore.updateProfile({
     handle: cleanHandle,
     displayName: editDisplayName.value || cleanHandle,
-    bio: editBio.value.trim() || undefined,
+    bio: editBio.value.trim(),
     avatar: editAvatarUri.value ?? undefined,
   })
-
-  const acc = accountStore.account!
-
-  // nostrService の内部accountを最新に同期（DM受信フィルタに影響）
-  nostrService.setAccount(acc)
   nostrService.publishProfile().catch(() => {})
-
-  // BLEアドバタイズのhandle/displayNameを更新（接続・フォロー状態は維持）
-  await bleService.updateIdentity(acc.handle, acc.displayName ?? acc.handle)
-  bleMessaging.setup(acc.publicKey, acc.displayName ?? acc.handle, acc.handle, acc.privateKey)
-
   editing.value = false
   ;(await toastController.create({
     message: 'プロフィールを更新しました', duration: 1500, color: 'success', position: 'top',
@@ -601,196 +583,113 @@ async function openQR() {
   showQR.value = true
   qrDataUrl.value = ''
   try {
-    const exportData = accountStore.exportAccountData()
+    const socialData = conversationsStore.exportSocialData()
+    const exportData = accountStore.exportAccountData(socialData)
     qrDataUrl.value = await QRCode.toDataURL(exportData, {
-      width: 280, margin: 2, errorCorrectionLevel: 'L',
+      width: 280, margin: 2,
       color: { dark: '#000000', light: '#ffffff' },
     })
-  } catch (e) {
-    console.error('QR generation failed:', e)
-    ;(await toastController.create({
-      message: 'QRコードの生成に失敗しました', duration: 2500, color: 'danger', position: 'top',
-    })).present()
-    showQR.value = false
-  }
+  } catch { qrDataUrl.value = '' }
 }
 
 async function openContactQR() {
   showContactQR.value = true
   contactQrDataUrl.value = ''
   try {
-    const contactData = accountStore.exportContactQR()
+    const pubkey = account.value?.publicKey ?? ''
+    const contactData = JSON.stringify({ type: 'immunechat_contact', pubkey, handle: account.value?.handle, displayName: account.value?.displayName })
     contactQrDataUrl.value = await QRCode.toDataURL(contactData, {
-      width: 280, margin: 2, errorCorrectionLevel: 'M',
+      width: 280, margin: 2,
       color: { dark: '#000000', light: '#ffffff' },
     })
-  } catch (e) {
-    console.error('Contact QR generation failed:', e)
-    ;(await toastController.create({
-      message: 'QRコードの生成に失敗しました', duration: 2500, color: 'danger', position: 'top',
-    })).present()
-    showContactQR.value = false
-  }
+  } catch { contactQrDataUrl.value = '' }
 }
 
-// ── リアルタイムQRスキャナー ──
-function scanQR() {
-  showScanner.value = true
-}
-
-async function startScanner() {
+async function openScanModal() {
+  showScanModal.value = true
+  await new Promise(r => setTimeout(r, 300)) // DOM更新待ち
   try {
-    scannerStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
-    })
-    if (scannerVideoRef.value) {
-      scannerVideoRef.value.srcObject = scannerStream
-      await scannerVideoRef.value.play()
-      scanLoop()
+    scanMediaStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+    if (scanVideoRef.value) {
+      scanVideoRef.value.srcObject = scanMediaStream
+      await scanVideoRef.value.play()
     }
-  } catch (e) {
-    ;(await toastController.create({
-      message: 'カメラの起動に失敗しました。権限を確認してください。',
-      duration: 3000, color: 'danger', position: 'top',
-    })).present()
-    showScanner.value = false
+    const { default: jsQR } = await import('jsqr')
+    scanIntervalId = setInterval(() => {
+      if (!scanVideoRef.value || !scanCanvasRef.value) return
+      const video = scanVideoRef.value
+      if (video.readyState !== video.HAVE_ENOUGH_DATA) return
+      const canvas = scanCanvasRef.value
+      canvas.width = video.videoWidth
+      canvas.height = video.videoHeight
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      const code = jsQR(imageData.data, imageData.width, imageData.height)
+      if (code?.data) {
+        closeScanModal()
+        handleScannedQR(code.data)
+      }
+    }, 300)
+  } catch {
+    ;(await toastController.create({ message: 'カメラにアクセスできません', duration: 2000, color: 'danger', position: 'top' })).present()
+    closeScanModal()
   }
 }
 
-function scanLoop() {
-  const video = scannerVideoRef.value
-  const canvas = scannerCanvasRef.value
-  if (!video || !canvas || !showScanner.value) return
-  if (video.readyState !== video.HAVE_ENOUGH_DATA) {
-    scannerAnimId = requestAnimationFrame(scanLoop)
-    return
-  }
-  canvas.width = video.videoWidth
-  canvas.height = video.videoHeight
-  const ctx = canvas.getContext('2d')!
-  ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  const code = jsQR(imageData.data, imageData.width, imageData.height, {
-    inversionAttempts: 'dontInvert',
-  })
-  if (code) {
-    stopScanner()
-    handleQRResult(code.data)
-    return
-  }
-  scannerAnimId = requestAnimationFrame(scanLoop)
+function closeScanModal() {
+  showScanModal.value = false
+  if (scanIntervalId) { clearInterval(scanIntervalId); scanIntervalId = null }
+  if (scanMediaStream) { scanMediaStream.getTracks().forEach(t => t.stop()); scanMediaStream = null }
 }
 
-function stopScanner() {
-  if (scannerAnimId !== null) {
-    cancelAnimationFrame(scannerAnimId)
-    scannerAnimId = null
-  }
-  if (scannerStream) {
-    scannerStream.getTracks().forEach(t => t.stop())
-    scannerStream = null
-  }
-  showScanner.value = false
-}
-
-async function handleQRResult(data: string) {
+async function handleScannedQR(data: string) {
   try {
     const parsed = JSON.parse(data)
-
-    // コンタクトQRの場合（公開鍵のみ）
-    if (parsed.type === 'contact' && parsed.pubkey) {
-      const alert = await alertController.create({
-        header: 'コンタクト追加',
-        message: `@${parsed.handle ?? parsed.pubkey.slice(0,16)}\n\nをフォローしますか？`,
+    // コンタクトQR
+    if (parsed.type === 'immunechat_contact' && parsed.pubkey) {
+      const confirmed = await alertController.create({
+        header: 'コンタクトを追加',
+        message: `${parsed.displayName ?? parsed.pubkey.slice(0,12)} (@${parsed.handle ?? '?'}) をフォローしますか？`,
         buttons: [
           { text: 'キャンセル', role: 'cancel' },
-          {
-            text: 'フォロー', role: 'confirm',
-            handler: async () => {
-              await conversationsStore.follow(parsed.pubkey)
-              ;(await toastController.create({
-                message: `@${parsed.handle ?? parsed.pubkey.slice(0,16)} をフォローしました`,
-                duration: 2000, color: 'success', position: 'top',
-              })).present()
-            },
-          },
-        ],
+          { text: 'フォロー', handler: async () => {
+            await conversationsStore.saveContact({ publicKey: parsed.pubkey, handle: parsed.handle ?? '', displayName: parsed.displayName ?? parsed.pubkey.slice(0,12), following: true, blocked: false })
+            await conversationsStore.follow(parsed.pubkey)
+            ;(await toastController.create({ message: 'フォローしました', duration: 1500, color: 'success', position: 'top' })).present()
+          }}
+        ]
       })
-      await alert.present()
+      await confirmed.present()
       return
     }
-
-    // アカウントJSONの場合（秘密鍵を含む自分のアカウントデータ）
-    if (parsed.version === 1 && parsed.privateKey) {
-      const alert = await alertController.create({
+    // アカウント移行QR
+    if (parsed.privateKey) {
+      const confirmed = await alertController.create({
         header: 'アカウントをインポート',
-        message: `ハンドル: @${parsed.handle}\n\nこのデバイスの現在のアカウントを上書きします。よろしいですか？`,
+        message: `@${parsed.handle ?? '?'} のアカウントをインポートしますか？現在のアカウントは上書きされます。`,
         buttons: [
           { text: 'キャンセル', role: 'cancel' },
-          {
-            text: 'インポート', role: 'confirm',
-            handler: async () => {
-              await accountStore.importAccount(data)
-              ;(await toastController.create({
-                message: 'アカウントをインポートしました', duration: 2000, color: 'success', position: 'top',
-              })).present()
-            },
-          },
-        ],
+          { text: 'インポート', handler: async () => {
+            await accountStore.importAccount(parsed)
+            if (parsed.following || parsed.blocked || parsed.contacts) {
+              await conversationsStore.importSocialData(parsed)
+            }
+            ;(await toastController.create({ message: 'インポートしました', duration: 1500, color: 'success', position: 'top' })).present()
+          }}
+        ]
       })
-      await alert.present()
+      await confirmed.present()
       return
     }
-  } catch { /* JSON以外の場合は以下で処理 */ }
-
-  // 公開鍵（64文字hex）の場合 → フォロー追加
-  if (/^[0-9a-f]{64}$/i.test(data.trim())) {
-    const pubkey = data.trim().toLowerCase()
-    const alert = await alertController.create({
-      header: 'フォロー追加',
-      message: `公開鍵: ${pubkey.slice(0, 16)}...\n\nこのアカウントをフォローしますか？`,
-      buttons: [
-        { text: 'キャンセル', role: 'cancel' },
-        {
-          text: 'フォロー', role: 'confirm',
-          handler: async () => {
-            await conversationsStore.follow(pubkey)
-            ;(await toastController.create({
-              message: 'フォローしました', duration: 2000, color: 'success', position: 'top',
-            })).present()
-          },
-        },
-      ],
-    })
-    await alert.present()
+  } catch {}
+  // 64文字hex（秘密鍵のみ）
+  if (/^[0-9a-fA-F]{64}$/.test(data.trim())) {
+    ;(await toastController.create({ message: '秘密鍵QRはプロフィール編集画面でインポートしてください', duration: 2500, color: 'warning', position: 'top' })).present()
     return
   }
-
-  // それ以外はテキストとして表示
-  ;(await toastController.create({
-    message: `QR: ${data.slice(0, 40)}${data.length > 40 ? '...' : ''}`,
-    duration: 3000, color: 'medium', position: 'top',
-  })).present()
-}
-
-// ── bioのURLリンク化 ──
-function renderBio(bio: string): string {
-  const urlRegex = /https?:\/\/[^\s<>'"）】\]]+/g
-  return bio
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(urlRegex, url => `<a href="${url}" class="bio-link">${url}</a>`)
-    .replace(/\n/g, '<br>')
-}
-
-async function openBioLink(event: MouseEvent) {
-  const target = event.target as HTMLElement
-  if (target.tagName === 'A' && target.classList.contains('bio-link')) {
-    event.preventDefault()
-    const href = target.getAttribute('href')
-    if (href) await Browser.open({ url: href })
-  }
+  ;(await toastController.create({ message: '対応するQRコードではありません', duration: 2000, color: 'warning', position: 'top' })).present()
 }
 
 // ── 公開鍵コピー ──
@@ -975,58 +874,38 @@ async function confirmDelete() {
 .empty-list { display: flex; flex-direction: column; align-items: center; padding: 3rem 1rem; gap: 1rem; color: var(--ion-color-medium); font-size: 1.5rem; }
 .empty-list p { font-size: 0.9rem; margin: 0; }
 
-/* bio表示 */
-.bio-view {
-  margin: 0 16px 12px;
-  font-size: 0.9rem; line-height: 1.6;
-  color: var(--ion-text-color);
-  word-break: break-word;
+/* QRスキャン */
+.video-wrapper {
+  position: relative; width: 100%; max-width: 320px;
+  margin: 0 auto 16px; border-radius: 12px; overflow: hidden; background: #000;
 }
-.bio-view :deep(.bio-link) {
+.scan-video { width: 100%; display: block; }
+.scan-overlay {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+}
+.scan-frame {
+  width: 220px; height: 220px;
+  border: 3px solid #00e676; border-radius: 12px;
+  box-shadow: 0 0 0 9999px rgba(0,0,0,0.4);
+}
+.bio-textarea {
+  resize: vertical;
+  min-height: 72px;
+  line-height: 1.5;
+}
+.bio-link {
   color: var(--ion-color-primary);
   text-decoration: none;
   word-break: break-all;
 }
-
-/* bio編集 */
-.bio-textarea {
-  resize: none; width: 100%;
-  font-family: inherit; line-height: 1.5;
+.bio-text {
+  font-size: 0.85rem;
+  color: var(--ion-color-medium);
+  margin: 2px 0 0;
+  text-align: center;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-width: 260px;
 }
-.field-count {
-  display: block; text-align: right;
-  font-size: 0.7rem; color: var(--ion-color-medium);
-  margin-top: 2px;
-}
-
-.scanner-container {
-  position: relative; width: 100%; height: calc(100vh - 56px);
-  background: #000; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; overflow: hidden;
-}
-.scanner-video {
-  width: 100%; height: 100%; object-fit: cover;
-}
-.scanner-frame {
-  position: absolute; width: 220px; height: 220px; pointer-events: none;
-}
-.scanner-corner {
-  position: absolute; width: 28px; height: 28px;
-  border-color: #00e676; border-style: solid;
-}
-.scanner-corner.tl { top: 0; left: 0; border-width: 4px 0 0 4px; border-radius: 4px 0 0 0; }
-.scanner-corner.tr { top: 0; right: 0; border-width: 4px 4px 0 0; border-radius: 0 4px 0 0; }
-.scanner-corner.bl { bottom: 0; left: 0; border-width: 0 0 4px 4px; border-radius: 0 0 0 4px; }
-.scanner-corner.br { bottom: 0; right: 0; border-width: 0 4px 4px 0; border-radius: 0 0 4px 0; }
-.scanner-hint {
-  position: absolute; bottom: 2.5rem;
-  color: white; font-size: 0.85rem;
-  text-shadow: 0 1px 3px rgba(0,0,0,0.8); margin: 0;
-}
-
-.qr-error-box {
-  display: flex; flex-direction: column; align-items: center;
-  gap: 12px; padding: 2rem;
-}
-.qr-error-hint { font-size: 0.82rem; color: var(--ion-color-medium); margin: 0; }
 </style>

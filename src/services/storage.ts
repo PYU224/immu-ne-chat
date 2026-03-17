@@ -78,6 +78,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wifiDirectAutoConnect: false,
   messageRetractHours: 1,
   logRetentionDays: 30,
+  ogpAutoPreview: true,
+  messagePendingHours: 24,
 }
 
 export async function loadSettings(): Promise<AppSettings> {

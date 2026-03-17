@@ -53,6 +53,8 @@ export class BleMessagingService {
   onMessage?: (msg: IncomingBleMessage) => void
   /** WiFi Direct 招待受信コールバック (type='wd_invite', payload=WD MACアドレス) */
   onWdInvite?: (fromPubkey: string, wdAddress: string) => void
+  /** 同一アカウント端末間のソーシャル同期受信コールバック */
+  onSyncMessage?: (payload: string) => void
 
   private myPubkey = ''
   private myPrivkey = ''   // E2EE暗号化に使用（hex）
@@ -155,6 +157,11 @@ export class BleMessagingService {
 
       case 'msg': // chat message
         if (payload.c) {
+          // ソーシャル同期メッセージを横取り
+          if (typeof payload.c === 'string' && payload.c.startsWith('{"type":"immunechat_social_sync"')) {
+            this.onSyncMessage?.(payload.c)
+            break
+          }
           this.onMessage?.({
             fromPubkey: msg.srcPubkey,
             content: payload.c,
@@ -197,6 +204,14 @@ export class BleMessagingService {
     return this._send(deviceAddress, dstPubkey, {
       t: 'msg', dn: this.myDisplayName, h: this.myHandle,
       c: encContent, enc: isEncrypted, mid: msgId,
+    })
+  }
+
+  /** ソーシャル同期などの内部payloadをBLE経由で送信（暗号化なし） */
+  async sendRawMessage(deviceAddress: string, dstPubkey: string, payload: string): Promise<boolean> {
+    return this._send(deviceAddress, dstPubkey, {
+      t: 'msg', dn: this.myDisplayName, h: this.myHandle,
+      c: payload, enc: false, mid: `sync-${Date.now()}`,
     })
   }
 

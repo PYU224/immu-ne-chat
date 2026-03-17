@@ -28,19 +28,15 @@
 
       <!-- トランスポート表示 -->
       <div class="transport-bar">
-        <ion-chip v-if="isWdConnected" color="success" size="small">
-          <ion-icon :icon="wifiOutline" />
-          <ion-label>WiFi Direct</ion-label>
-        </ion-chip>
-        <ion-chip v-else :color="transportColor" size="small">
+        <ion-chip :color="transportColor" size="small">
           <ion-icon :icon="transportIcon" />
           <ion-label>{{ transportLabel }}</ion-label>
         </ion-chip>
-        <ion-chip v-if="isBleAvailable && !isWdConnected" color="warning" size="small" style="margin-left:4px">
+        <ion-chip v-if="isBleAvailable && !isAwareConnected" color="warning" size="small" style="margin-left:4px">
           <ion-icon :icon="bluetoothOutline" />
           <ion-label>BLE優先送信</ion-label>
         </ion-chip>
-        <ion-chip v-if="isWdConnected" color="success" outline size="small" style="margin-left:4px">
+        <ion-chip v-if="isAwareConnected" color="success" outline size="small" style="margin-left:4px">
           <ion-label>高速モード</ion-label>
         </ion-chip>
       </div>
@@ -185,11 +181,11 @@ import type { Message, MessageTransport } from '@/types'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
 import { debugLogger } from '@/services/debugLogger'
-import { WifiAware } from '@/plugins/WifiAware'
 import { Capacitor } from '@capacitor/core'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
 import { useSettingsStore } from '@/stores/settings'
+import { Clipboard } from '@capacitor/clipboard'
 
 const props = defineProps<{ publicKey?: string }>()
 const route = useRoute()
@@ -213,8 +209,7 @@ const displayMessages = computed(() =>
 
 // BLEで相手が見えている場合はBLE表示
 const isBleAvailable = computed(() => !!bleService.getDeviceAddressByPubkey(peerPubkey.value))
-const isWdConnected = ref(false)
-const isWifiAwareAvailable = ref(false)  // WiFi Aware対応機かどうか
+const isAwareConnected = ref(false)
 // モバイル判定: Android/iOS ではEnterで改行、送信ボタンで送信
 const isMobile = Capacitor.getPlatform() !== 'web'
 
@@ -223,6 +218,8 @@ const ogpMap = ref<Map<string, OgpData[]>>(new Map())
 
 async function loadOgpForMessage(msg: Message) {
   if (ogpMap.value.has(msg.id)) return
+  // 設定でリンクプレビューが無効の場合はスキップ
+  if (settingsStore.settings.ogpAutoPreview === false) return
   // 先にマーク（重複fetch防止）
   ogpMap.value.set(msg.id, [])
   const urls = extractUrls(msg.content)
@@ -241,29 +238,16 @@ async function loadOgpForMessage(msg: Message) {
 }
 
 // WiFi Direct接続状態を定期チェック
-let wdCheckTimer: ReturnType<typeof setInterval> | null = null
-const currentTransport = computed<MessageTransport>(() => {
-  if (isWdConnected.value) return 'wifidirect' as any
-  if (isWifiAwareAvailable.value) return 'aware' as any
-  if (isBleAvailable.value) return 'ble'
-  return 'nostr'
-})
+let awareCheckTimer: ReturnType<typeof setInterval> | null = null
+const currentTransport = computed<MessageTransport>(() => isBleAvailable.value ? 'ble' : 'nostr')
 
 const transportColor = computed(() => {
-  const map: Record<string, string> = {
-    nostr: 'primary', ble: 'warning',
-    aware: 'success',
-    wifidirect: 'success', 'wifi-direct': 'success',
-  }
+  const map: Record<string, string> = { nostr: 'primary', ble: 'warning', wifiaware: 'success', wifidirect: 'success' }
   return map[currentTransport.value] ?? 'medium'
 })
 
 const transportIcon = computed(() => {
-  const map: Record<string, string> = {
-    nostr: globeOutline, ble: bluetoothOutline,
-    aware: wifiOutline,
-    wifidirect: wifiOutline, 'wifi-direct': wifiOutline,
-  }
+  const map: Record<string, string> = { nostr: globeOutline, ble: bluetoothOutline, wifiaware: wifiOutline, wifidirect: wifiOutline }
   return map[currentTransport.value] ?? globeOutline
 })
 
@@ -306,29 +290,51 @@ async function onLongPress(msg: Message) {
   if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null }
   const retractHours = settingsStore.settings.messageRetractHours ?? 1
   const age = Date.now() - msg.createdAt
-  const ageMin = Math.floor(age / 60000)
-  if (age > retractHours * 3600000) {
-    ;(await toastController.create({
-      message: `取り消し期限切れです（${retractHours}時間以内のみ可）`,
-      duration: 2500, color: 'warning', position: 'top',
-    })).present()
-    return
+  const canRetract = age <= retractHours * 3600000
+
+  // メッセージ本文を取得（HTML除去）
+  const plainContent = msg.content.replace(/<[^>]+>/g, '').trim()
+
+  const buttons: any[] = [
+    {
+      text: 'テキストをコピー',
+      icon: 'copy-outline',
+      handler: async () => {
+        try {
+          await Clipboard.write({ string: plainContent })
+          ;(await toastController.create({
+            message: 'コピーしました', duration: 1200, color: 'success', position: 'top',
+          })).present()
+        } catch {
+          ;(await toastController.create({
+            message: 'コピーに失敗しました', duration: 1500, color: 'danger', position: 'top',
+          })).present()
+        }
+      }
+    },
+  ]
+
+  // 自分のメッセージで取り消し期限内のみ「取り消す」を表示
+  if (canRetract) {
+    buttons.push({
+      text: 'メッセージを取り消す',
+      role: 'destructive',
+      icon: 'trash-outline',
+      handler: async () => {
+        const ok = await conversationsStore.unsendMessage(conversation.value.id, msg.id)
+        if (!ok) {
+          ;(await toastController.create({ message: '取り消しできませんでした', duration: 2000, color: 'danger', position: 'top' })).present()
+        }
+      }
+    })
   }
+
+  buttons.push({ text: 'キャンセル', role: 'cancel' })
+
   const sheet = await actionSheetController.create({
     header: 'メッセージの操作',
-    buttons: [
-      {
-        text: 'メッセージを取り消す',
-        role: 'destructive',
-        handler: async () => {
-          const ok = await conversationsStore.unsendMessage(conversation.value.id, msg.id)
-          if (!ok) {
-            ;(await toastController.create({ message: '取り消しできませんでした', duration: 2000, color: 'danger', position: 'top' })).present()
-          }
-        }
-      },
-      { text: 'キャンセル', role: 'cancel' }
-    ]
+    cssClass: 'msg-action-sheet',
+    buttons,
   })
   await sheet.present()
 }
@@ -378,10 +384,12 @@ async function retryMessage(msg: any) {
   }
 }
 
-function scrollToBottom(smooth = true) {
-  nextTick(() => {
-    contentRef.value?.$el?.scrollToBottom(smooth ? 200 : 0)
-  })
+async function scrollToBottom(smooth = true) {
+  await nextTick()
+  try {
+    // ion-content の scrollToBottom API（Gemini提案通りの正攻法）
+    await contentRef.value?.$el?.scrollToBottom(smooth ? 300 : 0)
+  } catch { /* ignore */ }
 }
 
 async function attachFile() {
@@ -568,11 +576,17 @@ function _downloadExport(content: string, filename: string) {
 const isNearBottom = ref(true)
 const hasNewMessages = ref(false)
 
-function onScroll(ev: any) {
-  const el = ev.target as HTMLElement
-  const threshold = 120
-  isNearBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < threshold
-  if (isNearBottom.value) hasNewMessages.value = false
+// ionScrollイベントはev.detail.scrollTopを持つ
+// getScrollElement()で正確な底部までの距離を計算
+function onScroll(_ev: any) {
+  const el = contentRef.value?.$el
+  if (!el) return
+  el.getScrollElement().then((scrollEl: HTMLElement) => {
+    const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight
+    // 閾値300px（メッセージ1〜2件分）
+    isNearBottom.value = dist < 300
+    if (isNearBottom.value) hasNewMessages.value = false
+  }).catch(() => {})
 }
 
 watch(displayMessages, (newMsgs, oldMsgs) => {
@@ -581,41 +595,42 @@ watch(displayMessages, (newMsgs, oldMsgs) => {
     const added = newMsgs[newMsgs.length - 1]
     const isMine = added ? isMyMessage(added) : false
     if (isMine || isNearBottom.value) {
-      nextTick(() => scrollToBottom())
+      // 自分の送信 or 最下部付近 → 自動スクロール
+      scrollToBottom()
     } else {
+      // 上にスクロール中 → バッジ表示
       hasNewMessages.value = true
     }
   }
   // OGP: 長さ変化に関わらず未処理メッセージをチェック（送信側も含む）
-  newMsgs.forEach(msg => {
+  newMsgs.forEach((msg: any) => {
     if (!ogpMap.value.has(msg.id)) loadOgpForMessage(msg)
   })
 })
 
 onUnmounted(() => {
   window.dispatchEvent(new CustomEvent('immunechat:closed', { detail: { pubkey: peerPubkey.value } }))
-  if (wdCheckTimer) clearInterval(wdCheckTimer)
+  if (awareCheckTimer) clearInterval(awareCheckTimer)
 })
 
 onMounted(async () => {
   window.dispatchEvent(new CustomEvent('immunechat:opened', { detail: { pubkey: peerPubkey.value } }))
   // WiFi Direct接続状態を2秒ごとに確認
-  wdCheckTimer = setInterval(async () => {
-    isWdConnected.value = await bleService.isWifiDirectConnected(peerPubkey.value).catch(() => false)
+  // WiFi Aware接続状態チェック（conversations.tsのtransportがwifiawareかを確認）
+  awareCheckTimer = setInterval(() => {
+    // 最近のメッセージのtransportがwifiawareか、またはApp.vueのpeerDiscoveredを確認
+    const msgs = conversationsStore.getMessages(conversation.value?.id ?? '')
+    // 最後の10件を確認（直近でWiFi Aware使用があればON）
+    const recent = msgs.slice(-10)
+    const hasAware = recent.some((m: any) => (m.transport as any) === 'wifiaware')
+    isAwareConnected.value = hasAware
   }, 2000)
-
-  // WiFi Aware 対応チェック（1回のみ）
-  WifiAware.isAvailable().then(r => {
-    isWifiAwareAvailable.value = r.available
-  }).catch(() => {
-    isWifiAwareAvailable.value = false
-  })
   await conversationsStore.markAsRead(conversation.value.id)
   await nextTick()
   scrollToBottom(false)  // 初回は即座にスクロール
   // 既存メッセージのOGP取得
   // 初期表示: OGP取得完了後にスクロール位置を最下部に補正
-  await Promise.allSettled(displayMessages.value.map(msg => loadOgpForMessage(msg)))
+  await Promise.allSettled(displayMessages.value.map((msg: any) => loadOgpForMessage(msg)))
   await nextTick()
   scrollToBottom()
   isNearBottom.value = true
@@ -662,6 +677,21 @@ onMounted(async () => {
   font-weight: 600;
   font-size: 1rem;
   opacity: 1 !important;
+}
+/* メッセージ操作シートの文字色を明示指定 */
+.msg-action-sheet .action-sheet-title {
+  color: var(--ion-text-color) !important;
+  opacity: 1 !important;
+  font-weight: 600;
+}
+.msg-action-sheet .action-sheet-button {
+  color: var(--ion-text-color) !important;
+}
+.msg-action-sheet .action-sheet-button.action-sheet-destructive {
+  color: var(--ion-color-danger) !important;
+}
+.msg-action-sheet .action-sheet-cancel .action-sheet-button {
+  color: var(--ion-color-medium) !important;
 }
 </style>
 <style scoped>

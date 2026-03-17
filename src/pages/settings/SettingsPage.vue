@@ -89,6 +89,52 @@
         </ion-item>
       </ion-list>
 
+
+      <!-- デバイス間同期 -->
+      <ion-list-header><ion-label>デバイス間同期</ion-label></ion-list-header>
+      <ion-list>
+        <ion-item>
+          <ion-label>
+            同一アカウント端末間の自動同期
+            <p>同じアカウントが入った別端末が近くにいるとき、フォロー・ブロック・コンタクトを自動で同期します</p>
+          </ion-label>
+          <ion-select v-model="settings.deviceSyncInterval" @ionChange="save" slot="end">
+            <ion-select-option value="off">なし</ion-select-option>
+            <ion-select-option value="1h">1時間ごと</ion-select-option>
+            <ion-select-option value="6h">6時間ごと</ion-select-option>
+            <ion-select-option value="1d">1日ごと</ion-select-option>
+          </ion-select>
+        </ion-item>
+
+        <!-- リンクプレビュー -->
+        <ion-item>
+          <ion-label>
+            リンクプレビュー（OGP）
+            <p>受信メッセージのURLを自動でプレビュー表示します。あなたのIPがリンク先サーバーに送信されます。</p>
+          </ion-label>
+          <ion-toggle
+            v-model="settings.ogpAutoPreview"
+            @ionChange="save"
+            slot="end"
+          ></ion-toggle>
+        </ion-item>
+
+        <!-- 未送信メッセージ保留 -->
+        <ion-item>
+          <ion-label>
+            未送信メッセージの保留時間
+            <p>通信が確立できなかったとき、接続が復活するまでメッセージを保持します。「なし」は保留しません。</p>
+          </ion-label>
+          <ion-select v-model="settings.messagePendingHours" @ionChange="save" slot="end">
+            <ion-select-option :value="0">なし（保留しない）</ion-select-option>
+            <ion-select-option :value="1">1時間</ion-select-option>
+            <ion-select-option :value="6">6時間</ion-select-option>
+            <ion-select-option :value="24">1日</ion-select-option>
+            <ion-select-option :value="null">無期限</ion-select-option>
+          </ion-select>
+        </ion-item>
+      </ion-list>
+
       <!-- Torネットワーク -->
       <ion-list-header><ion-label>Torネットワーク</ion-label></ion-list-header>
       <ion-list>

@@ -46,9 +46,9 @@ import { useConversationsStore } from '@/stores/conversations'
 const { t } = useI18n()
 const conversationsStore = useConversationsStore()
 
-const totalUnread = computed(() =>
+const totalUnread = computed<number>(() =>
   Array.from(conversationsStore.conversations.values())
-    .reduce((sum, c) => sum + c.unreadCount, 0)
+    .reduce((sum, c) => sum + (c as any).unreadCount, 0)
 )
 </script>
 

@@ -27,3 +27,11 @@ allprojects {
 task clean(type: Delete) {
     delete rootProject.buildDir
 }
+
+subprojects { project ->
+    afterEvaluate {
+        if (project.hasProperty('android') && !project.android.hasProperty('namespace')) {
+            project.android.namespace = project.group ?: "com.capacitorjs.cordova.plugins"
+        }
+    }
+}

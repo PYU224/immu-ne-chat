@@ -82,7 +82,7 @@ const filteredConversations = computed(() => {
   const all = conversationsStore.getConversationsSorted()
   if (!searchQuery.value) return all
   const q = searchQuery.value.toLowerCase()
-  return all.filter((c) =>
+  return all.filter((c: any) =>
     c.peerProfile?.displayName.toLowerCase().includes(q) ||
     c.peerProfile?.handle.toLowerCase().includes(q) ||
     (c.peerPublicKey ?? c.peerPubkey ?? '').includes(q)

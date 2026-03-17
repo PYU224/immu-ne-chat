@@ -49,7 +49,7 @@ import {
   toastController,
 } from '@ionic/vue'
 import { bluetoothOutline, globeOutline } from 'ionicons/icons'
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useSettingsStore } from '@/stores/settings'
@@ -59,6 +59,7 @@ import { LocalNotifications } from '@capacitor/local-notifications'
 import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
+import { WifiAware } from '@/plugins/WifiAware'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -161,6 +162,9 @@ const peerFoundDebounce = new Map<string, number>()
 const PEER_FOUND_DEBOUNCE_MS = 10_000
 
 // ── BLEピア発見時: 保留キューをフラッシュ + プロフィール同期 ──
+// 最後に同期した時刻（pubkey→ts）
+const lastSyncSent = new Map<string, number>()
+
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
   if (!peer.pubkey) return
   // デバウンス: 同一ピアを10秒以内に複数回発火してもACKリトライは1回だけ実行
@@ -168,6 +172,25 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   const lastSeen = peerFoundDebounce.get(peer.pubkey) ?? 0
   if (now - lastSeen < PEER_FOUND_DEBOUNCE_MS) return
   peerFoundDebounce.set(peer.pubkey, now)
+
+  // 同一アカウント端末へのソーシャル同期
+  const myPubkey = accountStore.account?.publicKey
+  if (myPubkey && peer.pubkey === myPubkey) {
+    // 同じ公開鍵の端末が見つかった場合は設定に従い同期
+    const interval = settingsStore.settings.deviceSyncInterval ?? 'off'
+    const intervalMs: Record<string, number> = { '1h': 3600000, '6h': 21600000, '1d': 86400000 }
+    const minInterval = intervalMs[interval] ?? Infinity
+    const lastSync = lastSyncSent.get(peer.pubkey) ?? 0
+    if (interval !== 'off' && now - lastSync >= minInterval) {
+      lastSyncSent.set(peer.pubkey, now)
+      const bleAddr = bleService.getDeviceAddressByPubkey(peer.pubkey)
+      if (bleAddr) {
+        const payload = conversationsStore.buildSyncPayload(myPubkey)
+        await bleMessaging.sendRawMessage(bleAddr, peer.pubkey, payload)
+          .catch(() => debugLogger.warn('APP', 'Social sync send failed'))
+      }
+    }
+  }
   // プロフィール更新（BLEビーコンに含まれる情報で上書き）
   if (peer.displayName || peer.handle) {
     const existing = conversationsStore.contacts.get(peer.pubkey)
@@ -197,7 +220,7 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
 }
 
 // ── BLE経由チャットメッセージ受信 ──
-async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string }) {
+async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
   debugLogger.info('APP', `BLE chat message from ${msg.fromPubkey.slice(0,16)}`)
   // MSG_ACK: BLE配達確認
   if (msg.type === 'msg_ack') {
@@ -212,7 +235,7 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
       if (parsed.type === 'immunechat_retract' && parsed.msgId) {
         const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
         const msgs = conversationsStore.getMessages(conv.id)
-        const target = msgs.find(m => m.id === parsed.msgId)
+        const target = msgs.find((m: any) => m.id === parsed.msgId)
         if (target) {
           target.content = '(このメッセージは取り消されました)'
           target.status = 'retracted' as any
@@ -226,9 +249,10 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   }
   const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
   // mid がある場合はそれをIDに使用（Nostrとの重複排除）
-  // mid がない場合はタイムスタンプベースのIDを生成
-  const bleMessageId = msg.mid ?? `ble-${Date.now()}-${Math.random()}`
-  await conversationsStore.addMessage(conv.id, {
+  // mid がない場合は送信元pubkey+タイムスタンプで安定したIDを生成
+  // ※ Math.random()を使うと再送のたびに異なるIDになり重複チェックをすり抜けるため使用しない
+  const bleMessageId = msg.mid ?? `ble-${msg.fromPubkey.slice(0, 16)}-${msg.ts}`
+  const isNew = await conversationsStore.addMessage(conv.id, {
     id: bleMessageId,
     senderPubkey: msg.fromPubkey,
     senderPublicKey: msg.fromPubkey,
@@ -238,9 +262,11 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
     attachments: [],
     read: false,
     status: 'delivered',
-    transport: 'ble',
+    transport: (msg.transport ?? 'ble') as any,
     createdAt: msg.ts,
   })
+  // 重複メッセージ（既存）の場合は通知しない
+  if (!isNew) return
   // アクティブチャット時: 既読にして通知しない
   if (activeChatPubkey.value === msg.fromPubkey) {
     await conversationsStore.markAsRead(conv.id)
@@ -294,8 +320,28 @@ onMounted(async () => {
   await conversationsStore.load()
   const hasAccount = await accountStore.loadAccount()
 
+  // アカウントが既にある場合はすぐに初期化してDiscoveryへ
   if (hasAccount && accountStore.account) {
-    const acc = accountStore.account
+    await initializeWithAccount(accountStore.account)
+    router.replace('/tabs/discovery')
+  } else {
+    // アカウントなし → OnboardingPage
+    router.replace('/onboarding')
+  }
+
+  // OnboardingPageでアカウントが作成・インポートされたときにも初期化
+  // （初回セットアップ後の遅延BLE起動）
+  watch(() => accountStore.account, async (newAcc) => {
+    if (newAcc && !bleService.isReady()) {
+      debugLogger.info('APP', 'Account became available after mount — initializing BLE')
+      await initializeWithAccount(newAcc)
+      router.replace('/tabs/discovery')
+    }
+  })
+})
+
+// ── アカウント取得後の初期化処理（onMountedと遅延両方から呼ばれる） ──
+async function initializeWithAccount(acc: any) {
     nostrService.setAccount(acc)
     nostrService.setRelays(settingsStore.settings.nostrRelays ?? [])
 
@@ -311,14 +357,16 @@ onMounted(async () => {
     bleMessaging.setup(acc.publicKey, acc.displayName, acc.handle, acc.privateKey)
     bleMessaging.attachToBleService()
 
-    // ── BLE初期化・起動（App起動時に一度だけ） ──
+    // ── BLE初期化・起動（アカウント確定後に一度だけ） ──
+    // Note: bleService.initialize()内で権限チェック・リクエストを行う
     try {
       await bleService.initialize(acc.publicKey, acc.handle, acc.displayName)
       await bleService.start()
       // バックグラウンド継続のためForeground Serviceを起動
       await bleService.startForeground()
-    } catch (e) {
-      console.warn('BLE init failed at App startup:', e)
+    } catch (e: any) {
+      debugLogger.error('BLE', 'BLE init failed', e?.message ?? String(e))
+      console.warn('BLE init failed:', e)
     }
 
     // BLE接続リクエスト受信
@@ -330,19 +378,34 @@ onMounted(async () => {
     // BLEチャット受信
     bleMessaging.onMessage = handleBleMessage
     // WiFi Direct 招待受信: BLE経由でWDアドレスを受け取りP2P接続を開始
-    bleMessaging.onWdInvite = (fromPubkey: string, wdAddress: string) => {
-      debugLogger.info('APP', `wd_invite received from ${fromPubkey.slice(0,16)}`, `wdAddr=${wdAddress}`)
-      bleService.connectWifiDirect(wdAddress, fromPubkey).catch((e: any) =>
-        debugLogger.warn('APP', `connectWifiDirect failed: ${e?.message}`)
-      )
-    }
+    // WiFi Direct無効化（WiFi Awareに移行済み）
+    bleMessaging.onWdInvite = () => {}
     // BLEピア発見時フック（保留キュー + プロフィール同期）
     bleService.onPeerFound = (peer: NearbyBLEPeer) => { handleBlePeerFound(peer) }
-    // WiFi Direct 接続確立時: 保留キューをフラッシュ
-    bleService.onWifiDirectPeerConnected = async (pubkey: string, isGroupOwner: boolean) => {
-      debugLogger.success('APP', `WiFi Direct peer connected: ${pubkey.slice(0,16)}`, `isGO=${isGroupOwner}`)
-      await conversationsStore.flushPendingQueue(pubkey)
+
+    // ── 同一アカウント端末間のソーシャル同期 ──
+    bleMessaging.onSyncMessage = async (payload: string) => {
+      const applied = await conversationsStore.applySyncPayload(payload)
+      if (applied) debugLogger.info('APP', 'Social sync received and applied')
     }
+
+    // WiFi Aware診断ログ（WifiAwarePluginからのdiagnosticLogイベント）
+    try {
+      const { registerPlugin } = await import('@capacitor/core')
+      const WifiAwareReg = registerPlugin<any>('WifiAware')
+      await WifiAwareReg.addListener('diagnosticLog', (data: any) => {
+        const level = data.level ?? 'info'
+        const msg = data.msg ?? ''
+        const detail = data.detail ?? ''
+        if (level === 'error') debugLogger.error('WIFI_AWARE', msg, detail)
+        else if (level === 'warn') debugLogger.warn('WIFI_AWARE', msg, detail)
+        else if (level === 'success') debugLogger.success('WIFI_AWARE', msg, detail)
+        else debugLogger.info('WIFI_AWARE', msg, detail)
+      })
+    } catch { /* WiFi Aware未対応端末では無視 */ }
+    // WiFi Direct 接続確立時: 保留キューをフラッシュ
+    // WiFi Direct無効化（WiFi Awareに移行）
+    bleService.onWifiDirectPeerConnected = async (_pubkey: string, _isGroupOwner: boolean) => {}
 
     // WiFi Direct ファイル受信
     bleService.onFileReceived = async (transferId: string, fileName: string, mimeType: string, base64Data: string) => {
@@ -378,10 +441,74 @@ onMounted(async () => {
       debugLogger.info('APP', `WD file progress: ${transferId} ${Math.round(sent/total*100)}%`)
     }
     bleService.onWifiDirectMessage = (msg: any, fromPubkey: string) => {
-      // WiFi Direct 受信は BLE 受信と同じ処理ルートに流す
+      // WiFi Direct → WiFi Aware移行後もフォールバック受信は維持
       if (msg.payload) {
         handleBleMessage({ fromPubkey, content: msg.payload, ts: Date.now() })
       }
+    }
+
+    // ── WiFi Aware 初期化（対応機種のみ） ──
+    const myPeerId = acc.publicKey
+    try {
+      const awaResult = await WifiAware.isAvailable()
+      if (awaResult.available) {
+        const myPeerId = acc.publicKey
+        // Publish（他のSubscriberが自分を発見できる）
+        await WifiAware.startPublish({ peerId: myPeerId })
+        // Subscribe（他のPublisherを自分が発見する）
+        await WifiAware.startSubscribe({ peerId: myPeerId })
+        debugLogger.success('WIFI_AWARE', 'WiFi Aware started: publish + subscribe')
+
+        // ピア発見 → BLEと同じhandleBleMessage経路に流す
+        // 保留メッセージの保持時間を設定値から設定
+        const pendingH = settingsStore.settings.messagePendingHours
+        const pendingMs = pendingH === null ? 0 : (pendingH ?? 24) * 3600000
+        conversationsStore.setPendingRetention(pendingMs)
+
+        await WifiAware.addListener('peerDiscovered', (data) => {
+          const peerId = data.peerId ?? ''
+          if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
+          debugLogger.success('WIFI_AWARE', `peerDiscovered: ${peerId.slice(0,16)}`)
+          // BLEのpeerFoundと同様にhandleBlePeerFound経由でACKリトライ・プロフィール取得
+          handleBlePeerFound({
+            pubkey: peerId,
+            deviceAddress: '',
+            handle: '',
+            displayName: '',
+            rssi: 0,
+            distanceMeters: 0,
+            reachability: 'direct',
+            discoveredAt: Date.now(),
+          })
+          // WiFi Aware接続確立 → 保留メッセージを即送信
+          conversationsStore.flushPendingQueue(peerId)
+        })
+        await WifiAware.addListener('messageReceived', (data) => {
+          const peerId = data.peerId ?? ''
+          debugLogger.info('WIFI_AWARE', `messageReceived from ${peerId.slice(0,16)}`)
+          if (!data.content) return
+          // peer_xxx形式のテンポラリIDは無視（pubkey未解決）
+          if (peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
+            debugLogger.warn('WIFI_AWARE', `unresolved peerId: ${peerId} — dropping message`)
+            return
+          }
+          handleBleMessage({ fromPubkey: peerId, content: data.content, ts: Date.now(), transport: 'wifiaware' })
+        })
+        await WifiAware.addListener('sessionTerminated', async () => {
+          debugLogger.warn('WIFI_AWARE', 'session terminated — restarting Publish...')
+          // Publish側を再起動（Kotlin側でSubscribeは自動再起動済み）
+          try {
+            await WifiAware.startPublish({ peerId: myPeerId })
+            debugLogger.success('WIFI_AWARE', 'Publish restarted after termination')
+          } catch (e: any) {
+            debugLogger.warn('WIFI_AWARE', 'Publish restart failed', e?.message)
+          }
+        })
+      } else {
+        debugLogger.info('WIFI_AWARE', `WiFi Aware unavailable: ${awaResult.reason ?? 'unknown'}`)
+      }
+    } catch (e: any) {
+      debugLogger.warn('WIFI_AWARE', 'WiFi Aware init failed', e?.message ?? String(e))
     }
 
     // Nostr接続リクエスト受信
@@ -408,7 +535,7 @@ onMounted(async () => {
             const parsed = JSON.parse(plaintext)
             if (parsed.type === 'immunechat_retract' && parsed.msgId) {
               const msgs = conversationsStore.getMessages(conv.id)
-              const target = msgs.find(m => m.id === parsed.msgId)
+              const target = msgs.find((m: any) => m.id === parsed.msgId)
               if (target) {
                 await conversationsStore.markRetracted(conv.id, parsed.msgId)
                 debugLogger.info('NOSTR', `retract applied: ${parsed.msgId}`)
@@ -432,7 +559,7 @@ onMounted(async () => {
         const isMedia = finalContent.startsWith('__IMG__') || finalContent.startsWith('__FILE__')
         debugLogger.success('NOSTR', `DM received from ${event.pubkey.slice(0,16)}`,
           `size=${finalContent.length}B media=${isMedia}`)
-        await conversationsStore.addMessage(conv.id, {
+        const isNewNostr = await conversationsStore.addMessage(conv.id, {
           id: canonicalId,
           senderPubkey: event.pubkey,
           senderPublicKey: event.pubkey,
@@ -445,6 +572,8 @@ onMounted(async () => {
           transport: 'nostr',
           createdAt: event.created_at * 1000,
         })
+        // 重複メッセージは通知しない
+        if (!isNewNostr) return
         // アクティブチャット時: 既読にして通知しない
         if (activeChatPubkey.value === event.pubkey) {
           await conversationsStore.markAsRead(conv.id)
@@ -456,12 +585,8 @@ onMounted(async () => {
 
     // プロフィール再公開（失敗しても続行）
     nostrService.publishProfile().catch(() => {})
+}
 
-    router.replace('/tabs/discovery')
-  } else {
-    router.replace('/onboarding')
-  }
-})
 </script>
 
 <style scoped>

@@ -7,7 +7,7 @@ import { Device } from '@capacitor/device'
 import { BleMesh } from '../../ble-mesh-plugin/src/index'
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | 'SUCCESS'
-export type LogTag = 'BLE' | 'GATT' | 'NOSTR' | 'WIFI' | 'APP' | 'PERM' | 'TRANSPORT'
+export type LogTag = 'BLE' | 'GATT' | 'NOSTR' | 'WIFI' | 'WIFI_AWARE' | 'WIFI_DIRECT' | 'TRANSPORT' | 'APP' | 'PERM'
 
 export interface LogEntry {
   id: number

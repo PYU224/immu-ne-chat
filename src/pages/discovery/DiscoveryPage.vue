@@ -406,7 +406,7 @@ function isFollowed(peer: NearbyPeer | null): boolean {
   if (!peer) return false
   const key = peerKey(peer)
   const result = conversationsStore.followList.has(key)
-  debugLogger.debug('APP', `isFollowed(${key.slice(0,12)})=${result}`, `followList=${Array.from(conversationsStore.followList).map(k=>k.slice(0,8)).join(',')}`)
+  debugLogger.debug('APP', `isFollowed(${key.slice(0,12)})=${result}`, `followList=${Array.from(conversationsStore.followList as Set<string>).map((k:string)=>k.slice(0,8)).join(',')}`)
   return result
 }
 

@@ -1,0 +1,11 @@
+{
+  "appId": "chat.immunechat.app",
+  "appName": "ImmuneChat",
+  "webDir": "dist",
+  "plugins": {
+    "Keyboard": {
+      "resize": "ionic",
+      "resizeOnFullScreen": true
+    }
+  }
+}

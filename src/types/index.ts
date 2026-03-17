@@ -135,4 +135,7 @@ export interface AppSettings {
   wifiDirectAutoConnect: boolean
   logRetentionDays?: number
   messageRetractHours?: number               // メッセージ取り消し可能時間（デフォルト1h）
+  deviceSyncInterval?: 'off' | '1h' | '6h' | '1d'  // 同一アカウント端末間の自動同期間隔
+  ogpAutoPreview?: boolean                   // リンクプレビュー自動表示（デフォルトtrue）
+  messagePendingHours?: number | null        // 保留メッセージ保持時間(null=無期限, 0=保留なし)
 }

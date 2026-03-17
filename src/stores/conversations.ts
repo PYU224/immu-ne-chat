@@ -7,13 +7,14 @@
  */
 
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { Preferences } from '@capacitor/preferences'
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import { marked } from 'marked'
 import type { Conversation, Message, PeerProfile, ExportFormat } from '@/types'
 import { nostrService } from '@/services/nostrService'
 import { bleMessaging } from '@/services/bleMessaging'
+import { WifiAware } from '@/plugins/WifiAware'
 import { bleService } from '@/services/bleService'
 import { useSettingsStore } from '@/stores/settings'
 import { debugLogger } from '@/services/debugLogger'
@@ -21,9 +22,11 @@ import { debugLogger } from '@/services/debugLogger'
 const CONVERSATIONS_KEY = 'immunechat_conversations'
 const CONTACTS_KEY = 'immunechat_contacts'
 const PENDING_QUEUE_KEY = 'immunechat_pending_queue'
-const PENDING_TTL_MS = 24 * 60 * 60 * 1000  // 24時間
+const PENDING_TTL_MS = 24 * 60 * 60 * 1000  // デフォルト24時間
+// App.vue等から設定値を注入できるようにする
+let _pendingRetentionMs = PENDING_TTL_MS
 const ACK_WAITING_KEY = 'immunechat_ack_waiting'
-const ACK_TTL_MS = 24 * 60 * 60 * 1000  // 24時間（BLE配達確認待ち）
+const ACK_TTL_MS = 3 * 60 * 60 * 1000  // 3時間（BLE配達確認待ち）
 
 export const useConversationsStore = defineStore('conversations', () => {
   const conversations = ref<Map<string, Conversation>>(new Map())
@@ -40,8 +43,13 @@ export const useConversationsStore = defineStore('conversations', () => {
   }>>([])
   const messages = ref<Map<string, Message[]>>(new Map())
   const contacts = ref<Map<string, PeerProfile>>(new Map())
-  const followList = ref<Set<string>>(new Set())
-  const blockList = ref<Set<string>>(new Set())
+  // フォロー・ブロックはタイムスタンプMap（LWW: Last Write Wins同期用）
+  // value = updatedAt（ms）。値が正=フォロー中/ブロック中、負=解除済み
+  const followTimestamps = ref<Map<string, number>>(new Map())
+  const blockTimestamps = ref<Map<string, number>>(new Map())
+  // 後方互換: SetビューはComputedで提供
+  const followList = computed<Set<string>>(() => new Set([...followTimestamps.value.entries()].filter(([, ts]) => ts > 0).map(([k]) => k)))
+  const blockList = computed(() => new Set([...blockTimestamps.value.entries()].filter(([, ts]) => ts > 0).map(([k]) => k)))
 
   // ---------- 初期化 ----------
 
@@ -58,15 +66,30 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (contactValue) {
       const data = JSON.parse(contactValue)
       data.contacts?.forEach((p: PeerProfile) => contacts.value.set(p.publicKey, p))
-      data.following?.forEach((k: string) => followList.value.add(k))
-      data.blocked?.forEach((k: string) => blockList.value.add(k))
+      // タイムスタンプ形式（新形式）
+      if (data.followTimestamps) {
+        Object.entries(data.followTimestamps).forEach(([k, ts]) => followTimestamps.value.set(k, ts as number))
+      } else {
+        // 旧形式からの移行: 現在時刻をタイムスタンプとして設定
+        data.following?.forEach((k: string) => followTimestamps.value.set(k, Date.now()))
+      }
+      if (data.blockTimestamps) {
+        Object.entries(data.blockTimestamps).forEach(([k, ts]) => blockTimestamps.value.set(k, ts as number))
+      } else {
+        data.blocked?.forEach((k: string) => blockTimestamps.value.set(k, Date.now()))
+      }
     }
 
-    // 無効な会話（pubkeyが空・未定義）を除去
+    // 無効な会話（pubkeyが空・未定義・peer_xxx形式）を除去
     const invalidIds: string[] = []
     for (const [id, conv] of conversations.value.entries()) {
       const pubkey = conv.peerPublicKey ?? conv.peerPubkey
-      if (!pubkey || pubkey === 'undefined' || pubkey.length < 8) {
+      const isInvalid = !pubkey
+        || pubkey === 'undefined'
+        || pubkey.length < 8
+        || pubkey.startsWith('peer_')  // WiFi Aware未解決ピアID
+        || !/^[0-9a-f]+$/.test(pubkey) // 16進文字以外
+      if (isInvalid) {
         invalidIds.push(id)
       }
     }
@@ -76,7 +99,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
     if (invalidIds.length > 0) await _saveConversations()
 
-    debugLogger.info('APP', `load() followList restored`, `count=${followList.value.size} keys=[${Array.from(followList.value).map(k=>k.slice(0,8)).join(',')}]`)
+    debugLogger.info('APP', `load() followList restored`, `count=${followList.value.size} keys=[${Array.from(followList.value).map((k: string)=>k.slice(0,8)).join(',')}]`)
     // 保留キューを復元
     await _loadAckWaiting()
     const { value: queueValue } = await Preferences.get({ key: PENDING_QUEUE_KEY })
@@ -124,18 +147,18 @@ export const useConversationsStore = defineStore('conversations', () => {
       .filter((c) => {
         const key = c.peerPublicKey ?? c.peerPubkey ?? ''
         // 不正な会話（pubkeyが64文字hexでない、またはブロック済み）を除外
-        return /^[0-9a-f]{64}$/.test(key) && !blockList.value.has(key)
+        return /^[0-9a-f]{64}$/.test(key) && (blockTimestamps.value.get(key) ?? 0) <= 0
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
   // ---------- メッセージ ----------
 
-  async function addMessage(conversationId: string, message: Message) {
+  async function addMessage(conversationId: string, message: Message): Promise<boolean> {
     const list = messages.value.get(conversationId) ?? []
     // 重複チェック（Nostr event.idまたはローカルmsg_id）
     if (list.some(m => m.id === message.id)) {
-      return // 既存メッセージはスキップ
+      return false // 既存メッセージはスキップ
     }
     list.push(message)
     messages.value.set(conversationId, list)
@@ -154,6 +177,7 @@ export const useConversationsStore = defineStore('conversations', () => {
 
     await _saveMessages(conversationId, list)
     await _saveConversations()
+    return true // 新規追加
   }
 
   function parseFileContent(content: string): { name: string; mimeType: string; data: string } | null {
@@ -229,46 +253,23 @@ export const useConversationsStore = defineStore('conversations', () => {
     await addMessage(conv.id, message)
 
     // ─────────────────────────────────
-    // Transport 1: WiFi Direct（接続中なら最優先）
-    // ─────────────────────────────────
     const isLargeContent = content.startsWith('__IMG__') || content.startsWith('__FILE__')
-    try {
-      const wdConnected = await bleService.isWifiDirectConnected(peerPublicKey)
-      if (wdConnected) {
-        if (isLargeContent) {
-          // ファイル/画像はWiFi Direct TCPチャンク送信
-          const fileInfo = parseFileContent(content)
-          if (fileInfo) {
-            const transferId = `ft-${Date.now()}`
-            const ok = await bleService.sendFileViaWifiDirect(
-              peerPublicKey, transferId, fileInfo.name, fileInfo.mimeType, fileInfo.data
-            )
-            if (ok) {
-              message.status = 'sent'
-              message.transport = 'wifidirect' as any
-              debugLogger.success('APP', `WiFi Direct file sent to ${peerPublicKey.slice(0,16)}`)
-              await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
-              return
-            }
-          }
-        } else {
-          // テキストはWiFi Direct TCP優先
-          const wdMsg = {
-            msgId: messageId, ttl: 1, type: 'message',
-            srcPubkey: nostrService.account?.publicKey ?? '',
-            dstPubkey: peerPublicKey,
-            payload: content,
-          }
-          await bleService.sendViaWifiDirect(peerPublicKey, wdMsg)
-          message.status = 'sent'
-          message.transport = 'wifidirect' as any
-          debugLogger.success('APP', `WiFi Direct sent to ${peerPublicKey.slice(0,16)}`)
-          await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
-          return
-        }
+
+    // ─────────────────────────────────
+    // Transport 1: WiFi Aware（対応機種・近距離・高速・BLEリソース非競合）
+    // ─────────────────────────────────
+    if (!isLargeContent) {
+      try {
+        // peerPublicKeyをpeerIdとして使用（BLEのpubkeyと統一）
+        await WifiAware.sendMessage({ peerId: peerPublicKey, data: content, mid: messageId })
+        message.status = 'sent'
+        message.transport = 'wifiaware' as any
+        debugLogger.success('APP', `WiFi Aware sent to ${peerPublicKey.slice(0,16)}`)
+        await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
+        return
+      } catch {
+        // WiFi Aware未接続・未対応は無視してBLEにフォールバック
       }
-    } catch (e: any) {
-      debugLogger.warn('APP', 'WiFi Direct send failed, falling back to BLE/Nostr', e?.message)
     }
 
     // ─────────────────────────────────
@@ -327,7 +328,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       pendingQueue.value.push({
         id: messageId, peerPublicKey, content, attachments,
         createdAt: message.createdAt,
-        expiresAt: message.createdAt + PENDING_TTL_MS,
+        expiresAt: _pendingRetentionMs === 0 ? Number.MAX_SAFE_INTEGER : message.createdAt + _pendingRetentionMs,
       })
       await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
       message.status = 'pending' as any
@@ -441,7 +442,94 @@ export const useConversationsStore = defineStore('conversations', () => {
     await _saveAckWaiting()
   }
 
+
+  // ── ソーシャルデータのエクスポート（BLE同期・QR移行用） ──
+  function exportSocialData(): object {
+    const contactsArr: any[] = []
+    contacts.value.forEach((v) => {
+      const { avatarUri, ...rest } = v as any  // アバターはBLE同期では別途
+      contactsArr.push(rest)
+    })
+    const followTs: Record<string, number> = {}
+    followTimestamps.value.forEach((ts, k) => { followTs[k] = ts })
+    const blockTs: Record<string, number> = {}
+    blockTimestamps.value.forEach((ts, k) => { blockTs[k] = ts })
+    return {
+      version: 2,
+      followTimestamps: followTs,
+      blockTimestamps: blockTs,
+      contacts: contactsArr,
+    }
+  }
+
+  // ── ソーシャルデータのマージ（LWW: Last Write Wins） ──
+  async function importSocialData(data: any) {
+    if (!data) return
+    const now = Date.now()
+    // フォロータイムスタンプ（新形式）
+    if (data.followTimestamps && typeof data.followTimestamps === 'object') {
+      Object.entries(data.followTimestamps).forEach(([k, remoteTs]) => {
+        if (!/^[0-9a-f]{64}$/.test(k)) return
+        const localTs = followTimestamps.value.get(k) ?? 0
+        // LWW: 絶対値が大きい（より新しい）方が勝つ
+        if (Math.abs(remoteTs as number) > Math.abs(localTs)) {
+          followTimestamps.value.set(k, remoteTs as number)
+        }
+      })
+    } else if (Array.isArray(data.following)) {
+      // 旧形式フォールバック
+      data.following.forEach((k: string) => {
+        if (/^[0-9a-f]{64}$/.test(k) && !followTimestamps.value.has(k)) {
+          followTimestamps.value.set(k, now)
+        }
+      })
+    }
+    // ブロックタイムスタンプ
+    if (data.blockTimestamps && typeof data.blockTimestamps === 'object') {
+      Object.entries(data.blockTimestamps).forEach(([k, remoteTs]) => {
+        if (!/^[0-9a-f]{64}$/.test(k)) return
+        const localTs = blockTimestamps.value.get(k) ?? 0
+        if (Math.abs(remoteTs as number) > Math.abs(localTs)) {
+          blockTimestamps.value.set(k, remoteTs as number)
+        }
+      })
+    }
+    // コンタクト（publicKey + updatedAt でLWW）
+    if (Array.isArray(data.contacts)) {
+      data.contacts.forEach((p: any) => {
+        if (!p.publicKey) return
+        const existing = contacts.value.get(p.publicKey)
+        const remoteTs = p.updatedAt ?? 0
+        const localTs = (existing as any)?.updatedAt ?? existing?.lastSeen ?? 0
+        if (remoteTs >= localTs) contacts.value.set(p.publicKey, p)
+      })
+    }
+    await _saveContacts()
+    debugLogger.success('APP', `importSocialData: ${followList.value.size} follows, ${contacts.value.size} contacts`)
+  }
+
+  // ── デバイス間同期ペイロード生成・適用 ──
+  // BLE/WiFi Aware経由で送受信するソーシャル同期メッセージ
+  function buildSyncPayload(myPubkey: string): string {
+    const social = exportSocialData() as any
+    return JSON.stringify({ type: 'immunechat_social_sync', from: myPubkey, ...social })
+  }
+
+  async function applySyncPayload(payload: string): Promise<boolean> {
+    try {
+      const data = JSON.parse(payload)
+      if (data.type !== 'immunechat_social_sync') return false
+      await importSocialData(data)
+      debugLogger.success('APP', `social sync applied from ${(data.from ?? '').slice(0, 16)}`)
+      return true
+    } catch { return false }
+  }
+
   // ── 保留キュー送信（BLEピア発見・Nostr接続確立時に呼ぶ） ──
+  function setPendingRetention(ms: number) {
+    _pendingRetentionMs = ms
+  }
+
   async function flushPendingQueue(targetPubkey?: string) {
     const now = Date.now()
     const toSend = pendingQueue.value.filter(m =>
@@ -451,15 +539,27 @@ export const useConversationsStore = defineStore('conversations', () => {
     debugLogger.info('APP', `flushPendingQueue: ${toSend.length} msgs`, targetPubkey?.slice(0,16) ?? 'all')
     const sentIds: string[] = []
     for (const item of toSend) {
-      const bleAddr = bleService.getDeviceAddressByPubkey(item.peerPublicKey)
       let ok = false
-      if (bleAddr) ok = await bleMessaging.sendMessage(bleAddr, item.peerPublicKey, item.content, item.id).catch(() => false)
-      // BLE成功時も保険でNostrに送信、失敗時はNostrにフォールバック
-      const nostrPayload = JSON.stringify({ _mid: item.id, c: item.content })
-      if (ok) {
-        nostrService.sendEncryptedDM(item.peerPublicKey, nostrPayload).catch(() => {})
-      } else {
-        try { await nostrService.sendEncryptedDM(item.peerPublicKey, nostrPayload); ok = true } catch { }
+      // Transport 1: WiFi Aware（peerHandleが既に登録済みなら最速）
+      try {
+        await WifiAware.sendMessage({ peerId: item.peerPublicKey, data: item.content, mid: item.id })
+        ok = true
+        debugLogger.success('APP', `pending → WiFi Aware OK: ${item.id.slice(0,16)}`)
+      } catch {
+        // WiFi Aware未接続はフォールバック
+      }
+      // Transport 2: BLE
+      if (!ok) {
+        const bleAddr = bleService.getDeviceAddressByPubkey(item.peerPublicKey)
+        if (bleAddr) ok = await bleMessaging.sendMessage(bleAddr, item.peerPublicKey, item.content, item.id).catch(() => false)
+      }
+      // Transport 3: Nostr（BLE失敗時）
+      if (!ok) {
+        try {
+          const nostrPayload = JSON.stringify({ _mid: item.id, c: item.content })
+          await nostrService.sendEncryptedDM(item.peerPublicKey, nostrPayload)
+          ok = true
+        } catch { }
       }
       if (ok) {
         sentIds.push(item.id)
@@ -467,7 +567,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         const msgs = messages.value.get(conv.id) ?? []
         const m = msgs.find(x => x.id === item.id)
         if (m) { m.status = 'sent'; await _saveMessages(conv.id, msgs) }
-        debugLogger.success('APP', `queued msg sent to ${item.peerPublicKey.slice(0,16)}`)
+        debugLogger.success('APP', `pending msg sent to ${item.peerPublicKey.slice(0,16)}`)
       }
     }
     pendingQueue.value = pendingQueue.value.filter(m => !sentIds.includes(m.id))
@@ -514,7 +614,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   // ---------- フォロー/ブロック ----------
 
   async function follow(publicKey: string) {
-    followList.value.add(publicKey)
+    followTimestamps.value.set(publicKey, Date.now())
     debugLogger.success('APP', `follow() added: ${publicKey.slice(0,16)}`, `total=${followList.value.size}`)
     const profile = contacts.value.get(publicKey)
     if (profile) profile.following = true
@@ -522,7 +622,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function unfollow(publicKey: string) {
-    followList.value.delete(publicKey)
+    followTimestamps.value.set(publicKey, -Date.now())  // 負値=解除済み
     debugLogger.info('APP', `unfollow() removed: ${publicKey.slice(0,16)}`, `total=${followList.value.size}`)
     const profile = contacts.value.get(publicKey)
     if (profile) profile.following = false
@@ -530,7 +630,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function block(publicKey: string) {
-    blockList.value.add(publicKey)
+    blockTimestamps.value.set(publicKey, Date.now())
     // ブロック時はフォローも強制解除
     if (followList.value.has(publicKey)) {
       followList.value.delete(publicKey)
@@ -542,7 +642,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function unblock(publicKey: string) {
-    blockList.value.delete(publicKey)
+    blockTimestamps.value.set(publicKey, -Date.now())
     const profile = contacts.value.get(publicKey)
     if (profile) profile.blocked = false
     await _saveContacts()
@@ -667,6 +767,8 @@ export const useConversationsStore = defineStore('conversations', () => {
     contacts,
     followList,
     blockList,
+    followTimestamps,
+    blockTimestamps,
     load,
     getOrCreateConversation,
     deleteConversation,
@@ -676,9 +778,14 @@ export const useConversationsStore = defineStore('conversations', () => {
     getMessages,
     sendMessage,
     flushPendingQueue,
+    setPendingRetention,
     handleAck,
     retryAckWaiting,
     ackWaitingMap,
+    exportSocialData,
+    importSocialData,
+    buildSyncPayload,
+    applySyncPayload,
     markRetracted,
     pendingQueue,
     unsendMessage,
