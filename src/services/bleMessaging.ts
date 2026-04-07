@@ -180,17 +180,24 @@ export class BleMessagingService {
     return this._send(deviceAddress, dstPubkey, { t: 'cr', dn: this.myDisplayName, h: this.myHandle })
   }
 
-  /** BLE経由で接続承認 */
+  /** BLE経由で接続承認
+   * fromDeviceAddressはcrメッセージの送信元MACだが、Androidのランダム化MACの影響で
+   * 送信可能なアドレスと一致しない場合がある。
+   * そのため _sendToAllDevices でpubkeyから全既知アドレスを試みる。
+   */
   async sendConnectAccept(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._send(deviceAddress, dstPubkey, { t: 'ca', dn: this.myDisplayName, h: this.myHandle })
+    return this._sendToAllDevices(deviceAddress, dstPubkey, { t: 'ca', dn: this.myDisplayName, h: this.myHandle })
   }
 
   /** BLE経由で接続拒否 */
   async sendConnectDecline(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._send(deviceAddress, dstPubkey, { t: 'cd', dn: this.myDisplayName, h: this.myHandle })
+    return this._sendToAllDevices(deviceAddress, dstPubkey, { t: 'cd', dn: this.myDisplayName, h: this.myHandle })
   }
 
-  /** BLE経由でチャットメッセージ送信（E2EE暗号化） */
+  /** BLE経由でチャットメッセージ送信（E2EE暗号化）
+   * 同一pubkeyの複数端末（スマホ＋タブレット等）がある場合は全端末に送信する。
+   * deviceAddress は fallback用（peerMapに登録前など）。
+   */
   async sendMessage(deviceAddress: string, dstPubkey: string, content: string, msgId?: string): Promise<boolean> {
     let encContent = content
     let isEncrypted = false
@@ -202,15 +209,40 @@ export class BleMessagingService {
         debugLogger.warn('BLE', 'E2EE encrypt failed, sending plaintext', e?.message)
       }
     }
-    return this._send(deviceAddress, dstPubkey, {
-      t: 'msg', dn: this.myDisplayName, h: this.myHandle,
+    const blePayload = {
+      t: 'msg' as const, dn: this.myDisplayName, h: this.myHandle,
       c: encContent, enc: isEncrypted, mid: msgId,
-    })
+    }
+    return this._sendToAllDevices(deviceAddress, dstPubkey, blePayload)
   }
 
-  /** 同期ペイロードをBLE経由で送信（E2EE不要・type='sync'） */
+  /** 特定の1アドレスだけにメッセージを送る（WiFi Aware成功時のBLE-only端末向け）
+   * bleMessaging.sendMessage は全デバイスに送るが、
+   * このメソッドは指定アドレスにのみ送る。
+   */
+  async sendMessageToAddress(deviceAddress: string, dstPubkey: string, content: string, msgId?: string): Promise<boolean> {
+    let encContent = content
+    let isEncrypted = false
+    if (this.myPrivkey && dstPubkey) {
+      try {
+        encContent = await encryptBlePayload(this.myPrivkey, dstPubkey, content)
+        isEncrypted = true
+      } catch (e: any) {
+        debugLogger.warn('BLE', 'E2EE encrypt failed, sending plaintext', e?.message)
+      }
+    }
+    const blePayload = {
+      t: 'msg' as const, dn: this.myDisplayName, h: this.myHandle,
+      c: encContent, enc: isEncrypted, mid: msgId,
+    }
+    return this._send(deviceAddress, dstPubkey, blePayload)
+  }
+
+  /** 同期ペイロードをBLE経由で送信（E2EE不要・type='sync'）
+   * 同一アカウントの全端末に同期するため、全デバイスアドレスに送信する。
+   */
   async sendRawMessage(deviceAddress: string, dstPubkey: string, payload: string): Promise<boolean> {
-    return this._send(deviceAddress, dstPubkey, {
+    return this._sendToAllDevices(deviceAddress, dstPubkey, {
       t: 'sync', dn: this.myDisplayName, h: this.myHandle, c: payload,
     })
   }
@@ -228,6 +260,29 @@ export class BleMessagingService {
     const bytes = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
     return new TextDecoder().decode(bytes)
+  }
+
+  /** 同一pubkeyの全デバイスアドレスに送信する内部ヘルパー。
+   * bleService.getAllDeviceAddressesByPubkey で複数端末を取得し、
+   * 全台に送信する。1台でも成功したら true を返す。
+   * アドレスが1件も登録されていない場合は fallbackAddress に送信する。
+   */
+  private async _sendToAllDevices(
+    fallbackAddress: string,
+    dstPubkey: string,
+    payload: BlePayload,
+  ): Promise<boolean> {
+    const addresses = bleService.getAllDeviceAddressesByPubkey(dstPubkey)
+    const targets = addresses.length > 0 ? addresses : [fallbackAddress]
+
+    if (addresses.length > 1) {
+      debugLogger.info('BLE',
+        `BleMessaging: multi-device send type=${payload.t}`,
+        `dst=${dstPubkey.slice(0, 16)} devices=${targets.length}`)
+    }
+
+    const results = await Promise.all(targets.map(addr => this._send(addr, dstPubkey, payload)))
+    return results.some(Boolean)
   }
 
   private async _send(deviceAddress: string, dstPubkey: string, payload: BlePayload): Promise<boolean> {

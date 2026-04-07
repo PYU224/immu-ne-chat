@@ -158,7 +158,20 @@ export interface WifiAwarePlugin {
   /** WiFi Aware メッセージ送信失敗（サイレント失敗の検出） */
   addListener(
     event: 'messageSendFailed',
-    listenerFunc: (data: { mid: string; peerId: string }) => void
+    listenerFunc: (data: {
+      mid: string
+      peerId: string
+      /** Android NAN errorCode (例: 1=NO_OPP, 2=QUEUE_FULL, 3=UNSPECIFIED) */
+      errorCode?: number
+      /** エラーの説明文字列 */
+      reason?: string
+      /** 送信試行から失敗通知までの経過時間(ms) */
+      elapsedMs?: number
+      /** 送信セッション種別: "pub" | "sub" | "file_meta" */
+      session?: string
+      /** 失敗時点のPeerHandle数 */
+      peerHandleCount?: number
+    }) => void
   ): Promise<{ remove: () => void }>
 
   /** ファイル受信完了 */

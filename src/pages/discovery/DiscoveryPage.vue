@@ -211,15 +211,15 @@ import {
   peopleOutline, globeOutline, bluetoothOutline, wifiOutline,
   refreshOutline, personAddOutline, chatbubbleOutline,
 } from 'ionicons/icons'
-import { ref, computed, onMounted, onUnmounted, reactive } from 'vue'
+import { ref, computed, onMounted, onUnmounted, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { Geolocation } from '@capacitor/geolocation'
 import { useSettingsStore } from '@/stores/settings'
 import { useConversationsStore } from '@/stores/conversations'
 import { nostrService } from '@/services/nostrService'
 import { bleService } from '@/services/bleService'
 import { useAccountStore } from '@/stores/account'
+import { getPeerCapabilities } from '@/composables/useTransport'
 import { debugLogger } from '@/services/debugLogger'
 import { bleMessaging } from '@/services/bleMessaging'
 import type { NearbyPeer, PeerProfile } from '@/types'
@@ -241,6 +241,43 @@ let bleStarted = false  // BLEは一度だけ起動
 
 // 各レイヤーの状態: 'idle' | 'scanning' | 'active'
 const layerStatus = reactive({ wifi: 'idle', ble: 'idle', nostr: 'idle' })
+
+// _peerCapabilities（App.vueが更新するシングルトン）を監視して
+// WiFi Aware で発見済みのピアを peers.value に追加/削除する。
+// これにより DiscoveryPage の WiFi Aware セクションと layerStatus.wifi が正しく動作する。
+const _peerCaps = getPeerCapabilities()
+watch(
+  () => [..._peerCaps.entries()].filter(([, cap]) => cap.wifiAware).map(([pk]) => pk).join(','),
+  (pks) => {
+    const activePks = new Set(pks ? pks.split(',') : [])
+    // 消えたWiFi Awareピアをpeers.valueから削除
+    for (const [key, peer] of peers.value) {
+      if (peer.transport === 'wifiaware' && !activePks.has(key)) {
+        peers.value.delete(key)
+      }
+    }
+    // 新しく発見されたWiFi Awareピアをpeers.valueに追加
+    for (const pk of activePks) {
+      if (!peers.value.has(pk)) {
+        const contact = conversationsStore.contacts.get(pk)
+        peers.value.set(pk, {
+          peerId: pk, pubkey: pk, publicKey: pk,
+          profile: contact ? {
+            publicKey: pk,
+            displayName: contact.displayName,
+            handle: contact.handle,
+            avatarUri: contact.avatarUri,
+          } : undefined,
+          estimatedDistanceMeters: undefined,
+          transport: 'wifiaware',
+          discoveredAt: Date.now(),
+        })
+      }
+    }
+    layerStatus.wifi = activePks.size > 0 ? 'active' : 'idle'
+  },
+  { immediate: true }
+)
 
 // ── ヘルパー ──
 function isValidNostrKey(key: string): boolean { return /^[0-9a-f]{64}$/.test(key) }
@@ -463,24 +500,34 @@ async function blockPeer() {
 async function scan() {
   if (scanning.value) return
   scanning.value = true
-  // BLEピアは継続するのでNostrピアのみクリア
+  // BLEとWiFi Awareのピアは継続、Nostrピアのみクリア
   for (const [key, peer] of peers.value) {
-    if (peer.transport !== 'ble') peers.value.delete(key)
+    if (peer.transport !== 'ble' && peer.transport !== 'wifiaware') peers.value.delete(key)
   }
   debugLogger.info('APP', '=== scan() START ===')
-  layerStatus.wifi = 'idle'
+  // layerStatus.wifi は _peerCapabilities watch が管理するためここではリセットしない
   layerStatus.ble = 'idle'
   layerStatus.nostr = 'idle'
 
   // 位置情報取得（Nostr用 + broadcastLocation用）
   let lat: number | undefined, lng: number | undefined
-  try {
-    const pos = await Geolocation.getCurrentPosition({ timeout: 5000 })
-    lat = pos.coords.latitude
-    lng = pos.coords.longitude
-    lastGeoSuccess.value = true
-    debugLogger.success('APP', 'Geolocation OK', `lat=${lat.toFixed(4)} lng=${lng.toFixed(4)}`)
-  } catch(e: any) { lastGeoSuccess.value = false; debugLogger.warn('APP', 'Geolocation failed', e?.message) }
+  await new Promise<void>(resolve => {
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        lat = pos.coords.latitude
+        lng = pos.coords.longitude
+        lastGeoSuccess.value = true
+        debugLogger.success('APP', 'Geolocation OK', `lat=${lat.toFixed(4)} lng=${lng.toFixed(4)}`)
+        resolve()
+      },
+      err => {
+        lastGeoSuccess.value = false
+        debugLogger.warn('APP', 'Geolocation failed', err?.message)
+        resolve()
+      },
+      { timeout: 5000, enableHighAccuracy: false }
+    )
+  })
 
   // ── Layer 1: BLE ──
   // BLEはApp.vueのonMountedで一度だけinitialize+start済み。
@@ -551,10 +598,8 @@ async function scan() {
     debugLogger.info('BLE', 'Callbacks registered (BLE already running via App.vue)')
   }
 
-    // ── Layer 2: WiFi Direct (将来実装 - BLEより短距離) ──
-  // TODO: WiFiDirectService.scan() を実装してここに追加
-  // transport: 'wifiaware' のピアはBLEより上に表示される
-  layerStatus.wifi = 'idle' // 未実装
+    // ── Layer 2: WiFi Aware（App.vue が管理するセッションからピアが流れてくる） ──
+  // layerStatus.wifi は wifiPeers の変化を watch して自動更新する（下記のwatch参照）
 
   // ── Layer 3: Nostr geohash (最長距離) ──
   if (lat !== undefined && lng !== undefined) {

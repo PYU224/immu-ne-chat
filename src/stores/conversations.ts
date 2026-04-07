@@ -227,17 +227,17 @@ export const useConversationsStore = defineStore('conversations', () => {
     peerPublicKey: string,
     content: string,
     attachments = [],
-  ): Promise<void> {
+  ): Promise<string> {
     if (!peerPublicKey || peerPublicKey.length < 16) {
       debugLogger.error('APP', 'sendMessage: invalid peerPublicKey', `value="${peerPublicKey}"`)
-      return
+      return ''
     }
     const conv = getOrCreateConversation(peerPublicKey)
     const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2)}`
 
-    // ── トランスポート優先度: BLE > Nostr ──
+    // ── 保存のみ（実際の送信は useTransport.sendMessage が担当） ──
+    // transport: 初期値は 'ble' だが、送信完了後に呼び出し元が更新する
     const bleAddress = bleService.getDeviceAddressByPubkey(peerPublicKey)
-    debugLogger.info('APP', `sendMessage start`, `to=${peerPublicKey.slice(0,16)} bleAddr=${bleAddress ?? 'none'}`)
     const initialTransport: 'ble' | 'nostr' = bleAddress ? 'ble' : 'nostr'
 
     const message: Message = {
@@ -256,129 +256,28 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
 
     await addMessage(conv.id, message)
-
-    // ─────────────────────────────────
-    const isLargeContent = content.startsWith('__IMG__') || content.startsWith('__FILE__')
-
-    // ─────────────────────────────────
-    // Transport 1: WiFi Aware（対応機種・近距離・高速・BLEリソース非競合）
-    // ─────────────────────────────────
-    // WiFi Aware: NAN上限255バイトのため画像・ファイルはスキップ
-    // テキストのみWiFi Awareで送信（高速・BLEリソース非競合）
-    if (!isLargeContent) {
-      try {
-        await WifiAware.sendMessage({ peerId: peerPublicKey, data: content, mid: messageId })
-        message.status = 'sent'
-        message.transport = 'wifiaware' as any
-        debugLogger.success('APP', `WiFi Aware sent to ${peerPublicKey.slice(0,16)}`)
-        await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
-        return
-      } catch {
-        // WiFi Aware未接続・未対応は無視してBLE/Nostrにフォールバック
-      }
-    }
-
-    // ─────────────────────────────────
-    // Transport 1b: WiFi Aware TCP Data Path（画像・ファイル、高速）
-    // NAN Messageと異なりTCPソケット経由で255バイト制限なし
-    // ─────────────────────────────────
-    if (isLargeContent) {
-      try {
-        // ファイル名とmimeTypeをcontentから抽出
-        const attJson = JSON.parse(content.replace(/^__IMG__|^__FILE__/, ''))
-        const { name: fileName, mimeType, uri: dataUrl } = attJson
-        await WifiAware.sendFile({
-          peerId: peerPublicKey,
-          fileName: fileName ?? 'file',
-          data: dataUrl ?? '',
-          mimeType: mimeType ?? 'application/octet-stream',
-        })
-        message.status = 'sent'
-        message.transport = 'wifiaware' as any
-        debugLogger.success('APP', `WiFi Aware sendFile OK: ${fileName} to ${peerPublicKey.slice(0,16)}`)
-        await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
-        return
-      } catch {
-        // WiFi Aware未接続・未対応はNostrにフォールバック
-        debugLogger.info('APP', 'WiFi Aware sendFile skipped → Nostr fallback')
-      }
-    }
-
-    // ─────────────────────────────────
-    // Transport 2: BLE（近距離・オフライン対応、テキストのみ）
-    // 同一pubkeyの複数端末（スマホ+タブレット等）全てに送信
-    // ─────────────────────────────────
-    if (bleAddress && !isLargeContent) {
-      try {
-        // 同一pubkeyの全BLEアドレスに送信
-        const allBleAddresses = bleService.getAllDeviceAddressesByPubkey(peerPublicKey)
-        const sendTargets = allBleAddresses.length > 0 ? allBleAddresses : [bleAddress]
-        let anyOk = false
-        for (const addr of sendTargets) {
-          debugLogger.info('APP', `sendMessage via BLE to ${peerPublicKey.slice(0,16)}`, `addr=${addr}`)
-          const ok = await bleMessaging.sendMessage(addr, peerPublicKey, content, messageId)
-          if (ok) anyOk = true
-        }
-        if (anyOk) {
-          message.status = 'sent'
-          debugLogger.success('APP', `BLE send OK to ${peerPublicKey.slice(0,16)} (${sendTargets.length}台)`)
-          // ACK待ちキューに追加（受信側からACKが届いたらdeliveredにマーク）
-          const now = Date.now()
-          // 上限5件: 超えたら最古エントリを削除（同一ピア対象のみ）
-          const ACK_QUEUE_MAX = 5
-          const peerEntries = [...ackWaitingMap.value.entries()]
-            .filter(([, v]) => v.peerPublicKey === peerPublicKey)
-            .sort(([, a], [, b]) => a.sentAt - b.sentAt)
-          if (peerEntries.length >= ACK_QUEUE_MAX) {
-            const [oldestId] = peerEntries[0]
-            ackWaitingMap.value.delete(oldestId)
-            debugLogger.debug('APP', `ACK queue full — dropped oldest: ${oldestId.slice(0,16)}`)
-          }
-          ackWaitingMap.value.set(messageId, {
-            peerPublicKey, content, attachments,
-            sentAt: now, expiresAt: now + ACK_TTL_MS,
-          })
-          await _saveAckWaiting()
-          await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
-          return
-        }
-        debugLogger.warn('APP', 'BLE send failed for all addresses, falling back to Nostr')
-      } catch (e: any) {
-        debugLogger.warn('APP', 'BLE send threw error, falling back to Nostr', e?.message)
-      }
-    } else if (isLargeContent) {
-      debugLogger.info('APP', 'Large content: skipping BLE, using Nostr')
-    }
-
-    // ─────────────────────────────────
-    // Transport 3: Nostr（インターネット経由）
-    // ─────────────────────────────────
-    try {
-      debugLogger.info('APP', `sendMessage via Nostr to ${peerPublicKey.slice(0,16)}`)
-      // _mid を埋め込むことで BLE受信済みメッセージと重複排除できる
-      const nostrPayload = isLargeContent ? content : JSON.stringify({ _mid: messageId, c: content })
-      await nostrService.sendEncryptedDM(peerPublicKey, nostrPayload)
-      message.status = 'sent'
-      message.transport = 'nostr'
-      debugLogger.success('APP', `Nostr DM sent to ${peerPublicKey.slice(0,16)}`)
-    } catch (e: any) {
-      debugLogger.warn('APP', 'sendMessage: all transports failed, queuing', e?.message)
-      message.status = 'pending'
-      await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
-      pendingQueue.value.push({
-        id: messageId, peerPublicKey, content, attachments,
-        createdAt: message.createdAt,
-        expiresAt: _pendingRetentionMs === 0 ? Number.MAX_SAFE_INTEGER : message.createdAt + _pendingRetentionMs,
-      })
-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
-      message.status = 'pending' as any
-      debugLogger.info('APP', `queued for ${peerPublicKey.slice(0,16)}`, `queueLen=${pendingQueue.value.length}`)
-    }
-
     await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
+
+    // ACK待ちキューに追加
+    const now = Date.now()
+    const ACK_QUEUE_MAX = 5
+    const peerEntries = [...ackWaitingMap.value.entries()]
+      .filter(([, v]) => v.peerPublicKey === peerPublicKey)
+      .sort(([, a], [, b]) => a.sentAt - b.sentAt)
+    if (peerEntries.length >= ACK_QUEUE_MAX) {
+      const [oldestId] = peerEntries[0]
+      ackWaitingMap.value.delete(oldestId)
+    }
+    ackWaitingMap.value.set(messageId, {
+      peerPublicKey, content, attachments,
+      sentAt: now, expiresAt: now + ACK_TTL_MS,
+    })
+    await _saveAckWaiting()
+
+    return messageId
   }
 
-  // ── ACK待ちキューの永続化 ──
+
   async function _saveAckWaiting() {
     const obj: Record<string, any> = {}
     ackWaitingMap.value.forEach((v, k) => { obj[k] = v })

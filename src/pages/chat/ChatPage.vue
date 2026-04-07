@@ -181,6 +181,7 @@ import type { Message, MessageTransport } from '@/types'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
 import { debugLogger } from '@/services/debugLogger'
+import { useTransport } from '@/composables/useTransport'
 import { Capacitor } from '@capacitor/core'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
@@ -209,7 +210,10 @@ const displayMessages = computed(() =>
 
 // BLEで相手が見えている場合はBLE表示
 const isBleAvailable = computed(() => !!bleService.getDeviceAddressByPubkey(peerPubkey.value))
-const isAwareConnected = ref(false)
+
+// ── useTransport 統合 ─────────────────────────────────────────────
+const transport = useTransport()
+const isAwareConnected = computed(() => transport.wifiAwareReady.value && (transport.peerCapabilities.get(peerPubkey.value)?.wifiAware ?? false))
 // モバイル判定: Android/iOS ではEnterで改行、送信ボタンで送信
 const isMobile = Capacitor.getPlatform() !== 'web'
 
@@ -237,9 +241,15 @@ async function loadOgpForMessage(msg: Message) {
   }
 }
 
-// WiFi Direct接続状態を定期チェック
-let awareCheckTimer: ReturnType<typeof setInterval> | null = null
-const currentTransport = computed<MessageTransport>(() => isBleAvailable.value ? 'ble' : 'nostr')
+// トランスポート状態は useTransport から取得
+// 自端末がWiFi Aware対応 かつ 相手がWiFi Awareで発見済みの場合のみ 'wifiaware' 表示
+const currentTransport = computed<MessageTransport>(() => {
+  if (transport.wifiAwareReady.value && transport.peerCapabilities.get(peerPubkey.value)?.wifiAware) {
+    return 'wifiaware'
+  }
+  if (isBleAvailable.value) return 'ble'
+  return 'nostr'
+})
 
 const transportColor = computed(() => {
   const map: Record<string, string> = { nostr: 'primary', ble: 'warning', wifiaware: 'success', wifidirect: 'success' }
@@ -366,7 +376,25 @@ async function sendMessage() {
   const text = inputText.value.trim()
   if (!text) return
   inputText.value = ''
-  await conversationsStore.sendMessage(peerPubkey.value, text)
+
+  // ストアに保存してmessageIdを取得（このIDで重複排除も行う）
+  const messageId = await conversationsStore.sendMessage(peerPubkey.value, text)
+  if (!messageId) return
+
+  // useTransport 経由で実際に送信（唯一の送信経路）
+  // midにmessageIdを渡すことでBLE/WiFi Aware/Nostr間で重複排除が効く
+  const deviceAddress = bleService.getDeviceAddressByPubkey(peerPubkey.value)
+  transport.sendMessage({
+    dstPubkey: peerPubkey.value,
+    deviceAddress: deviceAddress ?? undefined,
+    content: text,
+    mid: messageId,
+  }).then(usedTransport => {
+    debugLogger.info('APP', `ChatPage: sent via ${usedTransport}`)
+  }).catch(e => {
+    debugLogger.warn('APP', `ChatPage: transport send failed: ${e}`)
+  })
+
   // 送信後すぐにOGP取得（watchのタイミング待ちを避ける）
   const lastMsg = displayMessages.value[displayMessages.value.length - 1]
   if (lastMsg && !ogpMap.value.has(lastMsg.id)) loadOgpForMessage(lastMsg)
@@ -640,21 +668,26 @@ watch(displayMessages, (newMsgs, oldMsgs) => {
 
 onUnmounted(() => {
   window.dispatchEvent(new CustomEvent('immunechat:closed', { detail: { pubkey: peerPubkey.value } }))
-  if (awareCheckTimer) clearInterval(awareCheckTimer)
+  // WiFi Aware セッション停止
+  transport.stopTransport()
+  // bleMessaging.onMessage は App.vue が管理しているため、ここでは変更しない
+  // （undefined にすると App.vue の handleBleMessage チェーンが切れる）
 })
 
 onMounted(async () => {
   window.dispatchEvent(new CustomEvent('immunechat:opened', { detail: { pubkey: peerPubkey.value } }))
-  // WiFi Direct接続状態を2秒ごとに確認
-  // WiFi Aware接続状態チェック（conversations.tsのtransportがwifiawareかを確認）
-  awareCheckTimer = setInterval(() => {
-    // 最近のメッセージのtransportがwifiawareか、またはApp.vueのpeerDiscoveredを確認
-    const msgs = conversationsStore.getMessages(conversation.value?.id ?? '')
-    // 最後の10件を確認（直近でWiFi Aware使用があればON）
-    const recent = msgs.slice(-10)
-    const hasAware = recent.some((m: any) => (m.transport as any) === 'wifiaware')
-    isAwareConnected.value = hasAware
-  }, 2000)
+
+  // ── useTransport 初期化 ────────────────────────────────────────
+  // pubkey を peerId として WiFi Aware Publish/Subscribe を起動
+  // 非対応機は自動で BLE フォールバック
+  if (accountStore.account?.publicKey) {
+    await transport.initTransport(accountStore.account.publicKey)
+  }
+
+  // NOTE: bleMessaging.onMessage はApp.vueが一元管理する。
+  // ここでonMessageを上書きするとonUnmounted時に undefined になり、
+  // App.vueのhandleBleMessageチェーンが永続的に切れるため行わない。
+  // ChatPageはconversationsStore.getMessages()をリアクティブに監視するだけでよい。
   await conversationsStore.markAsRead(conversation.value.id)
   await nextTick()
   scrollToBottom(false)  // 初回は即座にスクロール

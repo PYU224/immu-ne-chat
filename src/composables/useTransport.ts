@@ -3,24 +3,121 @@
  * BLE / WiFi Aware 自動切り替えトランスポートレイヤー
  *
  * 優先順位:
- *   1. WiFi Aware（対応機・利用可能時）
- *   2. BLE（常に使用可能なフォールバック）
- *   3. Nostr（常時並走する保険トランスポート）
+ *   1. WiFi Aware（相手がWiFi Awareで発見済みの場合）
+ *   2. BLE（相手の全BLEアドレスに並列送信）
+ *   3. Nostr（呼び出し元で並走）
  *
- * 呼び出し側は transport.sendMessage() だけ呼べば良く、
- * どのトランスポートが使われたかを意識しなくて済む。
+ * ピア能力マップ (peerCapabilities) をモジュールレベルのシングルトンとして管理。
+ * App.vue が peerDiscovered / peerFound / peerLost 時に更新する。
  */
 
-import { ref, computed } from 'vue'
+import { ref, reactive, computed } from 'vue'
 import { WifiAware } from '@/plugins/WifiAware'
+import { useWifiAware } from '@/composables/useWifiAware'
 import { bleMessaging } from '@/services/bleMessaging'
 import { bleService } from '@/services/bleService'
-import { nostrService } from '@/services/nostrService'
 import { debugLogger } from '@/services/debugLogger'
 
-// ── 重複排除セット（全トランスポート共通） ────────────────
-// bleMessaging.ts の mid と useWifiAware.ts の mid を統合管理
+// ── 重複排除セット（全トランスポート共通） ─────────────────
 const seenMids = new Set<string>()
+
+// ── ピア能力マップ（モジュールレベルシングルトン） ──────────
+export interface BleAddressInfo {
+  /** このBLEアドレスの端末がWiFi Aware対応（peerDiscoveredと同時期にpeerFoundが来た場合true） */
+  wifiAwareCapable: boolean
+  /** 最後にBLEで見えた時刻（古いアドレスの削除用） */
+  lastSeen: number
+}
+
+export interface PeerCapability {
+  /** WiFi Aware NAN経由で発見済みか */
+  wifiAware: boolean
+  /** BLEで発見済みのアドレス情報（address → BleAddressInfo） */
+  bleAddresses: Map<string, BleAddressInfo>
+  /** WiFi Aware peerDiscovered の最終時刻（BLE相関判定用） */
+  wifiAwareDiscoveredAt: number
+  /** 最終更新時刻 */
+  lastSeen: number
+}
+
+/** pubkey → PeerCapability のシングルトンマップ */
+const _peerCapabilities = reactive(new Map<string, PeerCapability>())
+
+/** 自分の公開鍵（BLE直接送信時に必要） */
+let _myPubkey = ''
+
+/** 外部（App.vue, DiscoveryPage等）からマップを参照するためのゲッター */
+export function getPeerCapabilities(): Map<string, PeerCapability> {
+  return _peerCapabilities
+}
+
+// ── Capability 更新ヘルパー（App.vue から呼ぶ） ─────────────
+
+/** WiFi Aware でピアが発見された時 */
+export function updatePeerWifiAware(pubkey: string, available: boolean): void {
+  if (!pubkey || !/^[0-9a-f]{16,}/.test(pubkey)) return
+  let cap = _peerCapabilities.get(pubkey)
+  if (!cap) {
+    cap = { wifiAware: false, bleAddresses: new Map(), wifiAwareDiscoveredAt: 0, lastSeen: Date.now() }
+    _peerCapabilities.set(pubkey, cap)
+  }
+  cap.wifiAware = available
+  cap.wifiAwareDiscoveredAt = Date.now()
+  cap.lastSeen = Date.now()
+  debugLogger.debug('TRANSPORT', `peerCap[${pubkey.slice(0,8)}] wifiAware=${available}`)
+}
+
+/** BLE でピアが発見された時（deviceAddress を登録）
+ * peerDiscovered から 5秒以内に来た場合は同一端末とみなし wifiAwareCapable=true を付与。
+ */
+export function updatePeerBle(pubkey: string, deviceAddress: string): void {
+  if (!pubkey || !/^[0-9a-f]{16,}/.test(pubkey) || !deviceAddress) return
+  let cap = _peerCapabilities.get(pubkey)
+  if (!cap) {
+    cap = { wifiAware: false, bleAddresses: new Map(), wifiAwareDiscoveredAt: 0, lastSeen: Date.now() }
+    _peerCapabilities.set(pubkey, cap)
+  }
+  const now = Date.now()
+  // peerDiscovered から 5秒以内の BLE peerFound は同一端末とみなす
+  const CORR_WINDOW_MS = 5000
+  const wifiAwareCapable = (now - cap.wifiAwareDiscoveredAt) < CORR_WINDOW_MS
+  const existing = cap.bleAddresses.get(deviceAddress)
+  cap.bleAddresses.set(deviceAddress, {
+    wifiAwareCapable: wifiAwareCapable || (existing?.wifiAwareCapable ?? false),
+    lastSeen: now,
+  })
+  cap.lastSeen = now
+  if (wifiAwareCapable) {
+    debugLogger.debug('TRANSPORT', `peerCap[${pubkey.slice(0,8)}] BLE ${deviceAddress.slice(-5)} → wifiAwareCapable=true`)
+  }
+}
+
+/** BLE でピアが消えた時（deviceAddress を削除） */
+export function removePeerBle(pubkey: string, deviceAddress: string): void {
+  const cap = _peerCapabilities.get(pubkey)
+  if (!cap) return
+  cap.bleAddresses.delete(deviceAddress)
+  if (!cap.wifiAware && cap.bleAddresses.size === 0) {
+    _peerCapabilities.delete(pubkey)
+  }
+}
+
+/** WiFi Aware セッション消滅時に全ピアの wifiAware フラグをリセット */
+export function clearAllWifiAware(): void {
+  for (const [pubkey, cap] of _peerCapabilities) {
+    cap.wifiAware = false
+    cap.wifiAwareDiscoveredAt = 0
+    // BLEアドレスのwifiAwareCapableフラグもリセット（セッション消滅でPeerHandle無効化）
+    for (const [addr, info] of cap.bleAddresses) {
+      cap.bleAddresses.set(addr, { ...info, wifiAwareCapable: false })
+    }
+    if (cap.bleAddresses.size === 0) {
+      _peerCapabilities.delete(pubkey)
+    }
+  }
+}
+
+// ── 型定義 ─────────────────────────────────────────────────
 
 export type TransportKind = 'aware' | 'ble' | 'nostr'
 
@@ -35,7 +132,7 @@ export interface TransportMessage {
 export interface SendOptions {
   /** 送信先 pubkey */
   dstPubkey: string
-  /** BLE到達に使うデバイスアドレス（BLE経由時に必要） */
+  /** BLE到達に使うデバイスアドレス（capabilityマップにない場合のフォールバック） */
   deviceAddress?: string
   /** メッセージ本文 */
   content: string
@@ -43,34 +140,36 @@ export interface SendOptions {
   mid?: string
 }
 
-// ── composable ────────────────────────────────────────────
+// ── composable ─────────────────────────────────────────────
 
 export function useTransport() {
 
-  // ── 状態 ─────────────────────────────────────────────
+  // ── 状態 ──────────────────────────────────────────────
   const activeTransport   = ref<TransportKind>('ble')
   const wifiAwareReady    = ref(false)
   const messages          = ref<TransportMessage[]>([])
   const lastError         = ref<string | null>(null)
+
+  // useWifiAware インスタンス（チャンク分割・file_meta対応）
+  const wifiAware = useWifiAware()
 
   const transportLabel = computed(() => {
     if (wifiAwareReady.value) return 'WiFi Aware + BLE'
     return 'BLE'
   })
 
-  // ── WiFi Aware 対応チェック ───────────────────────────
-  // アプリ起動時に1回だけ呼ぶ
+  // ── WiFi Aware 対応チェック ────────────────────────────
+  // ChatPage から呼ばれる。
+  // セッション管理（startPublish/Subscribe）は App.vue が担当するため、
+  // ここでは対応チェックと ready フラグの設定のみ行う。
   async function initTransport(peerId: string): Promise<void> {
+    _myPubkey = peerId
     try {
       const result = await WifiAware.isAvailable()
       if (result.available) {
-        // WiFi Aware 対応機: Publish と Subscribe を両方起動
-        await WifiAware.startPublish({ peerId })
-        await WifiAware.startSubscribe({ peerId })
         wifiAwareReady.value = true
         activeTransport.value = 'aware'
-        debugLogger.success('TRANSPORT', 'WiFi Aware ready — using as primary')
-        _listenWifiAware()
+        debugLogger.success('TRANSPORT', 'WiFi Aware ready — session managed by App.vue')
       } else {
         wifiAwareReady.value = false
         activeTransport.value = 'ble'
@@ -79,53 +178,109 @@ export function useTransport() {
     } catch (e) {
       wifiAwareReady.value = false
       activeTransport.value = 'ble'
-      debugLogger.warn('TRANSPORT', `WiFi Aware init error: ${e} — falling back to BLE`)
+      debugLogger.warn('TRANSPORT', `WiFi Aware check error: ${e} — falling back to BLE`)
     }
   }
 
-  // ── メッセージ送信（自動トランスポート選択） ──────────
+  // ── メッセージ送信（ピア能力マップベース） ──────────────
+  //
+  // 送信戦略:
+  //   1. WiFi Aware が使える → 試みる
+  //   2. BLE-only のアドレス（wifiAwareCapable=false）にのみBLEで送る
+  //      ＋ WiFi Aware が失敗した場合は全BLEアドレスにフォールバック
+  //
+  // これにより:
+  //   - WiFi Aware対応機 + BLE-only機 混在 → 両方に届く、WiFi Aware対応機への二重送信なし
+  //   - WiFi Aware対応機でも不安定でBLE-onlyになった場合 → BLEで届く
   async function sendMessage(opts: SendOptions): Promise<TransportKind> {
     const mid = opts.mid ?? crypto.randomUUID()
+    const cap = _peerCapabilities.get(opts.dstPubkey)
 
-    // WiFi Aware が使える場合は優先
-    if (wifiAwareReady.value) {
+    let sentVia: TransportKind = 'ble'
+    let wifiAwareSent = false
+
+    // ── Step 1: WiFi Aware 送信 ────────────────────────────
+    if (wifiAwareReady.value && cap?.wifiAware) {
       try {
-        await WifiAware.sendMessage({
-          peerId: opts.dstPubkey,
-          data: opts.content,
-          mid,
-        })
+        await wifiAware.sendMessage(opts.dstPubkey, opts.content, mid, _myPubkey)
         debugLogger.success('TRANSPORT', `sendMessage via WiFi Aware → ${opts.dstPubkey.slice(0, 16)}`)
-        return 'aware'
+        wifiAwareSent = true
+        sentVia = 'aware'
       } catch (e) {
-        // WiFi Aware 失敗 → BLEにフォールバック
-        debugLogger.warn('TRANSPORT', `WiFi Aware send failed: ${e} — falling back to BLE`)
+        debugLogger.warn('TRANSPORT', `WiFi Aware send failed: ${e} — BLE fallback`)
       }
     }
 
-    // BLE フォールバック
-    if (opts.deviceAddress) {
-      try {
-        await bleMessaging.sendMessage(opts.deviceAddress, opts.dstPubkey, opts.content, mid)
-        debugLogger.success('TRANSPORT', `sendMessage via BLE → ${opts.dstPubkey.slice(0, 16)}`)
-        return 'ble'
-      } catch (e) {
-        debugLogger.warn('TRANSPORT', `BLE send failed: ${e}`)
+    // ── Step 2 & 3: BLE 送信 ─────────────────────────────────
+    //
+    // bleMessaging.sendMessage は内部で bleService.getAllDeviceAddressesByPubkey を呼び、
+    // 同一pubkeyの全デバイスに自動的に送信する（multi-device対応済み）。
+    // → ここでは「呼ぶか呼ばないか」だけを制御する。1回呼べば全台に届く。
+    //
+    // WiFi Aware成功時の例外:
+    //   WiFi Aware対応機（wifiAwareCapable=true）はWiFi Awareで届いているためBLEスキップ。
+    //   ただし bleService.peerMap は全台持っているため、BLE-only端末だけを個別に送る必要がある。
+    //   その場合のみ bleService.sendToAddress を直接呼ぶ（bleMessagingを使わない）。
+
+    try {
+      if (!wifiAwareSent) {
+        // ── WiFi Aware未使用/失敗: bleMessagingに全台への送信を任せる ──
+        const fallbackAddr =
+          (cap && cap.bleAddresses.size > 0 ? [...cap.bleAddresses.keys()][0] : undefined)
+          ?? opts.deviceAddress
+          ?? bleService.getDeviceAddressByPubkey(opts.dstPubkey)
+
+        if (fallbackAddr) {
+          const bleSent = await bleMessaging.sendMessage(fallbackAddr, opts.dstPubkey, opts.content, mid)
+          if (bleSent) {
+            const totalDevices = bleService.getAllDeviceAddressesByPubkey(opts.dstPubkey).length || 1
+            debugLogger.success('TRANSPORT', `sendMessage via BLE (${totalDevices}台) → ${opts.dstPubkey.slice(0, 16)}`)
+            sentVia = 'ble'
+          } else {
+            debugLogger.warn('TRANSPORT', `BLE send failed → ${opts.dstPubkey.slice(0, 16)}`)
+            lastError.value = 'BLE send failed'
+          }
+        } else {
+          debugLogger.warn('TRANSPORT', 'sendMessage: no BLE address available')
+        }
+      } else {
+        // ── WiFi Aware成功: BLE-only端末（wifiAwareCapable=false）のみ個別送信 ──
+        if (cap && cap.bleAddresses.size > 0) {
+          const bleOnlyAddrs = [...cap.bleAddresses.entries()]
+            .filter(([, info]) => !info.wifiAwareCapable)
+            .map(([addr]) => addr)
+
+          if (bleOnlyAddrs.length > 0) {
+            debugLogger.debug('TRANSPORT', `BLE-only端末 ${bleOnlyAddrs.length}台に追加送信`)
+            const results = await Promise.allSettled(
+              bleOnlyAddrs.map(addr =>
+                bleMessaging.sendMessageToAddress(addr, opts.dstPubkey, opts.content, mid)
+              )
+            )
+            const anySent = results.some(r => r.status === 'fulfilled' && r.value)
+            if (anySent) {
+              debugLogger.success('TRANSPORT', `BLE-only端末への送信完了 (${bleOnlyAddrs.length}台)`)
+            }
+          }
+        }
+      }
+    } catch (e) {
+      if (!wifiAwareSent) {
+        debugLogger.warn('TRANSPORT', `BLE send error: ${e}`)
         lastError.value = String(e)
       }
-    } else {
-      debugLogger.warn('TRANSPORT', 'sendMessage: no deviceAddress — BLE skipped')
     }
 
-    return 'ble' // どちらも失敗してもNostrは呼び出し元で並走
+
+
+    return sentVia
   }
 
-  // ── 接続リクエスト送信 ────────────────────────────────
+  // ── 接続リクエスト送信 ─────────────────────────────────
   async function sendConnectRequest(
     deviceAddress: string,
     dstPubkey: string
   ): Promise<TransportKind> {
-    // 接続リクエストは常にBLE（WiFi Awareはピア発見後に使う）
     try {
       await bleMessaging.sendConnectRequest(deviceAddress, dstPubkey)
       return 'ble'
@@ -136,43 +291,28 @@ export function useTransport() {
     }
   }
 
-  // ── WiFi Aware イベント受信登録（内部） ──────────────
-  function _listenWifiAware() {
-    WifiAware.addListener('messageReceived', (data) => {
-      // _mid による重複排除（BLE/Nostrと共通）
-      if (data.mid && seenMids.has(data.mid)) {
-        debugLogger.debug('TRANSPORT', `duplicate mid skipped (aware): ${data.mid}`)
-        return
-      }
-      if (data.mid) seenMids.add(data.mid)
+  // ── WiFi Aware 受信メッセージを統合 ───────────────────
+  function _handleAwareMessage(mid: string, fromPubkey: string, content: string) {
+    if (seenMids.has(mid)) {
+      debugLogger.debug('TRANSPORT', `duplicate mid skipped (aware): ${mid}`)
+      return
+    }
+    seenMids.add(mid)
 
-      const msg: TransportMessage = {
-        mid: data.mid,
-        fromPubkey: data.peerId,
-        content: data.content,
-        transport: 'aware',
-        ts: Date.now(),
-      }
-      messages.value.push(msg)
-    })
-
-    // WiFi Aware が一時的に使えなくなったときBLEに切り替え
-    WifiAware.addListener('sessionTerminated', () => {
-      debugLogger.warn('TRANSPORT', 'WiFi Aware session terminated — switching to BLE')
-      wifiAwareReady.value = false
-      activeTransport.value = 'ble'
-    })
-
-    WifiAware.addListener('networkUnavailable', (_data) => {
-      debugLogger.warn('TRANSPORT', 'WiFi Aware network unavailable — BLE active')
-      wifiAwareReady.value = false
-      activeTransport.value = 'ble'
-    })
+    const msg: TransportMessage = {
+      mid, fromPubkey, content,
+      transport: 'aware',
+      ts: Date.now(),
+    }
+    messages.value.push(msg)
   }
 
-  // ── BLE受信メッセージを統合（外部から呼ぶ） ──────────
-  // bleMessaging.onMessage に登録されたコールバックを
-  // このcomposableに流し込む際に使う
+  // ── WiFi Aware セッション状態監視（内部） ────────────
+  // セッション管理は App.vue が担当するため、ここでは何もしない。
+  // eslint-disable-next-line @typescript-eslint/no-empty-function
+  function _listenWifiAware() {}
+
+  // ── BLE受信メッセージを統合 ───────────────────────────
   function handleBleMessage(fromPubkey: string, content: string, mid?: string) {
     if (mid && seenMids.has(mid)) {
       debugLogger.debug('TRANSPORT', `duplicate mid skipped (ble): ${mid}`)
@@ -182,15 +322,14 @@ export function useTransport() {
 
     const msg: TransportMessage = {
       mid: mid ?? crypto.randomUUID(),
-      fromPubkey,
-      content,
+      fromPubkey, content,
       transport: 'ble',
       ts: Date.now(),
     }
     messages.value.push(msg)
   }
 
-  // ── Nostr受信メッセージを統合（外部から呼ぶ） ────────
+  // ── Nostr受信メッセージを統合 ─────────────────────────
   function handleNostrMessage(fromPubkey: string, content: string, eventId?: string) {
     const mid = eventId ?? crypto.randomUUID()
     if (seenMids.has(mid)) {
@@ -200,25 +339,20 @@ export function useTransport() {
     seenMids.add(mid)
 
     const msg: TransportMessage = {
-      mid,
-      fromPubkey,
-      content,
+      mid, fromPubkey, content,
       transport: 'nostr',
       ts: Date.now(),
     }
     messages.value.push(msg)
   }
 
-  // ── 停止 ─────────────────────────────────────────────
+  // ── 停止 ──────────────────────────────────────────────
   async function stopTransport() {
-    if (wifiAwareReady.value) {
-      await WifiAware.stopSession()
-      wifiAwareReady.value = false
-    }
+    wifiAwareReady.value = false
     activeTransport.value = 'ble'
   }
 
-  // ── 公開API ───────────────────────────────────────────
+  // ── 公開API ────────────────────────────────────────────
   return {
     // 状態
     activeTransport,
@@ -226,6 +360,9 @@ export function useTransport() {
     transportLabel,
     messages,
     lastError,
+
+    // Capability マップ（読み取り専用参照）
+    peerCapabilities: _peerCapabilities,
 
     // メソッド
     initTransport,

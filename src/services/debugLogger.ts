@@ -27,6 +27,10 @@ export interface DeviceEnvInfo {
   capturedAt: string
   /** 権限状態 */
   permissions: Record<string, string>
+  /** アカウント公開鍵（先頭16文字） */
+  accountPubkey?: string
+  /** アカウント表示名 */
+  accountName?: string
 }
 
 const MAX_ENTRIES = 1000
@@ -94,6 +98,21 @@ class DebugLogger {
   }
 
   debug(tag: LogTag, msg: string, detail?: string)   { this.add('DEBUG',   tag, msg, detail) }
+  /**
+   * アカウント情報をログに記録する。
+   * アカウント読み込み完了後に一度呼ぶ。
+   * @param pubkey - 公開鍵（フル長）
+   * @param displayName - 表示名（未設定時は pubkey先頭8文字）
+   */
+  logAccountInfo(pubkey: string, displayName?: string): void {
+    if (this.envInfo) {
+      this.envInfo.accountPubkey = pubkey.slice(0, 16)
+      this.envInfo.accountName = displayName || pubkey.slice(0, 8)
+    }
+    const name = displayName ? `"${displayName}"` : '(名前未設定)'
+    this.info('APP', `Account: ${name} pubkey=${pubkey.slice(0, 16)}...`)
+  }
+
   info(tag: LogTag, msg: string, detail?: string)    { this.add('INFO',    tag, msg, detail) }
   warn(tag: LogTag, msg: string, detail?: string)    { this.add('WARN',    tag, msg, detail) }
   error(tag: LogTag, msg: string, detail?: string)   { this.add('ERROR',   tag, msg, detail) }

@@ -120,6 +120,7 @@ import { debugLogger, type LogEntry, type LogLevel, type LogTag } from '@/servic
 import { Clipboard } from '@capacitor/clipboard'
 import { Share } from '@capacitor/share'
 import { Filesystem, Directory } from '@capacitor/filesystem'
+import { WifiAware } from '@/plugins/WifiAware'
 
 const TAGS: LogTag[] = ['BLE', 'GATT', 'NOSTR', 'WIFI', 'APP', 'PERM']
 const LEVELS: LogLevel[] = ['ERROR', 'WARN', 'SUCCESS', 'INFO', 'DEBUG']
@@ -176,12 +177,24 @@ async function scrollToBottom() {
 
 // ログ変化を監視
 let unsubscribe: (() => void) | null = null
-onMounted(() => {
+onMounted(async () => {
   unsubscribe = debugLogger.onChange(() => {
     allEntries.value = debugLogger.getAll()
     scrollToBottom()
   })
   scrollToBottom()
+
+  // WiFi Aware 対応チェック（実機確認用）
+  try {
+    const result = await WifiAware.isAvailable()
+    if (result.available) {
+      debugLogger.success('WIFI', 'WiFi Aware: 対応 ✅', `reason=${result.reason ?? 'ok'}`)
+    } else {
+      debugLogger.warn('WIFI', 'WiFi Aware: 非対応 ❌', `reason=${result.reason ?? 'unknown'}`)
+    }
+  } catch (e: any) {
+    debugLogger.error('WIFI', 'WiFi Aware: チェック失敗', e?.message)
+  }
 })
 onUnmounted(() => unsubscribe?.())
 

@@ -48,7 +48,7 @@ const conversationsStore = useConversationsStore()
 
 const totalUnread = computed<number>(() =>
   Array.from(conversationsStore.conversations.values())
-    .reduce((sum, c) => sum + (c as any).unreadCount, 0)
+    .reduce((sum: number, c) => sum + (c.unreadCount ?? 0), 0)
 )
 </script>
 
