@@ -147,6 +147,9 @@ export function useTransport() {
   // ── 状態 ──────────────────────────────────────────────
   const activeTransport   = ref<TransportKind>('ble')
   const wifiAwareReady    = ref(false)
+  // WiFi Aware送信中メッセージ一時保持（失敗時BLEフォールバック用）
+  // mid → {content, dstPubkey}
+  const _pendingWifiAwareMsgs = new Map<string, { content: string; dstPubkey: string }>()
   const messages          = ref<TransportMessage[]>([])
   const lastError         = ref<string | null>(null)
 
@@ -180,6 +183,38 @@ export function useTransport() {
       activeTransport.value = 'ble'
       debugLogger.warn('TRANSPORT', `WiFi Aware check error: ${e} — falling back to BLE`)
     }
+
+    // WiFi Aware送信失敗時のBLEフォールバック登録
+    // messageSendFailed イベント（非同期）を受けてBLEで再送する
+    wifiAware.setOnSendFailed(async (mid: string, dstPubkey: string) => {
+      debugLogger.warn('TRANSPORT', `WiFi Aware send failed mid=${mid.slice(0,16)} → BLE fallback`)
+      const cap = _peerCapabilities.get(dstPubkey)
+      const fallbackAddr =
+        (cap && cap.bleAddresses.size > 0 ? [...cap.bleAddresses.keys()][0] : undefined)
+        ?? bleService.getDeviceAddressByPubkey(dstPubkey)
+      if (!fallbackAddr) {
+        debugLogger.warn('TRANSPORT', `WiFi Aware fallback: no BLE address for ${dstPubkey.slice(0,16)}`)
+        return
+      }
+      // pendingWifiAwareMsgsからcontentを取得して再送
+      const entry = _pendingWifiAwareMsgs.get(mid)
+      if (!entry) {
+        debugLogger.warn('TRANSPORT', `WiFi Aware fallback: content not found for mid=${mid.slice(0,16)}`)
+        return
+      }
+      const { content } = entry
+      try {
+        const ok = await bleMessaging.sendMessage(fallbackAddr, dstPubkey, content, mid)
+        if (ok) {
+          debugLogger.success('TRANSPORT', `WiFi Aware fallback via BLE OK → ${dstPubkey.slice(0,16)}`)
+          _pendingWifiAwareMsgs.delete(mid)
+        } else {
+          debugLogger.warn('TRANSPORT', `WiFi Aware fallback via BLE also failed → ${dstPubkey.slice(0,16)}`)
+        }
+      } catch (e) {
+        debugLogger.warn('TRANSPORT', `WiFi Aware fallback error: ${e}`)
+      }
+    })
   }
 
   // ── メッセージ送信（ピア能力マップベース） ──────────────
@@ -201,13 +236,19 @@ export function useTransport() {
 
     // ── Step 1: WiFi Aware 送信 ────────────────────────────
     if (wifiAwareReady.value && cap?.wifiAware) {
+      // 失敗時のBLEフォールバック用にcontentを一時保持（messageSendFailedは非同期で届く）
+      _pendingWifiAwareMsgs.set(mid, { content: opts.content, dstPubkey: opts.dstPubkey })
       try {
         await wifiAware.sendMessage(opts.dstPubkey, opts.content, mid, _myPubkey)
         debugLogger.success('TRANSPORT', `sendMessage via WiFi Aware → ${opts.dstPubkey.slice(0, 16)}`)
         wifiAwareSent = true
         sentVia = 'aware'
+        // sendMessage自体が成功しても非同期でmessageSendFailedが来ることがある
+        // そのためpendingは即削除せず、5秒後にクリーンアップする
+        setTimeout(() => _pendingWifiAwareMsgs.delete(mid), 5000)
       } catch (e) {
         debugLogger.warn('TRANSPORT', `WiFi Aware send failed: ${e} — BLE fallback`)
+        _pendingWifiAwareMsgs.delete(mid)
       }
     }
 

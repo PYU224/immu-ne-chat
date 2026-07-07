@@ -5,7 +5,7 @@
     targetSdkVersion="35"
     mergedManifest="build\intermediates\merged_manifest\release\processReleaseManifest\AndroidManifest.xml"
     manifestMergeReport="build\outputs\logs\manifest-merger-release-report.txt"
-    proguardFiles="build\intermediates\default_proguard_files\global\proguard-android.txt-8.7.2"
+    proguardFiles="build\intermediates\default_proguard_files\global\proguard-android.txt-8.13.0"
     partialResultsDir="build\intermediates\lint_partial_results\release\lintAnalyzeRelease\out">
   <buildFeatures
       namespacing="REQUIRED"/>
@@ -26,6 +26,6 @@
       applicationId="chat.immunechat.blemesh"
       generatedSourceFolders="build\generated\ap_generated_sources\release\out"
       generatedResourceFolders="build\generated\res\resValues\release"
-      desugaredMethodsFiles="C:\Users\hakon\.gradle\caches\8.11.1\transforms\2c44b020fee15434462587ce62f2ced6\transformed\D8BackportedDesugaredMethods.txt">
+      desugaredMethodsFiles="C:\Users\hakon\.gradle\caches\8.14.3\transforms\530cb17ecc4aa3592646d304d5d88d08\transformed\D8BackportedDesugaredMethods.txt">
   </artifact>
 </variant>

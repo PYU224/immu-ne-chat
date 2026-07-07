@@ -1,10 +1,10 @@
 <libraries>
   <library
       name="com.capacitorjs:core:7.0.0@aar"
-      jars="C:\Users\hakon\.gradle\caches\8.11.1\transforms\148bbbf984ee921cdf08e6f3083879de\transformed\core-7.0.0\jars\classes.jar"
+      jars="C:\Users\hakon\.gradle\caches\8.14.3\transforms\1500b1885dc119fe166865809fc00846\transformed\core-7.0.0\jars\classes.jar"
       resolved="com.capacitorjs:core:7.0.0"
       provided="true"
-      folder="C:\Users\hakon\.gradle\caches\8.11.1\transforms\148bbbf984ee921cdf08e6f3083879de\transformed\core-7.0.0"
+      folder="C:\Users\hakon\.gradle\caches\8.14.3\transforms\1500b1885dc119fe166865809fc00846\transformed\core-7.0.0"
       manifest="AndroidManifest.xml"
       resFolder="res"
       assetsFolder="assets"

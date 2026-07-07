@@ -146,8 +146,14 @@ export class BleService {
     })
 
     await BleMesh.addListener('peerLost', (event) => {
-      debugLogger.warn('BLE', `peerLost: ${event.deviceAddress}`,
-        `pubkey=${event.pubkey?.slice(0,16) ?? 'none'}`)
+      // pubkeyが解決できている場合のみWARN（ImmuneChat相手）
+      // pubkey=noneは他のBLEデバイスの接続切断なのでDEBUGに格下げ
+      if (event.pubkey) {
+        debugLogger.warn('BLE', `peerLost: ${event.deviceAddress}`,
+          `pubkey=${event.pubkey.slice(0,16)}`)
+      } else {
+        debugLogger.debug('BLE', `peerLost: ${event.deviceAddress}`, 'pubkey=none')
+      }
       this.peerMap.delete(event.deviceAddress)
       this.onPeerLost?.(event.pubkey, event.deviceAddress)
       this.onPeersChanged?.(this._getSorted())

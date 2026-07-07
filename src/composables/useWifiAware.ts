@@ -13,9 +13,7 @@ import { debugLogger } from '@/services/debugLogger'
 // NAN Message の上限は 255 バイト。
 // JSONラッパー（_mid/_via/_i/_t）のオーバーヘッドは約100B なので
 // コンテンツに使えるバイトは 155B。安全マージンを引いて 145B。
-// NAN Message上限=255B。パケット構造のオーバーヘッド(~117B)を差し引いた安全値。
-// フィールド: {"_mid":"uuid36","_via":"aware","_src":"pubkey16","_i":99,"_t":99,"content":""}
-const CHUNK_CONTENT_BYTES = 120
+const CHUNK_CONTENT_BYTES = 145
 
 // ── 型定義 ──────────────────────────────────────────────────────
 interface ChunkPacket {
@@ -37,8 +35,9 @@ interface ChunkBuffer {
 const seenMids = new Set<string>()
 
 // ── コールバック型 ───────────────────────────────────────────────
-export type FileReceivedCallback = (event: FileReceivedEvent) => void
-export type TextMessageCallback  = (event: MessageReceivedEvent) => void
+export type FileReceivedCallback  = (event: FileReceivedEvent) => void
+export type TextMessageCallback   = (event: MessageReceivedEvent) => void
+export type SendFailedCallback    = (mid: string, peerId: string) => void
 
 // ── composable ────────────────────────────────────────────────────
 
@@ -57,8 +56,9 @@ export function useWifiAware() {
   const chunkBuffers     = new Map<string, ChunkBuffer>()
   const CHUNK_TIMEOUT_MS = 60_000   // 不完全バッファのタイムアウト
 
-  let onFileReceived: FileReceivedCallback | null = null
-  let onTextMessage:  TextMessageCallback  | null = null
+  let onFileReceived: FileReceivedCallback  | null = null
+  let onTextMessage:  TextMessageCallback   | null = null
+  let onSendFailed:   SendFailedCallback    | null = null
 
   const listeners:       Array<{ remove: () => void }> = []
   const pendingDataPaths = new Set<string>()
@@ -358,6 +358,8 @@ export function useWifiAware() {
         debugLogger.warn('WIFI_AWARE',
           `Send failed ${errCode}${errReason}${elapsed}${session}${handles}`,
           `mid=${originalMid.slice(0, 16)} peer=${data.peerId.slice(0, 16)}`)
+        // BLEフォールバックコールバックを呼ぶ
+        onSendFailed?.(originalMid, data.peerId)
       }
     )
 
@@ -375,8 +377,9 @@ export function useWifiAware() {
   return {
     isAvailable, isPublishing, isSubscribing,
     peers, messages, tcpPort, error,
-    setOnFileReceived: (cb: FileReceivedCallback) => { onFileReceived = cb },
-    setOnTextMessage:  (cb: TextMessageCallback)  => { onTextMessage  = cb },
+    setOnFileReceived: (cb: FileReceivedCallback)  => { onFileReceived = cb },
+    setOnTextMessage:  (cb: TextMessageCallback)   => { onTextMessage  = cb },
+    setOnSendFailed:   (cb: SendFailedCallback)    => { onSendFailed   = cb },
     checkAvailability,
     startPublish,
     startSubscribe,

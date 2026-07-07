@@ -291,9 +291,30 @@ export const useConversationsStore = defineStore('conversations', () => {
       const now = Date.now()
       const obj = JSON.parse(value)
       const map = new Map<string, any>()
+      const expiredEntries: [string, any][] = []
       for (const [k, v] of Object.entries(obj)) {
         const entry = v as any
-        if (entry.expiresAt > now) map.set(k, entry)
+        if (entry.expiresAt > now) {
+          map.set(k, entry)
+        } else {
+          // 期限切れ → メッセージステータスをfailedにマーク（起動時に1度だけ処理）
+          expiredEntries.push([k, entry])
+        }
+      }
+      // 期限切れACKのメッセージをfailedに更新（非同期、失敗しても無視）
+      if (expiredEntries.length > 0) {
+        Promise.resolve().then(async () => {
+          for (const [msgId, entry] of expiredEntries) {
+            const conv = getOrCreateConversation(entry.peerPublicKey)
+            const msgs = messages.value.get(conv.id) ?? []
+            const msg = msgs.find((m: any) => m.id === msgId)
+            if (msg && (msg.status === 'sent' || msg.status === 'pending')) {
+              msg.status = 'failed' as any
+              await _saveMessages(conv.id, msgs)
+              debugLogger.warn('APP', `ACK timeout: msg marked failed ${msgId.slice(0,16)}`)
+            }
+          }
+        }).catch(() => {})
       }
       // 起動時にも上限チェック: ピアごとに最新5件のみ残す
       const ACK_QUEUE_MAX = 5

@@ -4,9 +4,9 @@
     name=":ble-mesh-plugin"
     type="LIBRARY"
     maven="android:ble-mesh-plugin:unspecified"
-    agpVersion="8.7.2"
+    agpVersion="8.13.0"
     buildFolder="build"
-    bootClassPath="C:\Users\hakon\AppData\Local\Android\Sdk\platforms\android-35\android.jar;C:\Users\hakon\AppData\Local\Android\Sdk\build-tools\34.0.0\core-lambda-stubs.jar"
+    bootClassPath="C:\Users\hakon\AppData\Local\Android\Sdk\platforms\android-35\android.jar;C:\Users\hakon\AppData\Local\Android\Sdk\build-tools\35.0.0\core-lambda-stubs.jar"
     javaSourceLevel="17"
     compileTarget="android-35"
     neverShrinking="true">

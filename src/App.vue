@@ -62,7 +62,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware } from '@/plugins/WifiAware'
-import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities } from '@/composables/useTransport'
+import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware } from '@/composables/useTransport'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -88,33 +88,11 @@ async function acceptRequest() {
   try {
     const req = incomingRequest.value
     if (req.transport === 'ble' && req.fromDeviceAddress) {
-      // BLE経由で承認を返す（全デバイスアドレスに送信）
-      const bleSent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
+      // BLE経由で承認を返す
+      await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
       // BLEアドレスをpeerCapabilitiesに登録（承認後すぐに送信できるようにする）
       updatePeerBle(req.fromPubkey, req.fromDeviceAddress)
-
-      if (!bleSent) {
-        // BLE送信が全アドレスで失敗した場合、WiFi Aware経由でcaを試みる
-        // peerCapabilitiesでWiFi Aware発見済みの場合のみ
-        debugLogger.warn('APP', `BLE accept failed → trying WiFi Aware fallback to ${req.handle}`)
-        try {
-          const cap = getPeerCapabilities().get(req.fromPubkey)
-          if (cap?.wifiAware) {
-            const caPayload = JSON.stringify({ t: 'ca', dn: accountStore.account?.displayName, h: accountStore.account?.handle })
-            await WifiAware.sendMessage({
-              peerId: req.fromPubkey,
-              data: JSON.stringify({ _mid: crypto.randomUUID(), _via: 'aware', _src: accountStore.account?.publicKey ?? '', content: caPayload }),
-            })
-            debugLogger.success('APP', `WiFi Aware accept sent to ${req.handle}`)
-          } else {
-            debugLogger.warn('APP', `ca send failed (BLE+WiFiAware unavail), proceeding anyway`)
-          }
-        } catch (e: any) {
-          debugLogger.warn('APP', 'WiFi Aware ca fallback failed', e?.message)
-        }
-      } else {
-        debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
-      }
+      debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
     } else {
       // Nostr経由
       await nostrService.sendConnectionResponse(req.fromPubkey, true)
@@ -255,22 +233,6 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   if (msg.type === 'msg_ack') {
     await conversationsStore.handleAck(msg.content)  // contentにoriginal msgIdが入っている
     return
-  }
-  // WiFi Aware経由のca/cdパケット（BLE側はbleMessagingで処理済み、WiFi Aware経由は未処理）
-  if (msg.content.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(msg.content)
-      if (parsed.t === 'ca') {
-        debugLogger.success('APP', `WiFi Aware connect_accept from ${msg.fromPubkey.slice(0,16)}`)
-        handleConnectResponse(msg.fromPubkey, true)
-        return
-      }
-      if (parsed.t === 'cd') {
-        debugLogger.info('APP', `WiFi Aware connect_decline from ${msg.fromPubkey.slice(0,16)}`)
-        handleConnectResponse(msg.fromPubkey, false)
-        return
-      }
-    } catch { /* 通常JSONメッセージ */ }
   }
   // ※ wd_invite は bleMessaging.onWdInvite で処理済み。ここには届かない。
   // 取り消し通知の処理
@@ -622,7 +584,6 @@ async function initializeWithAccount(acc: any) {
           // Capability マップのWiFi Awareフラグをリセット（PeerHandleが無効化されるため）
           clearAllWifiAware()
           // Publish側を再起動（Kotlin側でSubscribeは自動再起動済み）
-          // NOTE: Kotlin側でも二重発火防止済みだが、JS側でも念のためデバウンス
           try {
             await WifiAware.startPublish({ peerId: myPeerId })
             debugLogger.success('WIFI', 'Publish restarted after termination')
