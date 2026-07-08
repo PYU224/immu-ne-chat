@@ -1,23 +1,122 @@
 package chat.immunechat.blemesh
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "BleMeshService"
 
+/**
+ * メッセージ通知チャンネルID。JS側(App.vue)がLocalNotifications.createChannel({id:'messages',...})
+ * で作成するチャンネルと同じIDを使う。既に存在する場合、Androidは重複作成を無視するので
+ * どちらが先に作成しても問題ない。
+ */
+private const val MESSAGE_CHANNEL_ID = "messages"
+
+/**
+ * srcPubkeyから決定的な通知IDを生成する。
+ * JS側(App.vue sendMessageNotification)も同じアルゴリズム(Javaの文字列hashCode相当)で
+ * 同じpubkeyから同じIDを計算するため、後からJS側が「表示名つきの通知」を発行した際に
+ * 同じ通知として上書きされ、二重通知にならずに済む。
+ */
+private fun notificationIdFor(pubkey: String): Int {
+    var h = 0
+    for (c in pubkey) h = 31 * h + c.code
+    return h and 0x7fffffff
+}
+
 @SuppressLint("MissingPermission")
 class BleMeshService(private val context: Context) {
 
+    companion object {
+        // プロセスが生きていて既にBLEメッシュが動いている間は、BleWakeReceiverが
+        // 同じスキャン結果を重複して受け取ってもアプリを前面に起こさないようにする
+        // ためのフラグ。プロセスが完全終了すればこの値は自動的にfalseへ戻る
+        // (companion objectはプロセスと寿命を共にするstaticなので、再起動すれば
+        // 初期値に戻る)。
+        @Volatile
+        var isActive: Boolean = false
+            private set
+    }
+
+    /**
+     * BLEで受信したチャットメッセージを即座にネイティブ通知として表示する。
+     *
+     * 背景: 通知の実体(LocalNotifications.schedule)は現状App.vue側のJSで呼ばれているが、
+     * 画面消灯・アプリ未起動が続きAndroidにプロセスを凍結された場合、WebView側のJSは
+     * ネイティブのGATT受信イベントを受け取ってもすぐには実行されないことがある。
+     * このメソッドはGATT受信直後・JSを一切介さずにAndroidのNotificationManagerを直接叩くため、
+     * WebViewの生死に関わらずメッセージ受信を必ずユーザーに知らせられる。
+     * 表示名までは(JS側のcontacts storeにネイティブから安全にアクセスする手段がないため)
+     * 解決できないので簡素な内容にとどめ、JSが後から動けば表示名つきの通知に更新される。
+     */
+    private fun notifyNewMessageNative(msg: MeshMessage) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    Log.w(TAG, "notifyNewMessageNative: POST_NOTIFICATIONS not granted, skip")
+                    return
+                }
+            }
+
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                nm.getNotificationChannel(MESSAGE_CHANNEL_ID) == null
+            ) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        MESSAGE_CHANNEL_ID, "メッセージ", NotificationManager.IMPORTANCE_HIGH
+                    )
+                )
+            }
+
+            val launchIntent = context.packageManager
+                .getLaunchIntentForPackage(context.packageName)
+                ?.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+            val pendingIntent = PendingIntent.getActivity(
+                context, 0, launchIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            val notification = NotificationCompat.Builder(context, MESSAGE_CHANNEL_ID)
+                .setContentTitle("ImmuneChat")
+                .setContentText("新着メッセージがあります")
+                .setSmallIcon(R.drawable.ic_stat_immunechat)
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+
+            NotificationManagerCompat.from(context).notify(notificationIdFor(msg.srcPubkey), notification)
+            Log.d(TAG, "notifyNewMessageNative: posted for srcPubkey=${msg.srcPubkey.take(16)}")
+        } catch (e: Exception) {
+            // 通知表示に失敗してもBLE受信処理自体は継続させる
+            Log.w(TAG, "notifyNewMessageNative failed: ${e.message}")
+        }
+    }
+
     private var myPubkey = ""
+    private var backgroundScanPendingIntent: PendingIntent? = null
     private var myHandle = ""
     private var myDisplayName = ""
     private var maxHops = 3
@@ -92,12 +191,18 @@ class BleMeshService(private val context: Context) {
         startAdvertising()
         startScanning()
         scheduleAnnounce()
+        isActive = true
         return true
     }
 
     fun stop() {
+        isActive = false
         announceRunnable?.let { mainHandler.removeCallbacks(it) }
         bleScanner.stopScan(scanCallback)
+        backgroundScanPendingIntent?.let {
+            try { bleScanner.stopScan(it) } catch (e: Exception) { Log.w(TAG, "stopScan(pendingIntent) failed: ${e.message}") }
+        }
+        backgroundScanPendingIntent = null
         bleAdvertiser.stopAdvertising(advertiseCallback)
         connectedClients.values.forEach { it.disconnect(); it.close() }
         connectedClients.clear()
@@ -132,7 +237,8 @@ class BleMeshService(private val context: Context) {
 
         val messageChar = BluetoothGattCharacteristic(
             BleUuids.CHAR_MESSAGE,
-            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or
+                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
             BluetoothGattCharacteristic.PERMISSION_WRITE
         )
 
@@ -225,6 +331,19 @@ class BleMeshService(private val context: Context) {
             // MTU交渉完了後にサービス探索を開始
             Log.d(TAG, "MTU changed to $mtu for ${gatt.device.address}")
             gatt.discoverServices()
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
+        ) {
+            // WRITE_TYPE_DEFAULTでは、ここで初めて相手側ATTスタックからの
+            // 応答結果が分かる(ローカルのwriteCharacteristic()の戻り値は
+            // 「送信キューに受理されたか」でしかなく、相手に届いたかは別)。
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.d(TAG, "onCharacteristicWrite: ACKed by ${gatt.device.address}")
+            } else {
+                Log.w(TAG, "onCharacteristicWrite: FAILED status=$status device=${gatt.device.address}")
+            }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -406,6 +525,22 @@ class BleMeshService(private val context: Context) {
 
         bleScanner.startScan(listOf(filter), settings, scanCallback)
         Log.d(TAG, "Scanning started")
+
+        // ★ プロセスが完全終了しても近くのピアに気づけるよう、OSに直接登録される
+        // PendingIntentベースのスキャンも並行して開始する(BleWakeReceiver参照)。
+        // 通常時はScanCallback側が先に結果を拾うので、これは「保険」として動く。
+        try {
+            val bgIntent = Intent(context, BleWakeReceiver::class.java)
+            val pi = PendingIntent.getBroadcast(
+                context, 0, bgIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            bleScanner.startScan(listOf(filter), settings, pi)
+            backgroundScanPendingIntent = pi
+            Log.d(TAG, "Background (PendingIntent) scanning registered")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register background scan: ${e.message}")
+        }
     }
 
     // ============================================================
@@ -460,6 +595,9 @@ class BleMeshService(private val context: Context) {
                     // MESSAGE受信時にACKを返送
                     if (msg.type == MeshMessageType.MESSAGE && myPubkey.isNotEmpty()) {
                         sendAck(msg, fromAddress)
+                        // WebViewが凍結されていてJS側のonMessageReceivedが実行されない場合に備え、
+                        // ネイティブ側からも即座に通知を出す(WD_INVITEはチャットメッセージではないため対象外)
+                        notifyNewMessageNative(msg)
                     }
                 } else {
                     relayIfNeeded(msg, fromAddress)
@@ -480,11 +618,31 @@ class BleMeshService(private val context: Context) {
             dstPubkey = originalMsg.srcPubkey,
             payload   = originalMsg.msgId   // 元msgIdをpayloadとして返す
         )
-        val gatt = connectedClients[fromAddress] ?: return
-        Handler(Looper.getMainLooper()).postDelayed({
-            writeRawToGatt(gatt, ack.toBytes())
-            Log.d(TAG, "ACK sent for msgId=${originalMsg.msgId}")
-        }, 50L)
+        val gatt = connectedClients[fromAddress] ?: run {
+            Log.w(TAG, "sendAck: no connectedClients entry for $fromAddress, cannot ACK msgId=${originalMsg.msgId}")
+            return
+        }
+        val handler = Handler(Looper.getMainLooper())
+        // ★ 修正: 以前は書き込みの戻り値を見ずに「ACK sent」と無条件でログしていたため、
+        // 実際には書き込みに失敗していても気づけなかった。これがおそらく、相手には届いて
+        // いるのに送信者側がずっと「送信中...」のまま変わらない(=ACKが返ってきていない)
+        // 不具合の一因。失敗時は少しリトライする。
+        // Thread.sleepでブロッキングリトライすると(mainLooper上で実行されるため)UIスレッドを
+        // 詰まらせてしまうので、postDelayedの再帰呼び出しで非ブロッキングにリトライする。
+        fun attemptSend(attempt: Int) {
+            handler.postDelayed({
+                val ok = writeRawToGatt(gatt, ack.toBytes())
+                if (ok) {
+                    Log.d(TAG, "ACK sent for msgId=${originalMsg.msgId} (attempt $attempt)")
+                } else if (attempt < 3) {
+                    Log.w(TAG, "ACK write failed for msgId=${originalMsg.msgId}, retry $attempt/3")
+                    attemptSend(attempt + 1)
+                } else {
+                    Log.w(TAG, "ACK send FAILED after $attempt attempts for msgId=${originalMsg.msgId}")
+                }
+            }, if (attempt == 1) 50L else 120L * attempt)
+        }
+        attemptSend(1)
     }
 
     private fun handleAnnounce(msg: MeshMessage, fromAddress: String, rssi: Int) {
@@ -543,15 +701,19 @@ class BleMeshService(private val context: Context) {
             Log.e(TAG, "writeRawToGatt: data too large (${data.size} bytes), bug?")
             return false
         }
+        // ★ 修正: WRITE_TYPE_NO_RESPONSEはローカルのBLEスタックが送信キューに
+        // 受理しただけで相手への到達を確認しない。端末・状況次第でキューが
+        // 詰まると相手に届かないまま黙って成功扱いになることがあるため、
+        // ATTレベルで相手からの応答を要求するWRITE_TYPE_DEFAULTに変更する。
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 gatt.writeCharacteristic(char, data,
-                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
                         BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 char.value = data
-                char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 @Suppress("DEPRECATION")
                 gatt.writeCharacteristic(char)
             }
@@ -585,8 +747,17 @@ class BleMeshService(private val context: Context) {
             )
             val pktBytes = pkt.toBytes()
             Log.d(TAG, "  chunk[$idx/$total] = ${pktBytes.size} bytes")
-            if (!writeRawToGatt(gatt, pktBytes)) {
-                Log.e(TAG, "writeMessageToGatt: chunk $idx send failed")
+            // WRITE_TYPE_DEFAULTは前の書き込みのATT応答が返るまで次の書き込みを
+            // 受け付けないことがあるため、一定間隔を空けても失敗した場合は
+            // 短い待機を挟んで数回リトライする(固定のThread.sleepだけに頼らない)。
+            var ok = false
+            for (attempt in 1..3) {
+                if (writeRawToGatt(gatt, pktBytes)) { ok = true; break }
+                Log.w(TAG, "  chunk[$idx/$total] write busy/failed, retry $attempt/3")
+                Thread.sleep(150L * attempt)
+            }
+            if (!ok) {
+                Log.e(TAG, "writeMessageToGatt: chunk $idx send failed after retries")
                 return false
             }
             // 連続書き込みの間にわずかなウェイトを入れてGATTキューを詰まらせない

@@ -293,7 +293,7 @@ async function onMessageNotifChange() {
 }
 
 function editRelays() {
-  // TODO: リレー編集画面
+  router.push('/settings/relays')
 }
 
 /** 近くの同一アカウント端末に今すぐ同期 */

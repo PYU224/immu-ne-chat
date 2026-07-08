@@ -1,14 +1,27 @@
 /**
  * nostrService.ts
+ *
+ * DM層はNIP-17 (kind:14 rumor → kind:13 seal → kind:1059 gift wrap) を使用。
+ *
+ * 2026-07-07: NIP-04 (kind:4) から移行。
+ *   NIP-04はevent.pubkey(=送信者本人の鍵)と 'p' タグ(=受信者本人の鍵)が
+ *   平文でリレーに乗るため、リレー運営者は暗号文を一切復号せずに
+ *   「いつ誰から誰へ送ったか」を丸ごと把握できてしまっていた。
+ *
+ *   NIP-17ではgift wrap(kind:1059)の署名鍵をメッセージ毎に使い捨て生成することで
+ *   送信者の身元をリレーから隠し、seal/wrapのcreated_atを最大48時間ランダムにずらす
+ *   ことで送信時刻の相関も崩す。受信者のpubkeyは仕様上 'p' タグに平文で残るため、
+ *   これは別途「会話ごとの受信用ローテーション鍵」で対応する(次のステップ)。
  */
 import {
   generateSecretKey, getPublicKey, finalizeEvent, verifyEvent,
-  nip04, SimplePool,
+  SimplePool,
   type Filter, type Event, type UnsignedEvent,
 } from 'nostr-tools'
 import ngeohash from 'ngeohash'
 import type { Account, PeerProfile } from '@/types'
 import { debugLogger } from './debugLogger'
+import { encryptNip44, decryptNip44, generateKeyPair } from './crypto'
 
 export const CONNECT_REQUEST_TYPE = 'immunechat_connect_request'
 export const CONNECT_ACCEPT_TYPE  = 'immunechat_connect_accept'
@@ -19,6 +32,12 @@ export interface ConnectRequestPayload {
   displayName: string
   handle: string
   avatarUri?: string
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const arr = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < hex.length; i += 2) arr[i / 2] = parseInt(hex.slice(i, i + 2), 16)
+  return arr
 }
 
 // NIP-50検索対応リレー（優先）
@@ -83,6 +102,11 @@ function eventToProfile(event: Event): PeerProfile {
   }
 }
 
+// NIP-17: seal/wrapのcreated_atを最大48時間ランダムにずらす（タイミング相関対策）
+function jitteredTimestamp(): number {
+  return Math.floor(Date.now() / 1000 - Math.random() * 172800)
+}
+
 export class NostrService {
   private pool: SimplePool
   private relays: string[]
@@ -101,11 +125,12 @@ export class NostrService {
 
   private get privateKeyBytes(): Uint8Array {
     if (!this.account) throw new Error('No account set')
-    return Uint8Array.from(Buffer.from(this.account.privateKey, 'hex'))
+    return hexToBytes(this.account.privateKey)
   }
 
   /**
    * プロフィールをNostrリレーに公開
+   * kind:0は仕様上も発見用途の公開データなのでNIP-17でラップしない
    * ★ 全リレーに並列発行し、geohashタグも付与して検索・発見しやすくする
    */
   async publishProfile(lat?: number, lng?: number): Promise<void> {
@@ -127,7 +152,6 @@ export class NostrService {
       pubkey: this.account.publicKey,
     }
     const signed = finalizeEvent(event, this.privateKeyBytes)
-    // 全リレー（NIP-50含む）に発行して検索インデックスに載せる
     const allRelays = [...new Set([...this.relays, ...NIP50_RELAYS])]
     debugLogger.info('NOSTR', 'publishProfile()', `handle=${this.account.handle} lat=${lat?.toFixed(4)} to ${allRelays.length} relays`)
     try {
@@ -136,30 +160,58 @@ export class NostrService {
     } catch(e: any) { debugLogger.error('NOSTR', 'publishProfile failed', e?.message) }
   }
 
+  /**
+   * NIP-17 gift wrap でDMを送信する
+   * rumor(kind:14, 平文, 未署名) → seal(kind:13, 本鍵で署名しNIP-44暗号化)
+   *   → wrap(kind:1059, 使い捨て鍵で署名しNIP-44で再暗号化)
+   */
   async sendEncryptedDM(recipientPublicKey: string, plaintext: string): Promise<Event> {
     if (!this.account) throw new Error('No account set')
     if (!recipientPublicKey || recipientPublicKey.length !== 64)
       throw new Error(`invalid recipientPublicKey: "${recipientPublicKey?.slice(0,20)}"`)
-    const privBytes = this.privateKeyBytes
-    debugLogger.info('NOSTR', `sendEncryptedDM → ${recipientPublicKey.slice(0,16)}`,
-      `privLen=${privBytes.length} relays=${this.relays.length}`)
-    const ciphertext = await nip04.encrypt(privBytes, recipientPublicKey, plaintext)
-    const event: UnsignedEvent = {
-      kind: 4, created_at: Math.floor(Date.now() / 1000),
-      tags: [['p', recipientPublicKey]], content: ciphertext, pubkey: this.account.publicKey,
+
+    const senderPrivHex = this.account.privateKey
+    const senderPubkey = this.account.publicKey
+    debugLogger.info('NOSTR', `sendEncryptedDM(NIP-17) → ${recipientPublicKey.slice(0,16)}`,
+      `relays=${this.relays.length}`)
+
+    // 1. rumor: 実際のメッセージ本体。平文のまま・署名なし（seal/wrapの暗号化で保護される）
+    const rumor: UnsignedEvent = {
+      kind: 14,
+      created_at: Math.floor(Date.now() / 1000), // 表示順のため実時刻を保持
+      tags: [['p', recipientPublicKey]],
+      content: plaintext,
+      pubkey: senderPubkey,
     }
-    const signed = finalizeEvent(event, this.privateKeyBytes)
-    // ACK確認: 少なくとも1リレーがOKを返すまで待つ（最大5秒）
-    // すべてのリレー(設定 + フォールバック)に送信
+
+    // 2. seal: rumorをNIP-44で暗号化し、送信者の本鍵で署名する
+    const sealContent = encryptNip44(JSON.stringify(rumor), senderPrivHex, recipientPublicKey)
+    const seal = finalizeEvent(
+      { kind: 13, created_at: jitteredTimestamp(), tags: [], content: sealContent },
+      hexToBytes(senderPrivHex)
+    )
+
+    // 3. gift wrap: sealをNIP-44で再暗号化し、使い捨て鍵で署名する（送信者の身元を隠す）
+    const wrapKey = generateKeyPair()
+    const wrapContent = encryptNip44(JSON.stringify(seal), wrapKey.privateKey, recipientPublicKey)
+    const wrap = finalizeEvent(
+      { kind: 1059, created_at: jitteredTimestamp(), tags: [['p', recipientPublicKey]], content: wrapContent },
+      hexToBytes(wrapKey.privateKey)
+    )
+
+    // ACK確認: 少なくとも1リレーがOKを返すまで待つ（最大8秒）。すべてのリレー(設定 + フォールバック)に送信
     const allSendRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
-    const pubResults = this.pool.publish(allSendRelays, signed)
-    // ACK確認: エラーメッセージを弾いて正常URLのみ成功とみなす（最大8秒）
+    const pubResults = this.pool.publish(allSendRelays, wrap)
     let ackOk = false
     const ackPromise = Promise.any(
       pubResults.map((p: Promise<string>) =>
         p.then((result: string) => {
           const isError = !result || result.includes('failure') || result.includes('error') || result.includes('timeout')
-          debugLogger.success('NOSTR', `relay response: ${result || '(empty)'}`)
+          if (isError) {
+            debugLogger.warn('NOSTR', `relay response: ${result || '(empty)'}`)
+          } else {
+            debugLogger.success('NOSTR', `relay response: ${result}`)
+          }
           if (isError) throw new Error(result)
           return result
         })
@@ -167,8 +219,15 @@ export class NostrService {
     ).then(url => { ackOk = true; debugLogger.success('NOSTR', `relay ACK OK: ${url}`); return url })
      .catch(() => { debugLogger.warn('NOSTR', 'all relays failed or timed out'); return null })
     await Promise.race([ackPromise, new Promise(res => setTimeout(res, 8000))])
-    if (!ackOk) debugLogger.warn('NOSTR', 'no valid relay ACK — message may not be delivered')
-    return signed
+    if (!ackOk) {
+      // ★ 修正: 以前はここで警告ログを出すだけで正常終了(return wrap)していたため、
+      // どのリレーにも届かなかった場合でも呼び出し元(flushPendingQueue等)からは
+      // 「送信成功」にしか見えず、実際には届いていないメッセージが「送信済み」に
+      // なってしまっていた。ACKが一件も取れなかった場合は例外を投げて失敗を伝える。
+      debugLogger.warn('NOSTR', 'no valid relay ACK — message may not be delivered')
+      throw new Error('No relay acknowledged the message within timeout')
+    }
+    return wrap
   }
 
   async sendConnectionRequest(recipientPublicKey: string): Promise<void> {
@@ -187,29 +246,54 @@ export class NostrService {
     await this.sendEncryptedDM(recipientPublicKey, JSON.stringify(payload))
   }
 
+  /**
+   * NIP-17 gift wrap の受信・復号
+   * wrap(使い捨て鍵で復号) → seal(署名検証 必須) → rumor(実送信者・実時刻)
+   */
   subscribeDMs(since: number, onMessage: (event: Event, plaintext: string) => void) {
     if (!this.account) return
     const allSubRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
-    debugLogger.info('NOSTR', `subscribeDMs: listening on ${allSubRelays.length} relays`, `pubkey=${this.account.publicKey.slice(0,16)}`)
-    const filter: Filter = { kinds: [4], '#p': [this.account.publicKey], since }
+    debugLogger.info('NOSTR', `subscribeDMs(NIP-17): listening on ${allSubRelays.length} relays`, `pubkey=${this.account.publicKey.slice(0,16)}`)
+    const myPrivHex = this.account.privateKey
+    const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
     const sub = this.pool.subscribeMany(allSubRelays, [filter] as any, {
-      onevent: async (event) => {
-        if (!verifyEvent(event)) return
+      onevent: async (wrap) => {
         try {
-          const plaintext = await nip04.decrypt(this.privateKeyBytes, event.pubkey, event.content)
+          // 1. wrap復号: wrap.pubkeyは使い捨て鍵なので中身(seal)を取り出すためだけに使う
+          const sealJson = decryptNip44(wrap.content, myPrivHex, wrap.pubkey)
+          const seal = JSON.parse(sealJson) as Event
+          // seal自体の署名を必ず検証する。ここを飛ばすと「本物の送信者を名乗るだけの偽装」を
+          // そのまま信じてしまう（wrapの署名は使い捨て鍵のものなので送信者の証明にならない）
+          if (seal.kind !== 13 || !verifyEvent(seal)) {
+            debugLogger.warn('NOSTR', 'seal verification failed — discarding')
+            return
+          }
+          // 2. seal復号: seal.pubkeyが本物の送信者
+          const rumorJson = decryptNip44(seal.content, myPrivHex, seal.pubkey)
+          const rumor = JSON.parse(rumorJson) as UnsignedEvent
+          if (rumor.kind !== 14) return
+          const plaintext = rumor.content
+
           try {
             const parsed = JSON.parse(plaintext)
             if (parsed.type === CONNECT_REQUEST_TYPE) {
-              this.onConnectRequest?.(event.pubkey, parsed as ConnectRequestPayload)
+              this.onConnectRequest?.(rumor.pubkey, parsed as ConnectRequestPayload)
               return
             }
             if (parsed.type === CONNECT_ACCEPT_TYPE || parsed.type === CONNECT_REJECT_TYPE) {
-              this.onConnectResponse?.(event.pubkey, parsed.type === CONNECT_ACCEPT_TYPE)
+              this.onConnectResponse?.(rumor.pubkey, parsed.type === CONNECT_ACCEPT_TYPE)
               return
             }
           } catch { /* 通常DM */ }
-          onMessage(event, plaintext)
-        } catch { /* 復号失敗 */ }
+
+          // 呼び出し元(App.vue等)には実送信者・実時刻を持つ論理イベントを渡す
+          // (wrap自体のpubkey/created_atは使い捨て鍵・ジッター済み時刻なので会話の紐付けに使えない)
+          const logicalEvent: Event = { ...wrap, pubkey: rumor.pubkey, created_at: rumor.created_at }
+          onMessage(logicalEvent, plaintext)
+        } catch (e: any) {
+          // 自分宛てでないgift wrap、または復号失敗
+          debugLogger.warn('NOSTR', 'gift wrap decode skipped', e?.message)
+        }
       },
     })
     return sub
@@ -230,7 +314,6 @@ export class NostrService {
   }
 
   async broadcastLocation(lat: number, lng: number): Promise<void> {
-    // broadcastLocationはpublishProfileに統合
     await this.publishProfile(lat, lng)
   }
 
@@ -252,7 +335,6 @@ export class NostrService {
   }
 
   async lookupByHandle(handle: string): Promise<PeerProfile | null> {
-    // 全検索リレー（NIP50 + 通常リレー）に問い合わせ
     const allRelays = [...new Set([...NIP50_RELAYS, ...this.relays])]
     return new Promise((resolve) => {
       let resolved = false
@@ -264,7 +346,6 @@ export class NostrService {
             if (resolved) return
             try {
               const metadata = JSON.parse(event.content)
-              // name または display_name がハンドルと一致すれば採用
               const eventHandle = (metadata.name ?? metadata.username ?? '').toLowerCase()
               const displayName = (metadata.display_name ?? metadata.displayName ?? '').toLowerCase()
               if (eventHandle === handle.toLowerCase() || displayName.includes(handle.toLowerCase())) {
@@ -283,8 +364,7 @@ export class NostrService {
 
   /**
    * ユーザー検索
-   * ★ 修正: NIP-50検索 + 公開鍵直接検索のみに絞る
-   *    (全kind:0取得のフォールバックは廃止 — リレーが返してくれないため無意味)
+   * NIP-50検索 + 公開鍵直接検索のみに絞る
    */
   async searchUsers(query: string, onFound: (profile: PeerProfile) => void): Promise<() => void> {
     const trimmed = query.trim().replace(/^@/, '')
@@ -292,21 +372,18 @@ export class NostrService {
 
     const subs: { close: () => void }[] = []
 
-    // ① 公開鍵直接検索（64文字hex）
     if (/^[0-9a-f]{64}$/i.test(trimmed)) {
       const profile = await this.fetchProfile(trimmed)
       if (profile) onFound(profile)
       return () => {}
     }
 
-    // ② @ハンドル指定の場合は直接ルックアップも実行
     if (/^[a-zA-Z0-9_]{1,30}$/.test(trimmed)) {
       this.lookupByHandle(trimmed).then(profile => {
         if (profile) { debugLogger.success('NOSTR', `handle lookup found: ${profile.displayName}`); onFound(profile) }
       }).catch(() => {})
     }
 
-    // ③ NIP-50全文検索（relay.nostr.band等 — 実用的な唯一の手段）
     const nip50Sub = this.pool.subscribeMany(
       NIP50_RELAYS,
       [{ kinds: [0], search: trimmed, limit: 30 }] as any,
@@ -320,7 +397,6 @@ export class NostrService {
     )
     subs.push(nip50Sub)
 
-    // ③ 自分のリレーにも同じ検索（NIP-50対応していれば返ってくる）
     const localSub = this.pool.subscribeMany(
       this.relays,
       [{ kinds: [0], search: trimmed, limit: 20 }] as any,

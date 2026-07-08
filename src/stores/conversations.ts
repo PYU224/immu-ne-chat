@@ -165,8 +165,14 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (list.some(m => m.id === message.id)) {
       return false // 既存メッセージはスキップ
     }
-    list.push(message)
-    messages.value.set(conversationId, list)
+    // 既存配列をmutateするのではなく新しい配列を作ってsetする。
+    // Vueのreactive Mapは.set()で確実にトリガーされるが、配列を使い回すと
+    // 「配列の中身は変わったがMapのキー自体は同じオブジェクト参照のまま」になり、
+    // 実装や環境によっては変更検知が遅延・欠落する余地がある。
+    // 新規配列への差し替えにしておけば、これに依存するcomputed/watch
+    // （チャット画面の新着メッセージ自動スクロールなど）が確実に再評価される。
+    const nextList = [...list, message]
+    messages.value.set(conversationId, nextList)
 
     // 会話のlastMessageとupdatedAtを更新
     const conv = conversations.value.get(conversationId)
@@ -180,7 +186,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       }
     }
 
-    await _saveMessages(conversationId, list)
+    await _saveMessages(conversationId, nextList)
     await _saveConversations()
     return true // 新規追加
   }
@@ -490,6 +496,66 @@ export const useConversationsStore = defineStore('conversations', () => {
     _pendingRetentionMs = ms
   }
 
+  /**
+   * 送信に失敗したメッセージを「保留」として記録する。
+   *
+   * 重要: 以前はこの関数自体が存在せず、pendingQueueは読み出し(flushPendingQueue)と
+   * トリム処理はあるのに、追加する処理がどこにも無かった。そのため「未送信メッセージの
+   * 保留時間」設定を何に設定しても、保留すべきメッセージが一件もqueueに入らず、
+   * 再接続時のflushPendingQueueは常に空振りしていた。
+   */
+  /**
+   * 送信がトランスポート層に正常に受理されたことを記録する。
+   * 「sending(送信中...)」→「sent(送信済み)」への遷移。
+   * 以前はこの遷移がどこにも実装されておらず、通常送信したメッセージは
+   * ACKが届いて直接delivered化されない限りずっと「送信中...」の表示のままだった。
+   * ACKが届けばhandleAck()がさらに「delivered(受信済み)」へ進める。
+   */
+  async function markSent(messageId: string, peerPublicKey: string) {
+    const conv = getOrCreateConversation(peerPublicKey)
+    const msgs = messages.value.get(conv.id) ?? []
+    const msg = msgs.find(m => m.id === messageId)
+    if (!msg || (msg.status !== 'sending' && msg.status !== 'pending')) return
+    msg.status = 'sent'
+    await _saveMessages(conv.id, msgs)
+    if (pendingQueue.value.some(m => m.id === messageId)) {
+      pendingQueue.value = pendingQueue.value.filter(m => m.id !== messageId)
+      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
+    }
+  }
+
+  async function markSendFailed(messageId: string, peerPublicKey: string) {
+    const conv = getOrCreateConversation(peerPublicKey)
+    const msgs = messages.value.get(conv.id) ?? []
+    const msg = msgs.find(m => m.id === messageId)
+    if (!msg) return
+
+    if (_pendingRetentionMs <= 0) {
+      // 「なし（保留しない)」設定: 保留せず失敗のまま
+      msg.status = 'failed' as any
+      await _saveMessages(conv.id, msgs)
+      debugLogger.warn('APP', `markSendFailed: retention=0, giving up on ${messageId.slice(0,16)}`)
+      return
+    }
+
+    msg.status = 'pending'
+    await _saveMessages(conv.id, msgs)
+
+    const now = Date.now()
+    if (!pendingQueue.value.some(m => m.id === messageId)) {
+      pendingQueue.value = [...pendingQueue.value, {
+        id: messageId,
+        peerPublicKey,
+        content: msg.content,
+        attachments: msg.attachments ?? [],
+        createdAt: now,
+        expiresAt: now + _pendingRetentionMs,
+      }]
+      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
+    }
+    debugLogger.warn('APP', `markSendFailed: queued ${messageId.slice(0,16)} for retry`, `retentionMs=${_pendingRetentionMs}`)
+  }
+
   async function flushPendingQueue(targetPubkey?: string) {
     const now = Date.now()
     const toSend = pendingQueue.value.filter(m =>
@@ -741,6 +807,8 @@ export const useConversationsStore = defineStore('conversations', () => {
     markAsRead,
     getMessages,
     sendMessage,
+    markSent,
+    markSendFailed,
     flushPendingQueue,
     setPendingRetention,
     handleAck,

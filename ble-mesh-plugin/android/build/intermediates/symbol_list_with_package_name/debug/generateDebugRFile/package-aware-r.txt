@@ -1,1 +1,2 @@
 chat.immunechat.blemesh
+drawable ic_stat_immunechat

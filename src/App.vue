@@ -226,6 +226,24 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   await conversationsStore.retryAckWaiting(peer.pubkey)
 }
 
+// WiFi Aware用ACK送信ヘルパー。BLEはネイティブ側(BleMeshService.kt sendAck)が
+// 自動でACKを返すが、WiFi Awareには同等のネイティブ機構が無いため、JS側で
+// 同じ役割(受信確認をチャンネルパケット形式で送り返す)を担う。
+async function sendWifiAwareAck(peerId: string, originalMsgId: string) {
+  try {
+    const ackMid = crypto.randomUUID()
+    const ackEnvelope = {
+      _mid: ackMid, _via: 'aware', _src: accountStore.account?.publicKey ?? '',
+      _i: 0, _t: 1,
+      content: JSON.stringify({ type: 'wifiaware_ack', mid: originalMsgId }),
+    }
+    await WifiAware.sendMessage({ peerId, data: JSON.stringify(ackEnvelope), mid: ackMid })
+    debugLogger.debug('WIFI', `wifiaware_ack sent for ${originalMsgId.slice(0,16)}`)
+  } catch (e) {
+    debugLogger.warn('WIFI', `sendWifiAwareAck failed: ${e}`)
+  }
+}
+
 // ── BLE経由チャットメッセージ受信 ──
 async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
   debugLogger.info('APP', `BLE chat message from ${msg.fromPubkey.slice(0,16)}`)
@@ -235,10 +253,16 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
     return
   }
   // ※ wd_invite は bleMessaging.onWdInvite で処理済み。ここには届かない。
-  // 取り消し通知の処理
+  // 取り消し通知 / WiFi Aware ACK の処理
   if (msg.content.startsWith('{')) {
     try {
       const parsed = JSON.parse(msg.content)
+      // WiFi Aware用ACK: BLEはネイティブ側でsendAckするが、WiFi Awareには
+      // 同等のネイティブ機構が無いためJS側で同じ役割を担う
+      if (parsed.type === 'wifiaware_ack' && parsed.mid) {
+        await conversationsStore.handleAck(parsed.mid)
+        return
+      }
       if (parsed.type === 'immunechat_retract' && parsed.msgId) {
         const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
         const msgs = conversationsStore.getMessages(conv.id)
@@ -274,6 +298,10 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   })
   // 重複メッセージ（既存）の場合は通知しない
   if (!isNew) return
+  // WiFi Aware経由の新規メッセージにはこちらからACKを返す(BLEはネイティブ側が自動送信)
+  if (msg.transport === 'wifiaware') {
+    void sendWifiAwareAck(msg.fromPubkey, bleMessageId)
+  }
   // アクティブチャット時: 既読にして通知しない
   if (activeChatPubkey.value === msg.fromPubkey) {
     await conversationsStore.markAsRead(conv.id)
@@ -282,32 +310,51 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   }
 }
 
+// ネイティブ側(BleMeshService.kt notificationIdFor)と全く同じアルゴリズム(Javaの
+// String.hashCode()相当)で通知IDを計算する。こうしておくことで、WebViewが凍結中でも
+// ネイティブ側が先に出す簡易通知と、後からJSが出す表示名つきの通知が「同じ通知」として
+// 扱われ、上書き更新される(二重通知を防ぐ)。
+function javaStringHashCode(str: string): number {
+  let h = 0
+  for (let i = 0; i < str.length; i++) {
+    h = (Math.imul(31, h) + str.charCodeAt(i)) | 0
+  }
+  return h
+}
+function notificationIdFor(pubkey: string): number {
+  return javaStringHashCode(pubkey) & 0x7fffffff
+}
+
 // ── ローカル通知送信 ──
 async function sendMessageNotification(fromPubkey: string, content: string) {
   if (settingsStore.settings.messageNotificationsEnabled === false) return
-  if (activeChatPubkey.value === fromPubkey) return
   // 現在そのユーザーのチャット画面を開いているなら通知しない
   if (activeChatPubkey.value === fromPubkey) return
   try {
     const perm = await LocalNotifications.checkPermissions()
     if (perm.display !== 'granted') {
       const req = await LocalNotifications.requestPermissions()
-      if (req.display !== 'granted') return
+      if (req.display !== 'granted') {
+        debugLogger.warn('APP', 'sendMessageNotification: permission not granted, skip', `from=${fromPubkey.slice(0,16)}`)
+        return
+      }
     }
     const contact = conversationsStore.contacts.get(fromPubkey)
     const name = contact?.displayName ?? fromPubkey.slice(0, 12)
     const preview = content.length > 50 ? content.slice(0, 50) + '…' : content
     await LocalNotifications.schedule({
       notifications: [{
-        id: Math.floor(Math.random() * 100000),
+        id: notificationIdFor(fromPubkey),
         title: name,
         body: preview,
         channelId: 'messages',
         extra: { pubkey: fromPubkey },
       }]
     })
-  } catch (e) {
-    // 通知権限なし・バックグラウンド非対応でも無視
+    debugLogger.success('APP', `sendMessageNotification: scheduled for ${name}`, `id=${notificationIdFor(fromPubkey)}`)
+  } catch (e: any) {
+    // ここで失敗を握りつぶすと「通知が来ない」問題の原因究明ができなくなるため必ずログに残す
+    debugLogger.error('APP', 'sendMessageNotification failed', e?.message ?? String(e))
   }
 }
 
@@ -462,6 +509,19 @@ async function initializeWithAccount(acc: any) {
 
     // ── WiFi Aware 初期化（対応機種のみ） ──
     const myPeerId = acc.publicKey
+
+    // 保留メッセージの保持時間を設定値から適用する。
+    // 以前はWiFi Aware初期化ブロックの中にあり、WiFi Aware非対応機や
+    // 初期化に失敗した場合に設定が一切反映されないバグがあったため、ここに移動して
+    // トランスポートの対応状況に関わらず必ず適用されるようにする。
+    // また、messagePendingHours === null (「無期限」) は仕様上「ずっと保持する」の意味だが、
+    // 以前のコードは誤って 0ms (「保留しない」) に変換してしまっていたため修正した。
+    // Infinityを使うとPreferencesへの保存時にJSON.stringifyでnullになり期限切れ扱いされて
+    // しまうため、JSONに安全な大きな有限値(Number.MAX_SAFE_INTEGER)を「実質無期限」として使う。
+    const pendingH = settingsStore.settings.messagePendingHours
+    const pendingMs = pendingH === null ? Number.MAX_SAFE_INTEGER : (pendingH ?? 24) * 3600000
+    conversationsStore.setPendingRetention(pendingMs)
+
     try {
       const awaResult = await WifiAware.isAvailable()
       if (awaResult.available) {
@@ -473,11 +533,6 @@ async function initializeWithAccount(acc: any) {
         debugLogger.success('WIFI', 'WiFi Aware started: publish + subscribe')
 
         // ピア発見 → BLEと同じhandleBleMessage経路に流す
-        // 保留メッセージの保持時間を設定値から設定
-        const pendingH = settingsStore.settings.messagePendingHours
-        const pendingMs = pendingH === null ? 0 : (pendingH ?? 24) * 3600000
-        conversationsStore.setPendingRetention(pendingMs)
-
         await WifiAware.addListener('peerDiscovered', (data) => {
           const peerId = data.peerId ?? ''
           if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return

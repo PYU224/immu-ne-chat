@@ -227,11 +227,11 @@ export function useTransport() {
   // これにより:
   //   - WiFi Aware対応機 + BLE-only機 混在 → 両方に届く、WiFi Aware対応機への二重送信なし
   //   - WiFi Aware対応機でも不安定でBLE-onlyになった場合 → BLEで届く
-  async function sendMessage(opts: SendOptions): Promise<TransportKind> {
+  async function sendMessage(opts: SendOptions): Promise<TransportKind | null> {
     const mid = opts.mid ?? crypto.randomUUID()
     const cap = _peerCapabilities.get(opts.dstPubkey)
 
-    let sentVia: TransportKind = 'ble'
+    let sentVia: TransportKind | null = null
     let wifiAwareSent = false
 
     // ── Step 1: WiFi Aware 送信 ────────────────────────────

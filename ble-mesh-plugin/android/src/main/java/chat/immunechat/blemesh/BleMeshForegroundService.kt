@@ -80,19 +80,21 @@ class BleMeshForegroundService : Service() {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("ImmuneChat")
-                .setContentText("メッセージ受信を待機中...")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentText("バックグラウンドで実行中")
+                .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
+                .setPriority(Notification.PRIORITY_MIN)
                 .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("ImmuneChat")
-                .setContentText("メッセージ受信を待機中...")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentText("バックグラウンドで実行中")
+                .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
+                .setPriority(Notification.PRIORITY_MIN)
                 .build()
         }
     }

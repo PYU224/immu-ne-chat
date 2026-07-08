@@ -223,7 +223,11 @@ async function shareFile() {
     })
     const result = await Filesystem.getUri({ path: filename, directory: Directory.Cache })
     await Share.share({
-      title: 'ImmuneChat Debug Log',
+      // 保存先アプリ(クラウドストレージ等)によっては、共有元ファイルの実ファイル名ではなく
+      // ここのtitle/subjectを保存名の候補として使うことがある。titleを固定文字列にしていると
+      // どの端末・どの時刻のログをエクスポートしても外部ストレージ上で同じ名前に見えてしまい
+      // 判別できなくなるため、実ファイルと同じ一意なファイル名(拡張子なし)をtitleにも使う。
+      title: filename.replace(/\.json$/, ''),
       text: 'デバッグログ',
       url: result.uri,
       dialogTitle: 'ログを共有',

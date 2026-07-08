@@ -92,6 +92,12 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- プロセス終了後もOSのBLEバックグラウンドスキャンから起動されるレシーバー -->
+        <receiver
+            android:name="chat.immunechat.blemesh.BleWakeReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

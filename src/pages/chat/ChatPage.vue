@@ -390,9 +390,16 @@ async function sendMessage() {
     content: text,
     mid: messageId,
   }).then(usedTransport => {
-    debugLogger.info('APP', `ChatPage: sent via ${usedTransport}`)
+    if (usedTransport) {
+      debugLogger.info('APP', `ChatPage: sent via ${usedTransport}`)
+      conversationsStore.markSent(messageId, peerPubkey.value)
+    } else {
+      debugLogger.warn('APP', 'ChatPage: all transports failed, queuing for retry')
+      conversationsStore.markSendFailed(messageId, peerPubkey.value)
+    }
   }).catch(e => {
     debugLogger.warn('APP', `ChatPage: transport send failed: ${e}`)
+    conversationsStore.markSendFailed(messageId, peerPubkey.value)
   })
 
   // 送信後すぐにOGP取得（watchのタイミング待ちを避ける）
@@ -407,8 +414,20 @@ async function retryMessage(msg: any) {
   await conversationsStore.flushPendingQueue(peerPubkey.value)
   const msgs = conversationsStore.getMessages(conversation.value.id)
   const target = msgs.find((m: any) => m.id === msg.id)
-  if (target && target.status === 'pending') {
-    await conversationsStore.sendMessage(peerPubkey.value, target.content)
+  if (!target || target.status !== 'pending') return
+  // flushPendingQueueで送れなかった場合、同じmessage idのまま再送を試みる
+  // (conversationsStore.sendMessageを再度呼ぶと別IDの新規メッセージが複製されてしまうため使わない)
+  const deviceAddress = bleService.getDeviceAddressByPubkey(peerPubkey.value)
+  const usedTransport = await transport.sendMessage({
+    dstPubkey: peerPubkey.value,
+    deviceAddress: deviceAddress ?? undefined,
+    content: target.content,
+    mid: target.id,
+  }).catch(() => null)
+  if (!usedTransport) {
+    await conversationsStore.markSendFailed(target.id, peerPubkey.value)
+  } else {
+    await conversationsStore.markSent(target.id, peerPubkey.value)
   }
 }
 

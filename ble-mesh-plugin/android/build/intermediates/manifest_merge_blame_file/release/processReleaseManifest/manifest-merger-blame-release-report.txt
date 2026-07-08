@@ -136,7 +136,7 @@
 77-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:54:64-88
 78
 79    <application
-79-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:56:5-81:19
+79-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:56:5-87:19
 80        android:allowBackup="true"
 80-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:57:9-35
 81        android:icon="@mipmap/ic_launcher"
@@ -164,23 +164,33 @@
 93            android:foregroundServiceType="connectedDevice" />
 93-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:70:13-60
 94
-95        <provider
-95-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:72:9-80:20
-96            android:name="androidx.core.content.FileProvider"
-96-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:73:13-62
-97            android:authorities="${applicationId}.fileprovider"
-97-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:74:13-64
-98            android:exported="false"
-98-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:75:13-37
-99            android:grantUriPermissions="true" >
-99-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:76:13-47
-100            <meta-data
-100-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:77:13-79:54
-101                android:name="android.support.FILE_PROVIDER_PATHS"
-101-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:78:17-67
-102                android:resource="@xml/file_paths" />
-102-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:79:17-51
-103        </provider>
-104    </application>
-105
-106</manifest>
+95        <!-- プロセス終了後もOSのBLEバックグラウンドスキャンから起動されるレシーバー -->
+96        <receiver
+96-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:73:9-76:40
+97            android:name="chat.immunechat.blemesh.BleWakeReceiver"
+97-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:74:13-67
+98            android:enabled="true"
+98-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:75:13-35
+99            android:exported="false" />
+99-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:76:13-37
+100
+101        <provider
+101-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:78:9-86:20
+102            android:name="androidx.core.content.FileProvider"
+102-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:79:13-62
+103            android:authorities="${applicationId}.fileprovider"
+103-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:80:13-64
+104            android:exported="false"
+104-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:81:13-37
+105            android:grantUriPermissions="true" >
+105-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:82:13-47
+106            <meta-data
+106-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:83:13-85:54
+107                android:name="android.support.FILE_PROVIDER_PATHS"
+107-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:84:17-67
+108                android:resource="@xml/file_paths" />
+108-->C:\laragon\www\immu-ne-chat\ble-mesh-plugin\android\src\main\AndroidManifest.xml:85:17-51
+109        </provider>
+110    </application>
+111
+112</manifest>
