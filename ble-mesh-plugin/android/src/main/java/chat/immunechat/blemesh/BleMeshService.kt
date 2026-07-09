@@ -116,7 +116,6 @@ class BleMeshService(private val context: Context) {
     }
 
     private var myPubkey = ""
-    private var backgroundScanPendingIntent: PendingIntent? = null
     private var myHandle = ""
     private var myDisplayName = ""
     private var maxHops = 3
@@ -141,6 +140,14 @@ class BleMeshService(private val context: Context) {
     private val CHUNK_DATA_BYTES = 318
 
     var onPeerFound: ((DiscoveredPeer) -> Unit)? = null
+    /** ScanCallback.onScanFailedの可視化用。JS側のデバッグログに出すためのコールバック。 */
+    var onScanFailedCallback: ((errorCode: Int, reason: String) -> Unit)? = null
+    /**
+     * 定期的なスキャン生存確認用。AndroidはonScanFailedすら呼ばずにスキャンを
+     * 黙って止めることがあるため、「スキャンは開始しているはずだが最後に
+     * 結果を受け取ってから何ms経過しているか」を可視化する。
+     */
+    var onScanHeartbeat: ((msSinceLastResult: Long, totalResultsSeen: Int) -> Unit)? = null
     var onPeerLost: ((String, String?) -> Unit)? = null
     var onRssiUpdated: ((String, String?, Int) -> Unit)? = null
     var onMessageReceived: ((MeshMessage, String, Int) -> Unit)? = null
@@ -165,6 +172,20 @@ class BleMeshService(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var announceRunnable: Runnable? = null
+    private var scanHeartbeatRunnable: Runnable? = null
+    private var lastScanResultAt: Long = 0L
+    private var totalScanResultsSeen: Int = 0
+    private val scanHeartbeatIntervalMs = 30_000L
+    // ★ watchdog用: このms以上結果が無ければスキャンが死んでいるとみなして再起動する。
+    // フィルタなし(全BLE機器を対象)にしたので、周囲にImmuneChat以外のBLE機器が
+    // 全く無い極端な環境でない限り、生きているスキャンでこの時間ずっと0件が
+    // 続くことは考えにくい。
+    private val scanStaleThresholdMs = 90_000L
+    private var scanRestartAttempts = 0
+    private var lastScanStartAttemptAt: Long = 0L
+    // Android 9+で「30秒間に5回起動で頻度制限」が入ることがあるため、
+    // 復旧のための再起動自体がその制限を誘発しないよう間隔を空ける
+    private val minScanStartIntervalMs = 5_000L
 
     // ============================================================
     // 初期化・起動・停止
@@ -191,6 +212,9 @@ class BleMeshService(private val context: Context) {
         startAdvertising()
         startScanning()
         scheduleAnnounce()
+        lastScanResultAt = System.currentTimeMillis()
+        totalScanResultsSeen = 0
+        scheduleScanHeartbeat()
         isActive = true
         return true
     }
@@ -198,11 +222,9 @@ class BleMeshService(private val context: Context) {
     fun stop() {
         isActive = false
         announceRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanHeartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
         bleScanner.stopScan(scanCallback)
-        backgroundScanPendingIntent?.let {
-            try { bleScanner.stopScan(it) } catch (e: Exception) { Log.w(TAG, "stopScan(pendingIntent) failed: ${e.message}") }
-        }
-        backgroundScanPendingIntent = null
+        BleWakeReceiver.unregisterBackgroundScan(context)
         bleAdvertiser.stopAdvertising(advertiseCallback)
         connectedClients.values.forEach { it.disconnect(); it.close() }
         connectedClients.clear()
@@ -485,6 +507,9 @@ class BleMeshService(private val context: Context) {
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            lastScanResultAt = System.currentTimeMillis()
+            totalScanResultsSeen++
+
             val device = result.device
             val rssi = result.rssi
 
@@ -509,38 +534,88 @@ class BleMeshService(private val context: Context) {
         }
 
         override fun onScanFailed(errorCode: Int) {
-            Log.e(TAG, "Scan failed: $errorCode")
+            val reason = scanErrorReason(errorCode)
+            Log.e(TAG, "Scan failed: $errorCode ($reason)")
+            onScanFailedCallback?.invoke(errorCode, reason)
+            when (errorCode) {
+                1 -> { /* SCAN_FAILED_ALREADY_STARTED: 実質問題ないので何もしない */ }
+                4 -> { /* SCAN_FAILED_FEATURE_UNSUPPORTED: 再試行しても無駄 */
+                    Log.e(TAG, "Scan unsupported on this device — not retrying")
+                }
+                6 -> { /* SCAN_FAILED_SCANNING_TOO_FREQUENTLY: 30秒の制限窓が明けるまで待つ */
+                    mainHandler.postDelayed({ restartScanning("onScanFailed code=6 (throttled)") }, 30_000L)
+                }
+                else -> { /* 2,3,5等: スタックが不安定な可能性。少し待って再試行 */
+                    mainHandler.postDelayed({ restartScanning("onScanFailed code=$errorCode") }, 5_000L)
+                }
+            }
         }
     }
 
-    private fun startScanning() {
-        val filter = ScanFilter.Builder()
-            .setServiceUuid(ParcelUuid(BleUuids.SERVICE))
-            .build()
+    /** Android公式のBLUETOOTH_LE_SCAN_FAILED_*コードを人が読める説明に変換する */
+    private fun scanErrorReason(code: Int): String = when (code) {
+        1 -> "既に同じ設定でスキャン中(SCAN_FAILED_ALREADY_STARTED)"
+        2 -> "アプリ登録に失敗(SCAN_FAILED_APPLICATION_REGISTRATION_FAILED)"
+        3 -> "Bluetoothスタック内部エラー(SCAN_FAILED_INTERNAL_ERROR)"
+        4 -> "この端末はBLEスキャン機能に非対応(SCAN_FAILED_FEATURE_UNSUPPORTED)"
+        5 -> "ハードウェアリソース不足(SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES)"
+        6 -> "スキャン開始の頻度が高すぎる(SCAN_FAILED_SCANNING_TOO_FREQUENTLY)"
+        else -> "不明なエラーコード=$code"
+    }
 
+    private fun startScanning() {
+        // ★ 修正: あえてサービスUUIDでのフィルタを付けない。
+        // フィルタを付けると「ImmuneChatの相手が近くにいない」場合と
+        // 「スキャン自体が死んでいる」場合の両方でonScanResultが0件になり、
+        // 区別がつかなくなる(前者は近くに誰もいなければ常時起こり得る正常な
+        // 状態なので、これを「スキャンが壊れている」と誤判定してはいけない)。
+        // フィルタなしで全BLE広告を受け取り、ImmuneChat向けの絞り込みは
+        // onScanResult内で今まで通り手動チェックする。周囲にImmuneChat以外の
+        // BLE機器(イヤホン・スマートウォッチ等)がほぼ確実に多少は存在するため、
+        // 「一定時間onScanResultが一件も来ない」を「スキャンが死んでいる」の
+        // 信頼できるサインとして使えるようになる。
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .setReportDelay(0)
             .build()
 
-        bleScanner.startScan(listOf(filter), settings, scanCallback)
-        Log.d(TAG, "Scanning started")
+        // ★ 修正: 以前はここでPendingIntentベースのバックグラウンドスキャンも
+        // 同時に登録していたが、同じフィルタでScanCallbackベースと並行させると
+        // 端末によっては干渉し、通常のpeerFound自体が丸ごと止まってしまう
+        // (BLEでピアが一切見つからなくなる)不具合につながっている可能性が高い。
+        // PendingIntentベースのスキャンは「タスクスワイプで完全終了した時」の
+        // 保険としてのみ意味があるので、BleMeshForegroundService.onTaskRemoved()
+        // からだけ登録するようにし、通常起動時はここで確実に停止しておく
+        // (前回セッションでの登録が残っていた場合の掃除も兼ねる)。
+        BleWakeReceiver.unregisterBackgroundScan(context)
 
-        // ★ プロセスが完全終了しても近くのピアに気づけるよう、OSに直接登録される
-        // PendingIntentベースのスキャンも並行して開始する(BleWakeReceiver参照)。
-        // 通常時はScanCallback側が先に結果を拾うので、これは「保険」として動く。
-        try {
-            val bgIntent = Intent(context, BleWakeReceiver::class.java)
-            val pi = PendingIntent.getBroadcast(
-                context, 0, bgIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            )
-            bleScanner.startScan(listOf(filter), settings, pi)
-            backgroundScanPendingIntent = pi
-            Log.d(TAG, "Background (PendingIntent) scanning registered")
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to register background scan: ${e.message}")
+        bleScanner.startScan(emptyList(), settings, scanCallback)
+        Log.d(TAG, "Scanning started (unfiltered, for reliable liveness detection)")
+    }
+
+    /**
+     * スキャンを強制的に止めて再登録する。「Bluetoothをオフ/オンし直すと直る」という
+     * 定番の民間療法と同じ発想で、スタックの不正状態をクリアする狙い。
+     * bitchatのwatchdog実装を参考にしている。
+     */
+    private fun restartScanning(reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastScanStartAttemptAt < minScanStartIntervalMs) {
+            Log.d(TAG, "restartScanning: rate limited (reason=$reason), skipping")
+            return
         }
+        lastScanStartAttemptAt = now
+        scanRestartAttempts++
+        Log.w(TAG, "restartScanning: forcing scan restart (reason=$reason, attempt=$scanRestartAttempts)")
+        try {
+            bleScanner.stopScan(scanCallback)
+        } catch (e: Exception) {
+            Log.d(TAG, "restartScanning: stopScan threw (ignoring): ${e.message}")
+        }
+        startScanning()
+        // 再起動した直後を基準にしないと、直後の次回ハートビートでまた
+        // 「古い」と判定されて無限リトライしてしまう
+        lastScanResultAt = System.currentTimeMillis()
     }
 
     // ============================================================
@@ -556,6 +631,30 @@ class BleMeshService(private val context: Context) {
             }
         }
         mainHandler.post(runnable)
+    }
+
+    // ============================================================
+    // スキャン生存確認 + watchdog（結果が止まっていたら強制再起動する）
+    // ============================================================
+
+    private fun scheduleScanHeartbeat() {
+        val runnable = object : Runnable {
+            override fun run() {
+                val elapsed = System.currentTimeMillis() - lastScanResultAt
+                Log.d(TAG, "scan heartbeat: ${elapsed}ms since last result, total=$totalScanResultsSeen")
+                onScanHeartbeat?.invoke(elapsed, totalScanResultsSeen)
+
+                if (elapsed > scanStaleThresholdMs) {
+                    restartScanning("heartbeat: ${elapsed}ms stale")
+                } else {
+                    scanRestartAttempts = 0
+                }
+
+                scanHeartbeatRunnable = this
+                mainHandler.postDelayed(this, scanHeartbeatIntervalMs)
+            }
+        }
+        mainHandler.postDelayed(runnable, scanHeartbeatIntervalMs)
     }
 
     private fun sendAnnounce() {
@@ -773,7 +872,25 @@ class BleMeshService(private val context: Context) {
     fun sendToAddress(deviceAddress: String, msg: MeshMessage): Boolean {
         val gatt = connectedClients[deviceAddress] ?: return false
         if (!dedup.isNew(msg.msgId)) return false
-        return writeMessageToGatt(gatt, msg.toBytes())
+        val ok = writeMessageToGatt(gatt, msg.toBytes())
+        if (!ok) {
+            // ★ 修正: 長時間のスリープ等でOSがonConnectionStateChange(DISCONNECTED)を
+            // 遅延・欠落させることがあり、その場合connectedClientsに死んだGATT接続が
+            // 残り続けてしまう。connectToDevice()は既にエントリがあると再接続を
+            // 試みない(containsKeyガード)ため、今まではアプリを再起動するまで
+            // そのピアには一切送れなくなるバグになっていた。
+            // 書き込み失敗を「接続が死んでいるかもしれない」signalとして扱い、
+            // 古い接続を破棄して次に再接続できるようにする。
+            Log.w(TAG, "sendToAddress: write failed, discarding possibly-stale connection to $deviceAddress")
+            connectedClients.remove(deviceAddress)
+            try { gatt.close() } catch (e: Exception) { }
+            try {
+                connectToDevice(bluetoothAdapter.getRemoteDevice(deviceAddress))
+            } catch (e: Exception) {
+                Log.w(TAG, "reconnect attempt after stale connection failed: ${e.message}")
+            }
+        }
+        return ok
     }
 
     fun sendToPubkey(dstPubkey: String, msg: MeshMessage): Boolean {

@@ -213,6 +213,13 @@ const isBleAvailable = computed(() => !!bleService.getDeviceAddressByPubkey(peer
 
 // ── useTransport 統合 ─────────────────────────────────────────────
 const transport = useTransport()
+// WiFi Aware失敗→BLEフォールバックも失敗した場合、今まではログに残るだけで
+// メッセージは「送信済み」表示のまま静かに取り残されていた。ここで正しく
+// pending化してretry対象にする。
+transport.setOnTotalFailure((mid: string, dstPubkey: string) => {
+  debugLogger.warn('APP', `ChatPage: WiFi Aware + BLE fallback both failed, marking pending`, `mid=${mid.slice(0,16)}`)
+  conversationsStore.markSendFailed(mid, dstPubkey)
+})
 const isAwareConnected = computed(() => transport.wifiAwareReady.value && (transport.peerCapabilities.get(peerPubkey.value)?.wifiAware ?? false))
 // モバイル判定: Android/iOS ではEnterで改行、送信ボタンで送信
 const isMobile = Capacitor.getPlatform() !== 'web'

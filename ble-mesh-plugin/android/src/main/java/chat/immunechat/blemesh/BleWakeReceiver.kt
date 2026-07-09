@@ -1,14 +1,19 @@
 package chat.immunechat.blemesh
 
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.ParcelUuid
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import android.util.Log
@@ -25,6 +30,13 @@ import android.util.Log
  * 時点でAndroidがこのレシーバーだけを一時的に起動して呼び出してくれる
  * (これは公開APIであり、特別な権限や契約は不要)。
  *
+ * ★ 重要: この登録(registerBackgroundScan)は必ずBleMeshForegroundService.
+ * onTaskRemoved()からだけ呼ぶこと。通常のBleMeshService.startScanning()と
+ * 同時に(同じフィルタで)動かすと、端末によってはBLEスキャン自体が丸ごと
+ * 干渉して機能しなくなる不具合が実際に確認されている。あくまで「タスクが
+ * スワイプされ、通常のスキャンが今後止まる可能性が高いタイミング」でだけ
+ * 保険として登録する。
+ *
  * 注意: Android 10+はバックグラウンドコンテキストからのActivity起動を
  * 原則ブロックするため(このレシーバーもその「バックグラウンド」に該当する)、
  * ここから直接アプリ画面を強制的に前面に出すことはしない。信頼性が高く
@@ -37,6 +49,45 @@ class BleWakeReceiver : BroadcastReceiver() {
         private const val TAG = "BleWakeReceiver"
         private const val WAKE_CHANNEL_ID = "immunechat_wake"
         private const val WAKE_NOTIFICATION_ID = 1002
+
+        private fun pendingIntentFor(context: Context): PendingIntent {
+            val intent = Intent(context, BleWakeReceiver::class.java)
+            return PendingIntent.getBroadcast(
+                context, 0, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+        }
+
+        /** タスクスワイプ時(onTaskRemoved)からだけ呼ぶこと。通常起動時には呼ばない。 */
+        @SuppressLint("MissingPermission")
+        fun registerBackgroundScan(context: Context) {
+            try {
+                val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                val scanner: BluetoothLeScanner = adapter?.bluetoothLeScanner ?: run {
+                    Log.w(TAG, "registerBackgroundScan: no BluetoothLeScanner available")
+                    return
+                }
+                val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(BleUuids.SERVICE)).build()
+                // 常時は動かさない前提なので消費電力優先の設定でよい
+                val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
+                scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
+                Log.d(TAG, "Background scan registered (task removed)")
+            } catch (e: Exception) {
+                Log.w(TAG, "registerBackgroundScan failed: ${e.message}")
+            }
+        }
+
+        /** アプリが通常起動した際、前回セッションの登録が残っていれば掃除する。 */
+        @SuppressLint("MissingPermission")
+        fun unregisterBackgroundScan(context: Context) {
+            try {
+                val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                val scanner = adapter?.bluetoothLeScanner ?: return
+                scanner.stopScan(pendingIntentFor(context))
+            } catch (e: Exception) {
+                Log.d(TAG, "unregisterBackgroundScan: nothing to clean up (${e.message})")
+            }
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {

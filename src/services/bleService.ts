@@ -145,6 +145,26 @@ export class BleService {
       this.onPeersChanged?.(this._getSorted())
     })
 
+    // ★ 追加: onScanFailedの可視化。今までネイティブ側のLog.eにしか出ておらず、
+    // JS側のデバッグログ書き出しからは一切見えていなかった。
+    ;(BleMesh as any).addListener?.('scanFailed', (event: any) => {
+      debugLogger.error('BLE', `scanFailed code=${event.errorCode}`, event.reason ?? '')
+    })
+
+    // ★ 追加: スキャン生存確認。AndroidはonScanFailedすら呼ばずにスキャンを
+    // 黙って止めることがあるため、「最後に結果を受け取ってから何ms経過したか」を
+    // 定期的に記録する。90秒を超えたらネイティブ側(BleMeshService)が自動的に
+    // スキャンを再起動する(bitchat参考のwatchdog)。ここではその結果をログに
+    // 残すだけ。
+    ;(BleMesh as any).addListener?.('scanHeartbeat', (event: any) => {
+      const sec = Math.round((event.msSinceLastResult ?? 0) / 1000)
+      if (sec > 90) {
+        debugLogger.warn('BLE', `scanHeartbeat: ${sec}s since last scan result`, `total=${event.totalResultsSeen}`)
+      } else {
+        debugLogger.debug('BLE', `scanHeartbeat: ${sec}s since last scan result`, `total=${event.totalResultsSeen}`)
+      }
+    })
+
     await BleMesh.addListener('peerLost', (event) => {
       // pubkeyが解決できている場合のみWARN（ImmuneChat相手）
       // pubkey=noneは他のBLEデバイスの接続切断なのでDEBUGに格下げ

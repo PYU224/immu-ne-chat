@@ -50,6 +50,11 @@ class BleMeshForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
+        // タスクがスワイプされ、プロセスが今後死ぬ可能性が高いタイミング。
+        // ここでだけPendingIntentベースの保険スキャンを登録する
+        // (通常運転中のScanCallbackベースのスキャンと同時に動かすと干渉する
+        // 不具合が確認されているため、常時ではなくこのタイミング限定にしている)。
+        BleWakeReceiver.registerBackgroundScan(applicationContext)
     }
 
     private fun createNotificationChannel() {

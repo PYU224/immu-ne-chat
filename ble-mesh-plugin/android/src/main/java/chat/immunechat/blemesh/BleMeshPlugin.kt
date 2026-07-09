@@ -47,6 +47,20 @@ class BleMeshPlugin : Plugin() {
             notifyListeners("peerFound", evt)
         }
 
+        service.onScanFailedCallback = { errorCode, reason ->
+            val evt = JSObject()
+            evt.put("errorCode", errorCode)
+            evt.put("reason", reason)
+            notifyListeners("scanFailed", evt)
+        }
+
+        service.onScanHeartbeat = { msSinceLastResult, totalResultsSeen ->
+            val evt = JSObject()
+            evt.put("msSinceLastResult", msSinceLastResult)
+            evt.put("totalResultsSeen", totalResultsSeen)
+            notifyListeners("scanHeartbeat", evt)
+        }
+
         service.onPeerLost = { address, pubkey ->
             val evt = JSObject()
             evt.put("deviceAddress", address)

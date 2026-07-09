@@ -152,6 +152,10 @@ export function useTransport() {
   const _pendingWifiAwareMsgs = new Map<string, { content: string; dstPubkey: string }>()
   const messages          = ref<TransportMessage[]>([])
   const lastError         = ref<string | null>(null)
+  // WiFi Aware失敗→BLEフォールバックも失敗した場合に呼ばれるコールバック。
+  // useTransport自体はconversationsStoreに依存させたくないため、実際の
+  // markSendFailed呼び出しは登録側(ChatPage.vue)に任せる。
+  let _onTotalFailure: ((mid: string, dstPubkey: string) => void) | null = null
 
   // useWifiAware インスタンス（チャンク分割・file_meta対応）
   const wifiAware = useWifiAware()
@@ -194,12 +198,17 @@ export function useTransport() {
         ?? bleService.getDeviceAddressByPubkey(dstPubkey)
       if (!fallbackAddr) {
         debugLogger.warn('TRANSPORT', `WiFi Aware fallback: no BLE address for ${dstPubkey.slice(0,16)}`)
+        // ★ 修正: ここで何もしないとメッセージが「送信済み」表示のまま静かに
+        // 消えていた(sendMessage()は最初にsentVia='aware'を同期的に返してしまう
+        // ため、後から届くこの失敗はconversationsStore側に一切伝わっていなかった)。
+        _onTotalFailure?.(mid, dstPubkey)
         return
       }
       // pendingWifiAwareMsgsからcontentを取得して再送
       const entry = _pendingWifiAwareMsgs.get(mid)
       if (!entry) {
         debugLogger.warn('TRANSPORT', `WiFi Aware fallback: content not found for mid=${mid.slice(0,16)}`)
+        _onTotalFailure?.(mid, dstPubkey)
         return
       }
       const { content } = entry
@@ -210,9 +219,11 @@ export function useTransport() {
           _pendingWifiAwareMsgs.delete(mid)
         } else {
           debugLogger.warn('TRANSPORT', `WiFi Aware fallback via BLE also failed → ${dstPubkey.slice(0,16)}`)
+          _onTotalFailure?.(mid, dstPubkey)
         }
       } catch (e) {
         debugLogger.warn('TRANSPORT', `WiFi Aware fallback error: ${e}`)
+        _onTotalFailure?.(mid, dstPubkey)
       }
     })
   }
@@ -393,6 +404,10 @@ export function useTransport() {
     activeTransport.value = 'ble'
   }
 
+  function setOnTotalFailure(cb: (mid: string, dstPubkey: string) => void): void {
+    _onTotalFailure = cb
+  }
+
   // ── 公開API ────────────────────────────────────────────
   return {
     // 状態
@@ -412,5 +427,6 @@ export function useTransport() {
     handleBleMessage,
     handleNostrMessage,
     stopTransport,
+    setOnTotalFailure,
   }
 }
