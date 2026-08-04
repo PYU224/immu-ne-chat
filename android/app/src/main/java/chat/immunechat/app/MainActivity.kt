@@ -9,6 +9,8 @@ class MainActivity : BridgeActivity() {
         // Capacitorプラグインはsuperよりも前に登録する
         registerPlugin(BleMeshPlugin::class.java)
         registerPlugin(WifiAwarePlugin::class.java)
+        registerPlugin(SecureKeyPlugin::class.java)
+        registerPlugin(NativeDbPlugin::class.java)
         super.onCreate(savedInstanceState)
     }
 }

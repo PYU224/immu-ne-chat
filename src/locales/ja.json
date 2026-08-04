@@ -20,7 +20,9 @@
     "message": "メッセージを送る",
     "block": "ブロック",
     "transport_ble": "Bluetooth",
-    "transport_nostr": "インターネット"
+    "transport_nostr": "インターネット",
+    "transport_wifiaware": "WiFi Aware",
+    "transport_aware": "WiFi Aware"
   },
   "conversations": {
     "title": "メッセージ",
@@ -43,7 +45,8 @@
     "transport_nostr": "Nostr経由",
     "transport_ble": "Bluetooth経由",
     "transport_wifidirect": "WiFi Direct経由",
-    "transport_aware": "WiFi Aware経由"
+    "transport_aware": "WiFi Aware経由",
+    "transport_wifiaware": "WiFi Aware経由"
   },
   "profile": {
     "title": "プロフィール",

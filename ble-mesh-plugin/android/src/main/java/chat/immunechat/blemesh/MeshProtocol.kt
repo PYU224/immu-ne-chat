@@ -74,7 +74,8 @@ data class MeshMessage(
             val json = JSONObject(String(bytes, Charsets.UTF_8))
             MeshMessage(
                 msgId = json.getString("msgId"),
-                ttl = json.getInt("ttl"),
+                // 悪意あるパケットの巨大TTL(=無限リレー増幅)を防ぐためクランプ
+                ttl = json.getInt("ttl").coerceIn(0, 8),
                 type = MeshMessageType.from(json.getString("type")),
                 srcPubkey = json.getString("srcPubkey"),
                 dstPubkey = json.optString("dstPubkey").takeIf { it.isNotEmpty() },
@@ -166,19 +167,33 @@ data class ChunkPacket(
 // ============================================================
 class ChunkAssembler(private val timeoutMs: Long = 30_000L) {
 
+    companion object {
+        /** 1メッセージの最大チャンク数 */
+        const val MAX_CHUNKS = 64
+        /** 同時に組み立て中のグループ数上限 */
+        const val MAX_GROUPS = 32
+        /** 組み立て後の最大サイズ(512KB) */
+        const val MAX_ASSEMBLED_BYTES = 512 * 1024
+    }
+
     private data class Group(
         val total: Int,
         val chunks: MutableMap<Int, ByteArray> = mutableMapOf(),
         val createdAt: Long = System.currentTimeMillis()
     ) {
         fun isComplete() = chunks.size == total
-        fun isExpired(now: Long) = now - createdAt > 30_000L
+        fun isExpired(now: Long, timeoutMs: Long) = now - createdAt > timeoutMs
 
-        /** 全チャンクを結合して元のバイト列を返す */
-        fun assemble(): ByteArray {
-            val buf = mutableListOf<Byte>()
-            (0 until total).forEach { i -> buf.addAll(chunks[i]!!.toList()) }
-            return buf.toByteArray()
+        fun currentBytes(): Int = chunks.values.sumOf { it.size }
+
+        /** 全チャンクを結合して元のバイト列を返す(欠損はnull) */
+        fun assemble(): ByteArray? {
+            val out = java.io.ByteArrayOutputStream()
+            for (i in 0 until total) {
+                val c = chunks[i] ?: return null
+                out.write(c)
+            }
+            return out.toByteArray()
         }
     }
 
@@ -186,13 +201,33 @@ class ChunkAssembler(private val timeoutMs: Long = 30_000L) {
 
     /**
      * チャンクを追加する。
-     * @return 全チャンク揃ったら組み立て済みバイト列を返す、まだなら null
+     * 2026-07-18: 検証なしの`chunks[i]!!`は、不正idx(例: total=3でidx=5)を
+     * 送りつけるだけでNPEクラッシュ(リモートDoS)を起こせた。idx/total検証・
+     * グループ数上限・組み立てサイズ上限を追加。
+     * @return 全チャンク揃ったら組み立て済みバイト列、まだ/不正なら null
      */
     @Synchronized
     fun add(pkt: ChunkPacket): ByteArray? {
         evictExpired()
+        // ── 検証 ──
+        if (pkt.chunkTotal < 1 || pkt.chunkTotal > MAX_CHUNKS) return null
+        if (pkt.chunkIdx < 0 || pkt.chunkIdx >= pkt.chunkTotal) return null
+        if (pkt.groupId.isEmpty() || pkt.groupId.length > 64) return null
+
+        val existing = groups[pkt.groupId]
+        if (existing != null && existing.total != pkt.chunkTotal) return null  // total矛盾
+        if (existing == null && groups.size >= MAX_GROUPS) return null        // リソース上限
+
+        val data = try {
+            android.util.Base64.decode(pkt.data, android.util.Base64.NO_WRAP)
+        } catch (e: IllegalArgumentException) { return null }
+
         val group = groups.getOrPut(pkt.groupId) { Group(pkt.chunkTotal) }
-        group.chunks[pkt.chunkIdx] = android.util.Base64.decode(pkt.data, android.util.Base64.NO_WRAP)
+        if (group.currentBytes() + data.size > MAX_ASSEMBLED_BYTES) {
+            groups.remove(pkt.groupId)  // サイズ超過グループは破棄
+            return null
+        }
+        group.chunks[pkt.chunkIdx] = data
         return if (group.isComplete()) {
             val assembled = group.assemble()
             groups.remove(pkt.groupId)
@@ -205,7 +240,7 @@ class ChunkAssembler(private val timeoutMs: Long = 30_000L) {
 
     private fun evictExpired() {
         val now = System.currentTimeMillis()
-        groups.entries.removeAll { it.value.isExpired(now) }
+        groups.entries.removeAll { it.value.isExpired(now, timeoutMs) }
     }
 }
 

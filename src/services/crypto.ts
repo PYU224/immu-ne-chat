@@ -15,11 +15,16 @@ function hexToBytes(hex: string): Uint8Array {
 
 // libsodiumは遅延ロード
 let _sodium: typeof import('libsodium-wrappers') | null = null
-async function getSodium() {
+async function getSodium(): Promise<typeof import('libsodium-wrappers')> {
   if (!_sodium) {
-    const sodium = await import('libsodium-wrappers')
+    // 2026-07-18: libsodium-wrappers の ESM dist は default export のみ
+    // (named export なし)。名前空間を直接使うと環境によって
+    // sodium.ready / randombytes_buf が undefined になるため、
+    // default があればそちらを使う(両形状に対応する防御的interop)。
+    const mod: any = await import('libsodium-wrappers')
+    const sodium = mod?.default ?? mod
     await sodium.ready
-    _sodium = sodium
+    _sodium = sodium as typeof import('libsodium-wrappers')
   }
   return _sodium
 }
@@ -74,6 +79,24 @@ export function decryptNip44(
   const sk = hexToBytes(recipientPrivkey)
   const conversationKey = nip44.v2.utils.getConversationKey(sk, senderPubkey)
   return nip44.v2.decrypt(ciphertext, conversationKey)
+}
+
+/**
+ * WiFi Aware DataPath用のペア固有PSKを導出する(2026-07-18)。
+ * 以前は全端末共通の固定文字列がKotlinにハードコードされていた。
+ * NIP-44会話鍵(ECDH由来・両者で同一)にドメイン分離タグを混ぜてSHA-256し、
+ * 先頭32文字(hex)をWPA3 SAEパスフレーズとして使う(有効長8-63の範囲内)。
+ */
+export async function deriveAwarePsk(myPrivkeyHex: string, peerPubkeyHex: string): Promise<string> {
+  const sk = hexToBytes(myPrivkeyHex)
+  const conversationKey = nip44.v2.utils.getConversationKey(sk, peerPubkeyHex)
+  const tag = new TextEncoder().encode('immunechat-aware-psk-v1')
+  const material = new Uint8Array(conversationKey.length + tag.length)
+  material.set(conversationKey, 0)
+  material.set(tag, conversationKey.length)
+  const digest = await crypto.subtle.digest('SHA-256', material)
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32)
 }
 
 // ============================================================

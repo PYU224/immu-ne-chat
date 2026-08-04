@@ -67,6 +67,18 @@ class BleMeshService(private val context: Context) {
      * 表示名までは(JS側のcontacts storeにネイティブから安全にアクセスする手段がないため)
      * 解決できないので簡素な内容にとどめ、JSが後から動けば表示名つきの通知に更新される。
      */
+    /** BlePayload(Base64 JSON)のtが'msg'(実際のチャットメッセージ)かを判定。
+     * パース不能な場合はfalse(=通知しない)。 */
+    private fun isChatMessagePayload(msg: MeshMessage): Boolean {
+        return try {
+            val json = String(
+                android.util.Base64.decode(msg.payload, android.util.Base64.NO_WRAP),
+                Charsets.UTF_8
+            )
+            org.json.JSONObject(json).optString("t") == "msg"
+        } catch (e: Exception) { false }
+    }
+
     private fun notifyNewMessageNative(msg: MeshMessage) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -148,6 +160,11 @@ class BleMeshService(private val context: Context) {
      * 結果を受け取ってから何ms経過しているか」を可視化する。
      */
     var onScanHeartbeat: ((msSinceLastResult: Long, totalResultsSeen: Int) -> Unit)? = null
+    /** BLE接続チェーン各段階のデバッグイベント(JS側debugLoggerに転送)。
+     * 2026-07-18: 実機ログで「スキャンは生きているのにpeerFoundが一切出ない」
+     * 事象が発生し、connect→announce readのどこで死んでいるかJS側から
+     * 全く見えなかったため追加。 */
+    var onBleDebug: ((stage: String, detail: String) -> Unit)? = null
     var onPeerLost: ((String, String?) -> Unit)? = null
     var onRssiUpdated: ((String, String?, Int) -> Unit)? = null
     var onMessageReceived: ((MeshMessage, String, Int) -> Unit)? = null
@@ -176,11 +193,14 @@ class BleMeshService(private val context: Context) {
     private var lastScanResultAt: Long = 0L
     private var totalScanResultsSeen: Int = 0
     private val scanHeartbeatIntervalMs = 30_000L
-    // ★ watchdog用: このms以上結果が無ければスキャンが死んでいるとみなして再起動する。
-    // フィルタなし(全BLE機器を対象)にしたので、周囲にImmuneChat以外のBLE機器が
-    // 全く無い極端な環境でない限り、生きているスキャンでこの時間ずっと0件が
-    // 続くことは考えにくい。
-    private val scanStaleThresholdMs = 90_000L
+    // ★ 2026-07-18方針転換: スキャンを定期的(3分毎)に無条件で再起動する。
+    // 以前は「フィルタなしスキャン+結果が90秒止まったら再起動」という
+    // 生存検出方式だったが、実機(Xiaomi XIG03/HyperOS)でフィルタなし
+    // スキャン自体がOSに絞め殺され2分間で結果8件まで低下、生存検出の
+    // 前提が崩れた。フィルタ付きスキャンはOSの省電力制限で優遇される
+    // 代わりに「結果0件=正常(相手不在)」となり生存判定に使えないため、
+    // 判定をやめて時間ベースの定期リフレッシュに切り替えた。
+    private val scanPeriodicRestartMs = 180_000L
     private var scanRestartAttempts = 0
     private var lastScanStartAttemptAt: Long = 0L
     // Android 9+で「30秒間に5回起動で頻度制限」が入ることがあるため、
@@ -213,6 +233,7 @@ class BleMeshService(private val context: Context) {
         startScanning()
         scheduleAnnounce()
         lastScanResultAt = System.currentTimeMillis()
+        lastScanStartAttemptAt = System.currentTimeMillis()
         totalScanResultsSeen = 0
         scheduleScanHeartbeat()
         isActive = true
@@ -241,6 +262,21 @@ class BleMeshService(private val context: Context) {
 
     private fun startGattServer() {
         gattServer = bluetoothManager.openGattServer(context, gattServerCallback)
+        // ★ 2026-07-19: 実機で「広告は見えるのにGATT接続が全てstatus=147で
+        // タイムアウトする」事象を確認。openGattServerがnullを返しても
+        // 従来は沈黙しており、切り分け不能だった。JSへ可視化し、失敗時は
+        // 10秒後に一度だけ再試行する。
+        if (gattServer == null) {
+            Log.e(TAG, "openGattServer returned null")
+            onBleDebug?.invoke("gattServerFail", "openGattServer=null")
+            mainHandler.postDelayed({
+                if (isActive && gattServer == null) {
+                    Log.w(TAG, "retrying openGattServer")
+                    startGattServer()
+                }
+            }, 10_000L)
+            return
+        }
 
         val service = BluetoothGattService(BleUuids.SERVICE,
             BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -266,13 +302,19 @@ class BleMeshService(private val context: Context) {
 
         service.addCharacteristic(announceChar)
         service.addCharacteristic(messageChar)
-        gattServer?.addService(service)
-        Log.d(TAG, "GATT server started")
+        val added = gattServer?.addService(service) ?: false
+        Log.d(TAG, "GATT server started (addService=$added)")
+        onBleDebug?.invoke(if (added) "gattServerOpened" else "gattServerFail",
+            "addService=$added")
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            Log.d(TAG, "GATT server connection: ${device.address} state=$newState")
+            Log.d(TAG, "GATT server connection: ${device.address} state=$newState status=$status")
+            // サーバー側に接続要求が届いているかの切り分け用
+            // (相手がstatus=147を見る時、こちらに何も出なければ電波/広告の問題、
+            //  こちらでstate=2→0を繰り返すならスタック/リソースの問題)
+            onBleDebug?.invoke("serverConn", "addr=${device.address} state=$newState status=$status")
         }
 
         override fun onCharacteristicReadRequest(device: BluetoothDevice, requestId: Int,
@@ -323,10 +365,46 @@ class BleMeshService(private val context: Context) {
     // ★ 修正: GATT操作を直列化 (read → writeDescriptor の順)
     // ============================================================
 
+    // 接続リトライ管理: announce読み取り成功までの試行回数(アドレス別)
+    private val connectAttempts = mutableMapOf<String, Int>()
+    private val MAX_CONNECT_ATTEMPTS = 3
+
     private fun connectToDevice(device: BluetoothDevice) {
         if (connectedClients.containsKey(device.address)) return
-        Log.d(TAG, "Connecting to ${device.address}")
-        device.connectGatt(context, false, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
+        val attempt = (connectAttempts[device.address] ?: 0) + 1
+        connectAttempts[device.address] = attempt
+        // ★ 2026-07-19: 実機で直接接続がstatus=147(接続タイムアウト)を
+        // 繰り返す事象を確認。2回目以降はautoConnect=true(バックグラウンド
+        // 接続)に切り替える。遅いが省電力制御下の相手にも繋がりやすい。
+        val auto = attempt >= 2
+        Log.d(TAG, "Connecting to ${device.address} (attempt $attempt, auto=$auto)")
+        onBleDebug?.invoke("connecting", "addr=${device.address} attempt=$attempt auto=$auto")
+        device.connectGatt(context, auto, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    /** announce未取得のまま切断された場合、バックオフ付きで再接続する。
+     * Android実機ではstatus=133等で初回connectGattが失敗するのは日常茶飯事。 */
+    private fun maybeRetryConnect(device: BluetoothDevice) {
+        val addr = device.address
+        val hasPubkey = peerTable[addr]?.pubkey != null
+        val attempt = connectAttempts[addr] ?: 0
+        if (hasPubkey || attempt >= MAX_CONNECT_ATTEMPTS) {
+            if (!hasPubkey) {
+                Log.w(TAG, "connect retries exhausted for $addr")
+                onBleDebug?.invoke("connectGiveUp", "addr=$addr attempts=$attempt")
+                // 次回のonScanResultで再挑戦できるようテーブルから外す
+                peerTable.remove(addr)
+                connectAttempts.remove(addr)
+            }
+            return
+        }
+        val delayMs = 2_000L * attempt
+        Log.d(TAG, "scheduling reconnect to $addr in ${delayMs}ms (attempt ${attempt + 1})")
+        mainHandler.postDelayed({
+            if (!connectedClients.containsKey(addr) && peerTable.containsKey(addr)) {
+                connectToDevice(device)
+            }
+        }, delayMs)
     }
 
     private val gattClientCallback = object : BluetoothGattCallback() {
@@ -334,17 +412,27 @@ class BleMeshService(private val context: Context) {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    Log.d(TAG, "Connected to ${gatt.device.address}")
+                    Log.d(TAG, "Connected to ${gatt.device.address} (status=$status)")
+                    onBleDebug?.invoke("connected", "addr=${gatt.device.address}")
                     connectedClients[gatt.device.address] = gatt
                     // MTU交渉してからサービス探索（信頼性向上）
                     gatt.requestMtu(512)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    Log.d(TAG, "Disconnected from ${gatt.device.address}")
+                    Log.d(TAG, "Disconnected from ${gatt.device.address} (status=$status)")
+                    onBleDebug?.invoke("disconnected", "addr=${gatt.device.address} status=$status")
                     connectedClients.remove(gatt.device.address)
                     gatt.close()
-                    val peer = peerTable.remove(gatt.device.address)
-                    onPeerLost?.invoke(gatt.device.address, peer?.pubkey)
+                    val device = gatt.device
+                    val hadPubkey = peerTable[device.address]?.pubkey != null
+                    if (hadPubkey) {
+                        val peer = peerTable.remove(device.address)
+                        onPeerLost?.invoke(device.address, peer?.pubkey)
+                        connectAttempts.remove(device.address)
+                    } else {
+                        // announce未取得での切断(status=133等) → バックオフ再接続
+                        maybeRetryConnect(device)
+                    }
                 }
             }
         }
@@ -352,6 +440,7 @@ class BleMeshService(private val context: Context) {
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             // MTU交渉完了後にサービス探索を開始
             Log.d(TAG, "MTU changed to $mtu for ${gatt.device.address}")
+            onBleDebug?.invoke("mtu", "addr=${gatt.device.address} mtu=$mtu status=$status")
             gatt.discoverServices()
         }
 
@@ -371,13 +460,18 @@ class BleMeshService(private val context: Context) {
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Service discovery failed: $status")
+                onBleDebug?.invoke("servicesFail", "addr=${gatt.device.address} status=$status")
+                gatt.disconnect()  // → onConnectionStateChange経由でリトライ判定
                 return
             }
             val service = gatt.getService(BleUuids.SERVICE)
             if (service == null) {
                 Log.e(TAG, "ImmuneChat service not found on ${gatt.device.address}")
+                onBleDebug?.invoke("serviceMissing", "addr=${gatt.device.address}")
+                gatt.disconnect()
                 return
             }
+            onBleDebug?.invoke("servicesDiscovered", "addr=${gatt.device.address}")
 
             // ★ Step 1: まずReadだけ実行 (writeDescriptorと同時にやらない)
             val announceChar = service.getCharacteristic(BleUuids.CHAR_ANNOUNCE)
@@ -395,6 +489,8 @@ class BleMeshService(private val context: Context) {
         ) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Characteristic read failed: $status")
+                onBleDebug?.invoke("announceReadFail", "addr=${gatt.device.address} status=$status")
+                gatt.disconnect()  // → リトライ判定へ
                 return
             }
             if (characteristic.uuid == BleUuids.CHAR_ANNOUNCE) {
@@ -402,6 +498,8 @@ class BleMeshService(private val context: Context) {
                 Log.d(TAG, "Announce read: ${value?.size} bytes from ${gatt.device.address}")
                 val msg = MeshMessage.fromBytes(value ?: return) ?: return
                 if (msg.type == MeshMessageType.ANNOUNCE) {
+                    onBleDebug?.invoke("announceRead", "addr=${gatt.device.address} pubkey=${msg.srcPubkey.take(12)}")
+                    connectAttempts.remove(gatt.device.address)  // 成功: リトライカウンタをリセット
                     handleAnnounce(msg, gatt.device.address, -80)
                 }
 
@@ -475,12 +573,37 @@ class BleMeshService(private val context: Context) {
     // BLEアドバタイズ
     // ============================================================
 
+    private var advertiseRetryScheduled = false
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
             Log.d(TAG, "Advertising started")
+            onBleDebug?.invoke("advertiseOk", "")
         }
         override fun onStartFailure(errorCode: Int) {
-            Log.e(TAG, "Advertising failed: $errorCode")
+            val reason = when (errorCode) {
+                1 -> "DATA_TOO_LARGE"; 2 -> "TOO_MANY_ADVERTISERS"
+                3 -> "ALREADY_STARTED"; 4 -> "INTERNAL_ERROR"; 5 -> "FEATURE_UNSUPPORTED"
+                else -> "code=$errorCode"
+            }
+            Log.e(TAG, "Advertising failed: $reason")
+            // ★ 2026-07-19: 実機で「相手のスキャンに自分の広告が一切映らない」
+            // (Pixel側total=0)事象を確認。従来この失敗はLogcatにしか出ず
+            // JSログから完全に不可視だった。可視化し、ALREADY_STARTED以外は
+            // 15秒後に再試行する。
+            onBleDebug?.invoke("advertiseFail", reason)
+            if (errorCode != 3 && !advertiseRetryScheduled) {
+                advertiseRetryScheduled = true
+                // ラムダ内でthisはAdvertiseCallbackを指さないため、明示的に外側のcallbackを掴む
+                val cb = this
+                mainHandler.postDelayed({
+                    advertiseRetryScheduled = false
+                    if (isActive) {
+                        Log.w(TAG, "retrying advertising after failure ($reason)")
+                        try { bleAdvertiser.stopAdvertising(cb) } catch (_: Exception) {}
+                        startAdvertising()
+                    }
+                }, 15_000L)
+            }
         }
     }
 
@@ -528,6 +651,7 @@ class BleMeshService(private val context: Context) {
 
             if (isNew) {
                 Log.d(TAG, "New BLE peer found: $address, connecting for announce...")
+                onBleDebug?.invoke("scanResult", "addr=$address rssi=$rssi")
                 // ★ peerFoundはhandleAnnounceで公開鍵判明後に発火するので、ここでは発火しない
                 connectToDevice(device)
             }
@@ -564,16 +688,17 @@ class BleMeshService(private val context: Context) {
     }
 
     private fun startScanning() {
-        // ★ 修正: あえてサービスUUIDでのフィルタを付けない。
-        // フィルタを付けると「ImmuneChatの相手が近くにいない」場合と
-        // 「スキャン自体が死んでいる」場合の両方でonScanResultが0件になり、
-        // 区別がつかなくなる(前者は近くに誰もいなければ常時起こり得る正常な
-        // 状態なので、これを「スキャンが壊れている」と誤判定してはいけない)。
-        // フィルタなしで全BLE広告を受け取り、ImmuneChat向けの絞り込みは
-        // onScanResult内で今まで通り手動チェックする。周囲にImmuneChat以外の
-        // BLE機器(イヤホン・スマートウォッチ等)がほぼ確実に多少は存在するため、
-        // 「一定時間onScanResultが一件も来ない」を「スキャンが死んでいる」の
-        // 信頼できるサインとして使えるようになる。
+        // ★ 2026-07-18方針転換: サービスUUIDフィルタ付きスキャンに戻した。
+        // Android(特にMIUI/HyperOS等のOEM)はフィルタなしスキャンを省電力の
+        // ためにバックグラウンド/画面消灯時に大幅に絞る(実測: XIG03で2分間に
+        // 8件まで低下)一方、フィルタ付きスキャンは制限が大幅に緩い。
+        // 「結果が来ない=スキャン死亡」の生存検出はフィルタ付きでは成立
+        // しないため、watchdogは時間ベースの定期再起動(3分毎)に変更した。
+        val filters = listOf(
+            ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid(BleUuids.SERVICE))
+                .build()
+        )
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .setReportDelay(0)
@@ -589,8 +714,8 @@ class BleMeshService(private val context: Context) {
         // (前回セッションでの登録が残っていた場合の掃除も兼ねる)。
         BleWakeReceiver.unregisterBackgroundScan(context)
 
-        bleScanner.startScan(emptyList(), settings, scanCallback)
-        Log.d(TAG, "Scanning started (unfiltered, for reliable liveness detection)")
+        bleScanner.startScan(filters, settings, scanCallback)
+        Log.d(TAG, "Scanning started (filtered by service UUID, periodic refresh watchdog)")
     }
 
     /**
@@ -644,10 +769,20 @@ class BleMeshService(private val context: Context) {
                 Log.d(TAG, "scan heartbeat: ${elapsed}ms since last result, total=$totalScanResultsSeen")
                 onScanHeartbeat?.invoke(elapsed, totalScanResultsSeen)
 
-                if (elapsed > scanStaleThresholdMs) {
-                    restartScanning("heartbeat: ${elapsed}ms stale")
-                } else {
+                // フィルタ付きスキャンでは「結果0件=相手不在(正常)」のため
+                // 結果の有無での生存判定はしない。時間経過で無条件に再起動する。
+                if (System.currentTimeMillis() - lastScanStartAttemptAt > scanPeriodicRestartMs) {
+                    restartScanning("periodic refresh (${scanPeriodicRestartMs / 1000}s)")
                     scanRestartAttempts = 0
+                    // ★ 2026-07-19: 広告もスタック静死し得る(相手のスキャンに
+                    // 映らなくなる)ため、スキャンと同じ周期で再起動する。
+                    try { bleAdvertiser.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
+                    startAdvertising()
+                    // GATTサーバーが死んでいたら復旧
+                    if (gattServer == null) {
+                        Log.w(TAG, "watchdog: gattServer is null — restarting")
+                        startGattServer()
+                    }
                 }
 
                 scanHeartbeatRunnable = this
@@ -683,19 +818,19 @@ class BleMeshService(private val context: Context) {
                 relayIfNeeded(msg, fromAddress)
             }
             MeshMessageType.MSG_ACK -> {
-                // ACK受信: JS側に通知してdeliveredマーク
-                Log.d(TAG, "MSG_ACK received for msgId=${msg.payload}")
-                onMessageReceived?.invoke(msg, fromAddress, 0)
+                // v3(2026-07-18): ネイティブ平文ACKは廃止(会話鍵なしで配達偽装
+                // できたため)。旧端末から届いた場合も無視する。
+                Log.d(TAG, "legacy MSG_ACK received — ignored (v3)")
             }
             MeshMessageType.MESSAGE, MeshMessageType.WD_INVITE -> {
                 val hopCount = maxHops - msg.ttl
                 if (msg.dstPubkey == null || msg.dstPubkey == myPubkey) {
                     onMessageReceived?.invoke(msg, fromAddress, hopCount)
-                    // MESSAGE受信時にACKを返送
-                    if (msg.type == MeshMessageType.MESSAGE && myPubkey.isNotEmpty()) {
-                        sendAck(msg, fromAddress)
-                        // WebViewが凍結されていてJS側のonMessageReceivedが実行されない場合に備え、
-                        // ネイティブ側からも即座に通知を出す(WD_INVITEはチャットメッセージではないため対象外)
+                    // v3: ACKはJS層の暗号化ACK(t:'ack')に統一。ネイティブは送らない。
+                    // WebView凍結対策のネイティブ通知は「実際のチャットメッセージ
+                    // (BlePayload t=='msg')」のみ。以前は全MESSAGE type(cr/sync/ack
+                    // 含む)で「新着メッセージ」通知が誤発火していた。
+                    if (msg.type == MeshMessageType.MESSAGE && isChatMessagePayload(msg)) {
                         notifyNewMessageNative(msg)
                     }
                 } else {
@@ -706,42 +841,6 @@ class BleMeshService(private val context: Context) {
                 // WiFi Direct経由のファイル転送はWifiDirectManager側で処理するためここでは無視
             }
         }
-    }
-
-    /** メッセージ到達確認(ACK)を送信者に返送する */
-    private fun sendAck(originalMsg: MeshMessage, fromAddress: String) {
-        val ack = MeshMessage(
-            ttl       = 3,
-            type      = MeshMessageType.MSG_ACK,
-            srcPubkey = myPubkey,
-            dstPubkey = originalMsg.srcPubkey,
-            payload   = originalMsg.msgId   // 元msgIdをpayloadとして返す
-        )
-        val gatt = connectedClients[fromAddress] ?: run {
-            Log.w(TAG, "sendAck: no connectedClients entry for $fromAddress, cannot ACK msgId=${originalMsg.msgId}")
-            return
-        }
-        val handler = Handler(Looper.getMainLooper())
-        // ★ 修正: 以前は書き込みの戻り値を見ずに「ACK sent」と無条件でログしていたため、
-        // 実際には書き込みに失敗していても気づけなかった。これがおそらく、相手には届いて
-        // いるのに送信者側がずっと「送信中...」のまま変わらない(=ACKが返ってきていない)
-        // 不具合の一因。失敗時は少しリトライする。
-        // Thread.sleepでブロッキングリトライすると(mainLooper上で実行されるため)UIスレッドを
-        // 詰まらせてしまうので、postDelayedの再帰呼び出しで非ブロッキングにリトライする。
-        fun attemptSend(attempt: Int) {
-            handler.postDelayed({
-                val ok = writeRawToGatt(gatt, ack.toBytes())
-                if (ok) {
-                    Log.d(TAG, "ACK sent for msgId=${originalMsg.msgId} (attempt $attempt)")
-                } else if (attempt < 3) {
-                    Log.w(TAG, "ACK write failed for msgId=${originalMsg.msgId}, retry $attempt/3")
-                    attemptSend(attempt + 1)
-                } else {
-                    Log.w(TAG, "ACK send FAILED after $attempt attempts for msgId=${originalMsg.msgId}")
-                }
-            }, if (attempt == 1) 50L else 120L * attempt)
-        }
-        attemptSend(1)
     }
 
     private fun handleAnnounce(msg: MeshMessage, fromAddress: String, rssi: Int) {

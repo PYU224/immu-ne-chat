@@ -20,7 +20,9 @@
     "message": "Send message",
     "block": "Block",
     "transport_ble": "Bluetooth",
-    "transport_nostr": "Internet"
+    "transport_nostr": "Internet",
+    "transport_wifiaware": "WiFi Aware",
+    "transport_aware": "WiFi Aware"
   },
   "conversations": {
     "title": "Messages",
@@ -43,7 +45,8 @@
     "transport_nostr": "via Nostr",
     "transport_ble": "via Bluetooth",
     "transport_wifidirect": "via Wi-Fi Direct",
-    "transport_aware": "via Wi-Fi Aware"
+    "transport_aware": "via Wi-Fi Aware",
+    "transport_wifiaware": "via WiFi Aware"
   },
   "profile": {
     "title": "Profile",

@@ -87,6 +87,12 @@
                   class="ogp-preview-wrapper"
                 />
               </template>
+              <!-- 受信メッセージのリンクプレビューはIPリーク防止のためタップで読込 -->
+              <button
+                v-if="canOfferOgpLoad(msg)"
+                class="ogp-load-chip"
+                @click.stop="loadOgpForMessage(msg, true)"
+              >🔗 リンクプレビューを表示</button>
 
               <!-- 添付ファイル -->
               <div v-if="(msg.attachments?.length ?? 0) > 0" class="attachments">
@@ -174,6 +180,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { marked } from 'marked'
 import { extractUrls, fetchOgp, type OgpData } from '@/services/ogpService'
+import DOMPurify from 'dompurify'
 import OgpPreview from '@/components/OgpPreview.vue'
 import { useAccountStore } from '@/stores/account'
 import { useConversationsStore } from '@/stores/conversations'
@@ -227,10 +234,23 @@ const isMobile = Capacitor.getPlatform() !== 'web'
 // OGPプレビュー: msg.id → OgpData のマップ
 const ogpMap = ref<Map<string, OgpData[]>>(new Map())
 
-async function loadOgpForMessage(msg: Message) {
+/** 受信メッセージにURLが含まれ、まだプレビュー未取得なら手動読込チップを出す */
+function canOfferOgpLoad(msg: Message): boolean {
+  if (isMyMessage(msg)) return false
+  if (ogpMap.value.has(msg.id)) return false
+  if (settingsStore.settings.ogpAutoPreview === false) return false
+  return extractUrls(msg.content).length > 0
+}
+
+async function loadOgpForMessage(msg: Message, manual = false) {
   if (ogpMap.value.has(msg.id)) return
   // 設定でリンクプレビューが無効の場合はスキップ
-  if (settingsStore.settings.ogpAutoPreview === false) return
+  if (settingsStore.settings.ogpAutoPreview === false && !manual) return
+  // ── IPリーク対策 (2026-07-18) ──
+  // 受信メッセージ内URLへの自動アクセスは、悪意あるURLを送るだけで
+  // 受信者のIPアドレスと開封タイミングを第三者サーバーに知らせてしまう。
+  // 受信メッセージはタップ(manual=true)された時のみ取得する。
+  if (!manual && !isMyMessage(msg)) return
   // 先にマーク（重複fetch防止）
   ogpMap.value.set(msg.id, [])
   const urls = extractUrls(msg.content)
@@ -275,23 +295,53 @@ function isMyMessage(msg: Message): boolean {
     (msg.senderPublicKey ?? msg.senderPubkey) === ''
 }
 
+// ── XSS対策 (2026-07-18) ─────────────────────────────────────
+// 以前は marked.parse の出力と添付メタデータ(uri/name)を無サニタイズで
+// v-html に渡していた。受信メッセージに <img onerror=...> 等を仕込むだけで
+// WebView内で任意JSが実行され、CapacitorのPreferences経由で秘密鍵の窃取まで
+// 可能だった(本アプリ最悪の脆弱性)。全HTML出力をDOMPurifyで浄化する。
+function escapeHtml(text: string): string {
+  return String(text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+}
+
+/** 添付URIとして許可するスキーム: data:image|video / http(s) のみ */
+function isSafeAttachmentUri(uri: unknown): uri is string {
+  if (typeof uri !== 'string') return false
+  return /^data:(image|video)\//i.test(uri) || /^https?:\/\//i.test(uri)
+}
+
+function sanitizeHtml(html: string): string {
+  return DOMPurify.sanitize(html, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
+    FORBID_ATTR: ['style'],
+    ADD_ATTR: ['controls'],  // 動画プレビュー用
+  })
+}
+
 function renderMarkdown(content: string): string {
   if (content.startsWith('__IMG__')) {
     try {
       const att = JSON.parse(content.slice(7))
-      return `<img src="${att.uri}" style="max-width:100%;border-radius:8px;display:block" /><div style="font-size:11px;color:#888;margin-top:2px">${att.name}</div>`
-    } catch { return content }
+      if (!isSafeAttachmentUri(att.uri)) return escapeHtml(String(att.name ?? '(添付)'))
+      return sanitizeHtml(
+        `<img src="${escapeHtml(att.uri)}" class="msg-att-img" /><div class="msg-att-name">${escapeHtml(att.name ?? '')}</div>`)
+    } catch { return escapeHtml(content) }
   }
   if (content.startsWith('__FILE__')) {
     try {
       const att = JSON.parse(content.slice(8))
-      return `<div style="display:flex;align-items:center;gap:6px;padding:4px 6px;background:rgba(0,0,0,0.06);border-radius:8px">📎 ${att.name} <span style="font-size:10px;color:#888">${(att.size/1024).toFixed(0)}KB</span></div>`
-    } catch { return content }
+      const sizeKb = Number.isFinite(att.size) ? (att.size / 1024).toFixed(0) : '?'
+      return sanitizeHtml(
+        `<div class="msg-att-file">📎 ${escapeHtml(att.name ?? '')} <span class="msg-att-size">${sizeKb}KB</span></div>`)
+    } catch { return escapeHtml(content) }
   }
   try {
-    return marked.parse(content) as string
+    return sanitizeHtml(marked.parse(content) as string)
   } catch {
-    return content
+    return escapeHtml(content)
   }
 }
 
@@ -988,5 +1038,40 @@ ion-footer { background: #1c1c1e; }
   font-size: 1.1rem;
   flex-shrink: 0;
   border-radius: 50%;
+}
+/* ── 2026-07-18 追加: サニタイズ対応で inline style から移設 ── */
+.message-content :deep(.msg-att-img) {
+  max-width: 100%;
+  border-radius: 8px;
+  display: block;
+}
+.message-content :deep(.msg-att-name) {
+  font-size: 11px;
+  color: #888;
+  margin-top: 2px;
+}
+.message-content :deep(.msg-att-file) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  background: rgba(0, 0, 0, 0.06);
+  border-radius: 8px;
+}
+.message-content :deep(.msg-att-size) {
+  font-size: 10px;
+  color: #888;
+}
+.ogp-load-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--ion-color-medium, #92949c);
+  background: transparent;
+  color: var(--ion-color-medium, #92949c);
 }
 </style>

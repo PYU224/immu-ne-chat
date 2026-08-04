@@ -156,6 +156,19 @@ export class BleService {
     // 定期的に記録する。90秒を超えたらネイティブ側(BleMeshService)が自動的に
     // スキャンを再起動する(bitchat参考のwatchdog)。ここではその結果をログに
     // 残すだけ。
+    // BLE接続チェーンの段階別デバッグイベント(2026-07-18追加)
+    // scan→connect→mtu→services→announceReadのどこで死んでいるかを
+    // デバッグログのエクスポートで特定できるようにする。
+    ;(BleMesh as any).addListener?.('bleDebug', (event: any) => {
+      const stage = event?.stage ?? '?'
+      const detail = event?.detail ?? ''
+      if (stage.endsWith('Fail') || stage === 'serviceMissing' || stage === 'connectGiveUp') {
+        debugLogger.warn('BLE', `chain:${stage}`, detail)
+      } else {
+        debugLogger.debug('BLE', `chain:${stage}`, detail)
+      }
+    })
+
     ;(BleMesh as any).addListener?.('scanHeartbeat', (event: any) => {
       const sec = Math.round((event.msSinceLastResult ?? 0) / 1000)
       if (sec > 90) {

@@ -54,6 +54,13 @@ class BleMeshPlugin : Plugin() {
             notifyListeners("scanFailed", evt)
         }
 
+        service.onBleDebug = { stage, detail ->
+            val evt = JSObject()
+            evt.put("stage", stage)
+            evt.put("detail", detail)
+            notifyListeners("bleDebug", evt)
+        }
+
         service.onScanHeartbeat = { msSinceLastResult, totalResultsSeen ->
             val evt = JSObject()
             evt.put("msSinceLastResult", msSinceLastResult)

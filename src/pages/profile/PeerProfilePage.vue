@@ -84,6 +84,8 @@ import { useRouter } from 'vue-router'
 import { useConversationsStore } from '@/stores/conversations'
 import { nostrService } from '@/services/nostrService'
 import type { PeerProfile } from '@/types'
+import { Clipboard } from '@capacitor/clipboard'
+import { toastController } from '@ionic/vue'
 
 const props = defineProps<{ publicKey: string }>()
 const { t } = useI18n()
@@ -128,7 +130,16 @@ async function toggleBlock() {
 }
 
 async function copyKey() {
-  // TODO: Clipboard
+  try {
+    await Clipboard.write({ string: props.publicKey })
+    ;(await toastController.create({
+      message: '公開鍵をコピーしました', duration: 1500, position: 'top',
+    })).present()
+  } catch {
+    ;(await toastController.create({
+      message: 'コピーに失敗しました', duration: 2000, color: 'warning', position: 'top',
+    })).present()
+  }
 }
 
 onMounted(async () => {

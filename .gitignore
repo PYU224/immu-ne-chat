@@ -93,3 +93,12 @@ android/lint/tmp/
 .DS_Store
 Thumbs.db
 desktop.ini
+# ── 2026-07-18 追加 ─────────────────────────────────────────
+# エディタ設定・バックアップファイル
+android/.idea/
+.idea/
+*.bak
+
+# 自作プラグインのGradleビルド成果物
+ble-mesh-plugin/android/build/
+ble-mesh-plugin/android/.gradle/

@@ -1,391 +1,321 @@
-import { ref, onUnmounted } from 'vue'
-import {
-  WifiAware,
-  type MessageReceivedEvent,
-  type PeerDiscoveredEvent,
-  type NetworkAvailableEvent,
-  type NetworkLostEvent,
-  type FileReceivedEvent,
-} from '@/plugins/WifiAware'
+/**
+ * useWifiAware.ts — WiFi Aware (NAN) チャンクプロトコル v2
+ *
+ * 【2026-07-18 全面書き換えの背景】
+ * 旧プロトコルは固定145Bのcontentに約150Bの外装JSON
+ * ({"_mid":"msg_…22字","_via":"aware","_src":"64hex",…}) を被せていたため、
+ * パケット全体がNANの255B上限を超過し「Payload 294B exceeds NAN 255B limit」で
+ * 全送信が失敗していた(E2EE導入で全メッセージが複数チャンク化して顕在化)。
+ *
+ * v2の設計:
+ *   - 外装キーを1文字に短縮: {"m":gid,"i":n,"t":N,"c":"…"}
+ *   - 送信者pubkey("s")はチャンク0にのみ載せる(64B×チャンク数の無駄を排除)
+ *   - content量は「240B - そのチャンクの実測外装サイズ」で動的計算
+ *     → パケットが255Bを超えることが構造的に不可能
+ *   - 欠損チャンクのNACK再要求(1バッファ1回、2.5秒無進展で発動)
+ *   - 送信済みチャンクを60秒キャッシュしNACKに応答
+ *
+ * 互換性: なし(旧形式は送受信とも削除済み)。全端末を同時に更新すること。
+ *
+ * このモジュールはcomposableを持たない(セッション管理・リスナー登録は
+ * App.vueが担当する — HANDOFF.md §2.1)。全てモジュールレベルの共有状態。
+ */
+import { WifiAware } from '@/plugins/WifiAware'
 import { debugLogger } from '@/services/debugLogger'
+import { sealForPeer, hasTransportKeys, getTransportPubkey } from '@/services/transportCrypto'
 
-// ── チャンク設定 ───────────────────────────────────────────────
-// NAN Message の上限は 255 バイト。
-// JSONラッパー（_mid/_via/_i/_t）のオーバーヘッドは約100B なので
-// コンテンツに使えるバイトは 155B。安全マージンを引いて 145B。
-const CHUNK_CONTENT_BYTES = 145
+// ── プロトコル定数 ───────────────────────────────────────────────
+/** NAN Messageの実効上限255Bに対する安全予算 */
+const NAN_BUDGET_BYTES = 240
+/** 1メッセージの最大チャンク数(これ×約200B ≒ 上限ペイロード) */
+const MAX_CHUNKS = 160
+/** チャンク間の送信インターバル(STATUS_QUEUE_FULL回避・実測値) */
+const INTER_CHUNK_DELAY_MS = 10
+/** 受信バッファのタイムアウト */
+const CHUNK_TIMEOUT_MS = 60_000
+/** NACK発動: 最後のチャンク到着からこの時間進展がなければ欠損再要求 */
+const NACK_AFTER_MS = 2_500
+/** 送信済みチャンクキャッシュ(NACK応答用) */
+const SENT_CACHE_MAX = 32
+const SENT_CACHE_TTL_MS = 60_000
 
-// ── 型定義 ──────────────────────────────────────────────────────
-interface ChunkPacket {
-  _mid: string   // メッセージID（全チャンク共通）
-  _via: string
-  _src: string   // 送信者のpubkey（WiFi Aware受信時のpeerId逆引き用）
-  _i:   number   // チャンクインデックス (0始まり)
-  _t:   number   // 総チャンク数
-  content: string
+// ── チャンク外装 ─────────────────────────────────────────────────
+interface ChunkEnvelope {
+  m: string    // グループID(メッセージmid)
+  i: number    // チャンクindex (0始まり)
+  t: number    // 総チャンク数
+  s?: string   // 送信者pubkey(チャンク0のみ)
+  c: string    // content断片
 }
 
 interface ChunkBuffer {
   total:     number
-  received:  Map<number, string>  // index → content
-  arrivedAt: number               // 最初のチャンク受信時刻（タイムアウト検出用）
+  received:  Map<number, string>
+  src:       string | null   // チャンク0のsから設定
+  peerId:    string          // NACK送信先
+  arrivedAt: number
+  lastAt:    number          // 最後にチャンクが到着した時刻(NACK判定用)
+  nackSent:  boolean
+  nackTimer: ReturnType<typeof setTimeout> | null
 }
 
-// ── 重複排除セット ───────────────────────────────────────────────
-const seenMids = new Set<string>()
-
-// ── コールバック型 ───────────────────────────────────────────────
-export type FileReceivedCallback  = (event: FileReceivedEvent) => void
-export type TextMessageCallback   = (event: MessageReceivedEvent) => void
-export type SendFailedCallback    = (mid: string, peerId: string) => void
-
-// ── composable ────────────────────────────────────────────────────
-
-export function useWifiAware() {
-
-  // ── 状態 ────────────────────────────────────────────────────────
-  const isAvailable   = ref(false)
-  const isPublishing  = ref(false)
-  const isSubscribing = ref(false)
-  const peers         = ref<string[]>([])
-  const messages      = ref<MessageReceivedEvent[]>([])
-  const tcpPort       = ref<number | null>(null)
-  const error         = ref<string | null>(null)
-
-  // チャンク受信バッファ: messageId → ChunkBuffer
-  const chunkBuffers     = new Map<string, ChunkBuffer>()
-  const CHUNK_TIMEOUT_MS = 60_000   // 不完全バッファのタイムアウト
-
-  let onFileReceived: FileReceivedCallback  | null = null
-  let onTextMessage:  TextMessageCallback   | null = null
-  let onSendFailed:   SendFailedCallback    | null = null
-
-  const listeners:       Array<{ remove: () => void }> = []
-  const pendingDataPaths = new Set<string>()
-
-  // ── チャンク分割 ─────────────────────────────────────────────────
-  // UTF-8 文字境界を意識してバイト上限内に収める
-  function _splitIntoChunks(text: string, maxBytes: number): string[] {
-    const encoder = new TextEncoder()
-    const chunks: string[] = []
-    let current = ''
-
-    for (const char of text) {
-      const candidate = current + char
-      if (encoder.encode(candidate).length > maxBytes) {
-        if (current) chunks.push(current)
-        current = char
-      } else {
-        current = candidate
-      }
-    }
-    if (current) chunks.push(current)
-    return chunks
+// ── 重複排除(512件LRU) ───────────────────────────────────────────
+const SEEN_MAX = 512
+const seenIds = new Set<string>()
+function markSeen(id: string): void {
+  if (seenIds.has(id)) seenIds.delete(id)
+  seenIds.add(id)
+  if (seenIds.size > SEEN_MAX) {
+    const oldest = seenIds.values().next().value
+    if (oldest !== undefined) seenIds.delete(oldest)
   }
+}
 
-  // ── チャンク再組み立て ───────────────────────────────────────────
-  // 全チャンク揃ったら結合文字列を返す。揃っていなければ null。
-  function _tryAssemble(mid: string): string | null {
-    const buf = chunkBuffers.get(mid)
-    if (!buf || buf.received.size < buf.total) return null
-
-    const parts: string[] = []
-    for (let i = 0; i < buf.total; i++) {
-      const part = buf.received.get(i)
-      if (part === undefined) return null
-      parts.push(part)
-    }
-
-    chunkBuffers.delete(mid)
-    return parts.join('')
+// ── 送信失敗コールバックレジストリ ───────────────────────────────
+// App.vueのmessageSendFailedリスナー → notifyAwareSendFailed → 登録済みcb
+// (useTransportのモジュールレベル失敗パイプラインが登録する)
+export type AwareSendFailedCallback = (mid: string, peerId: string) => void
+const _sendFailedCallbacks = new Set<AwareSendFailedCallback>()
+export function registerAwareSendFailed(cb: AwareSendFailedCallback): () => void {
+  _sendFailedCallbacks.add(cb)
+  return () => _sendFailedCallbacks.delete(cb)
+}
+export function notifyAwareSendFailed(mid: string, peerId: string): void {
+  for (const cb of _sendFailedCallbacks) {
+    try { cb(mid, peerId) } catch (e) { debugLogger.warn('WIFI_AWARE', `sendFailed cb error: ${e}`) }
   }
+}
 
-  // ── 期限切れバッファ掃除 ─────────────────────────────────────────
-  function _pruneChunkBuffers() {
-    const now = Date.now()
-    for (const [mid, buf] of chunkBuffers) {
-      if (now - buf.arrivedAt > CHUNK_TIMEOUT_MS) {
-        debugLogger.warn('WIFI_AWARE',
-          `Chunk timeout: mid=${mid.slice(0, 8)} got ${buf.received.size}/${buf.total}`)
-        chunkBuffers.delete(mid)
-      }
-    }
+// ── 送信済みチャンクキャッシュ(NACK応答用・LRU) ──────────────────
+interface SentEntry { peerId: string; packets: string[]; at: number }
+const _sentCache = new Map<string, SentEntry>()
+function _cacheSent(gid: string, peerId: string, packets: string[]): void {
+  if (_sentCache.has(gid)) _sentCache.delete(gid)
+  _sentCache.set(gid, { peerId, packets, at: Date.now() })
+  // TTL掃除 + サイズ上限
+  const now = Date.now()
+  for (const [k, v] of _sentCache) {
+    if (now - v.at > SENT_CACHE_TTL_MS) _sentCache.delete(k)
   }
-
-  // ── デバイス対応チェック ──────────────────────────────────────────
-  async function checkAvailability(): Promise<boolean> {
-    try {
-      const result = await WifiAware.isAvailable()
-      isAvailable.value = result.available
-      return result.available
-    } catch (e) {
-      isAvailable.value = false
-      error.value = String(e)
-      return false
-    }
+  while (_sentCache.size > SENT_CACHE_MAX) {
+    const oldest = _sentCache.keys().next().value
+    if (oldest === undefined) break
+    _sentCache.delete(oldest)
   }
+}
 
-  // ── Publish 開始 ──────────────────────────────────────────────────
-  async function startPublish(peerId: string) {
-    error.value = null
-    try {
-      await WifiAware.startPublish({ peerId })
-      isPublishing.value = true
-      await _attachListeners()
-    } catch (e) {
-      error.value = String(e)
-      isPublishing.value = false
-    }
-  }
+// ── チャンク分割送信 ─────────────────────────────────────────────
+/**
+ * dataをチャンク分割してNAN follow-upで送る。
+ * dataはASCII前提(sealForPeerの出力=ENCv2プレフィックス+base64)。
+ * 各パケットは実測外装サイズを差し引いた動的サイズで詰めるため
+ * 240Bを超えない。throwした場合は1チャンクも保証されない。
+ */
+export async function sendChunkedAwareMessage(
+  peerId: string, data: string, mid: string
+): Promise<void> {
+  const src = getTransportPubkey()
+  const encoder = new TextEncoder()
+  const dataBytes = encoder.encode(data)
 
-  // ── Subscribe 開始 ────────────────────────────────────────────────
-  async function startSubscribe(peerId: string) {
-    error.value = null
-    try {
-      await WifiAware.startSubscribe({ peerId })
-      isSubscribing.value = true
-      await _attachListeners()
-    } catch (e) {
-      error.value = String(e)
-      isSubscribing.value = false
-    }
-  }
-
-  // ── メッセージ送信（自動チャンク分割） ───────────────────────────
-  // 145B以下 → 1パケット送信
-  // 145Bより大きい → 自動でチャンク分割して連続送信
-  //
-  // チャンクパケットフォーマット:
-  //   { _mid, _via, _i, _t, content }
-  //   _mid: メッセージID（全チャンク共通）
-  //   _i  : チャンクインデックス (0始まり)
-  //   _t  : 総チャンク数
-  async function sendMessage(peerId: string, data: string, mid?: string, myPeerId?: string): Promise<void> {
-    error.value = null
-    const msgId  = mid ?? crypto.randomUUID()
-    const chunks = _splitIntoChunks(data, CHUNK_CONTENT_BYTES)
-    const total  = chunks.length
-
-    debugLogger.info('WIFI_AWARE',
-      `sendMessage → ${peerId.slice(0, 16)} chunks=${total} mid=${msgId.slice(0, 8)}`,
-      `totalBytes=${new TextEncoder().encode(data).length}B`)
-
-    for (let i = 0; i < total; i++) {
-      const packet: ChunkPacket = {
-        _mid: msgId, _via: 'aware', _src: myPeerId ?? '', _i: i, _t: total, content: chunks[i],
-      }
-
+  // チャンク列を構築(動的サイズ: チャンク0はsの分だけ小さくなる)
+  // contentはASCII(1文字=1バイト)前提。非ASCIIが混ざる場合も
+  // バイト単位で正しく分割する。
+  const pieces: string[] = []
+  let offset = 0
+  let idx = 0
+  while (offset < dataBytes.length) {
+    // 外装サイズを実測: contentを空にしたJSONのバイト長
+    // tは後で確定するため最大3桁(160まで)として概算に+2の余裕を持たせる
+    const env: ChunkEnvelope = idx === 0
+      ? { m: mid, i: idx, t: MAX_CHUNKS, s: src, c: '' }
+      : { m: mid, i: idx, t: MAX_CHUNKS, c: '' }
+    const overhead = encoder.encode(JSON.stringify(env)).length + 2
+    const capacity = NAN_BUDGET_BYTES - overhead
+    if (capacity <= 0) throw new Error(`aware chunk overhead too large (mid=${mid})`)
+    // バイト単位でスライスし、UTF-8境界を壊さないようデコード検証
+    let end = Math.min(offset + capacity, dataBytes.length)
+    let piece = ''
+    for (;;) {
       try {
-        // チャンクIDを mid として渡す（Kotlin側の messageSendFailed 追跡に使用）
-        debugLogger.debug('WIFI_AWARE',
-          `chunk[${i+1}/${total}] sending → ${peerId.slice(0,16)}`,
-          `mid=${msgId.slice(0,16)} bytes=${JSON.stringify(packet).length}B`)
-        await WifiAware.sendMessage({ peerId, data: JSON.stringify(packet), mid: `${msgId}#${i}` })
-        debugLogger.debug('WIFI_AWARE', `chunk[${i+1}/${total}] queued OK`)
-
-        // 連続送信時のみフロー制御インターバル（10ms）
-        if (total > 1 && i < total - 1) {
-          await new Promise(r => setTimeout(r, 10))
-        }
-      } catch (e) {
-        debugLogger.error('WIFI_AWARE', `Chunk ${i}/${total} send failed: ${e}`)
-        error.value = String(e)
-        throw e
+        piece = new TextDecoder('utf-8', { fatal: true }).decode(dataBytes.subarray(offset, end))
+        break
+      } catch {
+        end--  // マルチバイト境界を跨いだ場合は1バイト戻す
+        if (end <= offset) throw new Error('chunk split failed')
       }
+    }
+    pieces.push(piece)
+    offset = end
+    idx++
+    if (idx > MAX_CHUNKS) {
+      throw new Error(`message too large for aware (${dataBytes.length}B > ~${MAX_CHUNKS}chunks)`)
     }
   }
 
-  // ── ファイル送信（TCP Data Path 経由） ───────────────────────────
-  async function sendFile(peerId: string, fileName: string, data: string, mimeType: string) {
-    error.value = null
+  const total = pieces.length
+  const packets: string[] = pieces.map((c, i) => JSON.stringify(
+    i === 0 ? { m: mid, i, t: total, s: src, c } : { m: mid, i, t: total, c }
+  ))
+
+  // 240B保証の自己検査(万一超えていたらバグなので送信前に止める)
+  for (const p of packets) {
+    const size = encoder.encode(p).length
+    if (size > 255) throw new Error(`chunk packet ${size}B exceeds NAN limit — protocol bug`)
+  }
+
+  debugLogger.info('WIFI_AWARE',
+    `sendChunked → ${peerId.slice(0, 16)} chunks=${total} mid=${mid.slice(0, 12)}`,
+    `totalBytes=${dataBytes.length}B`)
+
+  _cacheSent(mid, peerId, packets)
+
+  for (let i = 0; i < total; i++) {
+    await WifiAware.sendMessage({ peerId, data: packets[i], mid: `${mid}#${i}` })
+    if (total > 1 && i < total - 1) {
+      await new Promise(r => setTimeout(r, INTER_CHUNK_DELAY_MS))
+    }
+  }
+}
+
+/** NACK要求を受けた側: キャッシュから該当チャンクだけ再送する */
+export async function resendChunks(gid: string, need: number[], requesterPeerId: string): Promise<void> {
+  const entry = _sentCache.get(gid)
+  if (!entry) {
+    debugLogger.warn('WIFI_AWARE', `resendChunks: gid=${gid.slice(0, 12)} not in cache — ignoring`)
+    return
+  }
+  const targets = need.filter(i => Number.isInteger(i) && i >= 0 && i < entry.packets.length)
+  debugLogger.info('WIFI_AWARE', `resendChunks: gid=${gid.slice(0, 12)} → ${targets.length} chunks`)
+  for (const i of targets) {
     try {
-      return await WifiAware.sendFile({ peerId, fileName, data, mimeType })
+      await WifiAware.sendMessage({ peerId: requesterPeerId, data: entry.packets[i], mid: `${gid}#${i}r` })
+      await new Promise(r => setTimeout(r, INTER_CHUNK_DELAY_MS))
     } catch (e) {
-      error.value = String(e)
-      throw e
+      debugLogger.warn('WIFI_AWARE', `resendChunks: chunk ${i} failed: ${e}`)
     }
   }
+}
 
-  // ── TCP用ネットワーク確立（手動呼び出し用） ───────────────────────
-  async function requestNetwork(peerId: string) {
-    error.value = null
-    try {
-      return await WifiAware.requestNetwork({ peerId })
-    } catch (e) {
-      error.value = String(e)
-      throw e
+// ── 受信・再組立 ─────────────────────────────────────────────────
+const _buffers = new Map<string, ChunkBuffer>()
+
+function _pruneBuffers(): void {
+  const now = Date.now()
+  for (const [gid, buf] of _buffers) {
+    if (now - buf.arrivedAt > CHUNK_TIMEOUT_MS) {
+      debugLogger.warn('WIFI_AWARE',
+        `Chunk buffer timeout gid=${gid.slice(0, 12)} (${buf.received.size}/${buf.total})`)
+      if (buf.nackTimer) clearTimeout(buf.nackTimer)
+      _buffers.delete(gid)
     }
   }
+}
 
-  // ── セッション停止 ────────────────────────────────────────────────
-  async function stopSession() {
-    try {
-      await WifiAware.stopSession()
-    } finally {
-      isPublishing.value  = false
-      isSubscribing.value = false
-      peers.value         = []
-      tcpPort.value       = null
-      pendingDataPaths.clear()
-      chunkBuffers.clear()
+/** 欠損チャンクのNACK再要求(1バッファ1回だけ) */
+async function _maybeRequestMissing(gid: string): Promise<void> {
+  const buf = _buffers.get(gid)
+  if (!buf || buf.nackSent || !hasTransportKeys()) return
+  if (buf.received.size >= buf.total) return
+  if (Date.now() - buf.lastAt < NACK_AFTER_MS) return
+  const src = buf.src
+  if (!src || !/^[0-9a-f]{64}$/i.test(src)) return  // 送信元不明では要求できない
+
+  const need: number[] = []
+  for (let i = 0; i < buf.total; i++) if (!buf.received.has(i)) need.push(i)
+  if (need.length === 0) return
+  buf.nackSent = true
+
+  try {
+    const sealed = await sealForPeer(src, JSON.stringify({ type: 'nack', m: gid, need }))
+    const nackId = `nk_${Math.random().toString(36).slice(2, 10)}`
+    debugLogger.info('WIFI_AWARE', `NACK → ${src.slice(0, 16)} gid=${gid.slice(0, 12)} missing=${need.length}`)
+    await sendChunkedAwareMessage(buf.peerId, sealed, nackId)
+  } catch (e) {
+    debugLogger.warn('WIFI_AWARE', `NACK send failed: ${e}`)
+  }
+}
+
+export interface IngestResult {
+  /** complete=完成 / partial=チャンク待ちor重複 / invalid=不正パケット(破棄) */
+  kind: 'complete' | 'partial' | 'invalid'
+  mid?: string
+  /** チャンク0の申告src(参考値。真の認証は復号成功) */
+  src?: string
+  content?: string
+}
+
+/**
+ * WiFi Aware messageReceivedの生データを1件処理する。
+ * v2チャンク形式以外は全て invalid(旧形式・平文は受理しない)。
+ */
+export function ingestAwarePacket(rawContent: string, fromPeerId: string): IngestResult {
+  let parsed: Record<string, unknown> | null = null
+  try { parsed = JSON.parse(rawContent) } catch { return { kind: 'invalid' } }
+  if (!parsed || typeof parsed !== 'object') return { kind: 'invalid' }
+
+  const gid   = parsed['m']
+  const idx   = parsed['i']
+  const total = parsed['t']
+  const c     = parsed['c']
+  const s     = parsed['s']
+
+  // 厳格な検証(ネイティブChunkAssemblerのNPE型クラッシュと同種の事故を防ぐ)
+  if (typeof gid !== 'string' || gid.length === 0 || gid.length > 64) return { kind: 'invalid' }
+  if (!Number.isInteger(idx) || !Number.isInteger(total)) return { kind: 'invalid' }
+  if ((total as number) < 1 || (total as number) > MAX_CHUNKS) return { kind: 'invalid' }
+  if ((idx as number) < 0 || (idx as number) >= (total as number)) return { kind: 'invalid' }
+  if (typeof c !== 'string' || c.length > 255) return { kind: 'invalid' }
+  if (s !== undefined && (typeof s !== 'string' || !/^[0-9a-f]{64}$/i.test(s))) return { kind: 'invalid' }
+
+  const chunkKey = `${gid}#${idx}`
+  if (seenIds.has(chunkKey)) return { kind: 'partial', mid: gid }
+  markSeen(chunkKey)
+
+  _pruneBuffers()
+  let buf = _buffers.get(gid)
+  if (!buf) {
+    buf = {
+      total: total as number, received: new Map(), src: null,
+      peerId: fromPeerId, arrivedAt: Date.now(), lastAt: Date.now(),
+      nackSent: false, nackTimer: null,
     }
+    _buffers.set(gid, buf)
+  }
+  if ((total as number) !== buf.total) return { kind: 'invalid' }  // total矛盾パケット
+  buf.received.set(idx as number, c as string)
+  buf.lastAt = Date.now()
+  if (typeof s === 'string') buf.src = s.toLowerCase()
+
+  if (buf.received.size < buf.total) {
+    // 欠損検出タイマー(進展のたびに張り直し)
+    if (buf.nackTimer) clearTimeout(buf.nackTimer)
+    buf.nackTimer = setTimeout(() => { _maybeRequestMissing(gid) }, NACK_AFTER_MS + 50)
+    return { kind: 'partial', mid: gid }
   }
 
-  // ── イベントリスナー登録（内部） ─────────────────────────────────
-  async function _attachListeners() {
-    if (listeners.length > 0) return
-
-    // peerDiscovered
-    const l1 = await WifiAware.addListener('peerDiscovered', (data: PeerDiscoveredEvent) => {
-      if (!peers.value.includes(data.peerId)) {
-        peers.value.push(data.peerId)
-        debugLogger.info('WIFI_AWARE', `Peer discovered: ${data.peerId.slice(0, 16)}`)
-      }
-    })
-
-    // messageReceived — チャンク再組み立て + file_meta 自動 requestNetwork
-    const l2 = await WifiAware.addListener('messageReceived', async (data: MessageReceivedEvent) => {
-
-      let parsed: Record<string, unknown> | null = null
-      try { parsed = JSON.parse(data.content) } catch { /* プレーンテキスト */ }
-
-      // ── チャンクパケット ─────────────────────────────────────
-      if (parsed && '_i' in parsed && '_t' in parsed && '_mid' in parsed) {
-        const pkt = parsed as unknown as ChunkPacket
-        const { _mid: msgId, _i: idx, _t: total, content } = pkt
-
-        // チャンク単位の重複排除
-        const chunkKey = `${msgId}#${idx}`
-        if (seenMids.has(chunkKey)) return
-        seenMids.add(chunkKey)
-
-        _pruneChunkBuffers()
-        if (!chunkBuffers.has(msgId)) {
-          chunkBuffers.set(msgId, { total, received: new Map(), arrivedAt: Date.now() })
-        }
-        chunkBuffers.get(msgId)!.received.set(idx, content)
-
-        debugLogger.debug('WIFI_AWARE',
-          `Chunk ${idx + 1}/${total} mid=${msgId.slice(0, 8)} from=${data.peerId.slice(0, 16)}`)
-
-        const assembled = _tryAssemble(msgId)
-        if (assembled === null) return   // まだ揃っていない
-
-        // 組み立て完了後のメッセージID重複排除
-        if (seenMids.has(msgId)) return
-        seenMids.add(msgId)
-
-        debugLogger.success('WIFI_AWARE', `Assembled ${total} chunks mid=${msgId.slice(0, 8)}`)
-
-        const fullMsg: MessageReceivedEvent = {
-          mid: msgId, via: 'aware', content: assembled, peerId: data.peerId,
-        }
-        messages.value.push(fullMsg)
-        onTextMessage?.(fullMsg)
-        return
-      }
-
-      // ── file_meta（TCP Data Path の予告） ─────────────────────
-      if (parsed && parsed['_type'] === 'file_meta') {
-        const fromPeerId = data.peerId
-        debugLogger.info('WIFI_AWARE', `file_meta from ${fromPeerId.slice(0, 16)}`,
-          `file=${parsed['fileName']} size=${parsed['size']}B`)
-
-        if (!pendingDataPaths.has(fromPeerId)) {
-          pendingDataPaths.add(fromPeerId)
-          try {
-            await WifiAware.requestNetwork({ peerId: fromPeerId })
-          } catch (e) {
-            debugLogger.warn('WIFI_AWARE', `requestNetwork failed: ${e}`)
-            pendingDataPaths.delete(fromPeerId)
-          }
-        }
-        return
-      }
-
-      // ── 通常テキスト（単一パケット） ──────────────────────────
-      if (data.mid && seenMids.has(data.mid)) return
-      if (data.mid) seenMids.add(data.mid)
-      messages.value.push(data)
-      onTextMessage?.(data)
-    })
-
-    const l3 = await WifiAware.addListener('networkAvailable', (data: NetworkAvailableEvent) => {
-      tcpPort.value = data.port
-      pendingDataPaths.delete(data.peerId)
-      debugLogger.success('WIFI_AWARE', `Data Path ready port=${data.port}`)
-    })
-
-    const l4 = await WifiAware.addListener('networkLost', (data: NetworkLostEvent) => {
-      tcpPort.value = null
-      pendingDataPaths.delete(data.peerId)
-      debugLogger.info('WIFI_AWARE', `Data Path lost peer=${data.peerId.slice(0, 16)}`)
-    })
-
-    const l5 = await WifiAware.addListener('networkUnavailable', (data: NetworkLostEvent) => {
-      tcpPort.value = null
-      pendingDataPaths.delete(data.peerId)
-      error.value = 'WiFi Aware network unavailable'
-      debugLogger.warn('WIFI_AWARE', `Network unavailable peer=${data.peerId.slice(0, 16)}`)
-    })
-
-    const l6 = await WifiAware.addListener('sessionTerminated', () => {
-      isPublishing.value  = false
-      isSubscribing.value = false
-      pendingDataPaths.clear()
-      chunkBuffers.clear()
-      debugLogger.warn('WIFI_AWARE', 'Session terminated')
-    })
-
-    const l7 = await WifiAware.addListener('fileReceived', (data: FileReceivedEvent) => {
-      debugLogger.success('WIFI_AWARE', `File received: ${data.fileName} (${data.size}B)`)
-      onFileReceived?.(data)
-    })
-
-    const l8 = await WifiAware.addListener('messageSendFailed',
-      (data: { mid: string; peerId: string; errorCode?: number; reason?: string; elapsedMs?: number; session?: string; peerHandleCount?: number }) => {
-        // チャンクIDから元メッセージIDを復元（例: "abc#2" → "abc"）
-        const originalMid = data.mid.includes('#') ? data.mid.split('#')[0] : data.mid
-        const errCode = data.errorCode != null ? `code=${data.errorCode}` : 'code=unknown'
-        const errReason = data.reason ? ` (${data.reason})` : ''
-        // errorCodeの意味:
-        //   1 = STATUS_NO_OPP (機会なし/相手が応答しない)
-        //   2 = STATUS_QUEUE_FULL (送信キュー満杯)
-        //   3 = STATUS_UNSPECIFIED (不明なエラー)
-        const elapsed = data.elapsedMs != null ? ` elapsed=${data.elapsedMs}ms` : ''
-        const session = data.session ? ` session=${data.session}` : ''
-        const handles = data.peerHandleCount != null ? ` handles=${data.peerHandleCount}` : ''
-        debugLogger.warn('WIFI_AWARE',
-          `Send failed ${errCode}${errReason}${elapsed}${session}${handles}`,
-          `mid=${originalMid.slice(0, 16)} peer=${data.peerId.slice(0, 16)}`)
-        // BLEフォールバックコールバックを呼ぶ
-        onSendFailed?.(originalMid, data.peerId)
-      }
-    )
-
-    listeners.push(l1, l2, l3, l4, l5, l6, l7, l8)
+  // 全チャンク到達 → index順に結合
+  if (buf.nackTimer) clearTimeout(buf.nackTimer)
+  const parts: string[] = []
+  for (let i = 0; i < buf.total; i++) {
+    const part = buf.received.get(i)
+    if (part === undefined) return { kind: 'partial', mid: gid }
+    parts.push(part)
   }
+  _buffers.delete(gid)
 
-  // ── クリーンアップ ────────────────────────────────────────────────
-  onUnmounted(() => {
-    listeners.forEach(l => l.remove())
-    listeners.length = 0
-    stopSession()
-  })
+  if (seenIds.has(gid)) return { kind: 'partial', mid: gid }  // メッセージ単位の重複
+  markSeen(gid)
 
-  // ── 公開API ───────────────────────────────────────────────────────
-  return {
-    isAvailable, isPublishing, isSubscribing,
-    peers, messages, tcpPort, error,
-    setOnFileReceived: (cb: FileReceivedCallback)  => { onFileReceived = cb },
-    setOnTextMessage:  (cb: TextMessageCallback)   => { onTextMessage  = cb },
-    setOnSendFailed:   (cb: SendFailedCallback)    => { onSendFailed   = cb },
-    checkAvailability,
-    startPublish,
-    startSubscribe,
-    sendMessage,
-    sendFile,
-    requestNetwork,
-    stopSession,
+  return { kind: 'complete', mid: gid, src: buf.src ?? undefined, content: parts.join('') }
+}
+
+// ── 対応チェック ─────────────────────────────────────────────────
+export async function checkAwareAvailability(): Promise<{ available: boolean; reason?: string }> {
+  try {
+    const r = await WifiAware.isAvailable()
+    return { available: !!r.available, reason: (r as any).reason }
+  } catch (e) {
+    return { available: false, reason: String(e) }
   }
 }

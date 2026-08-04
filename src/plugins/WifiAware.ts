@@ -56,20 +56,33 @@ export interface NetworkLostEvent {
 
 export interface FileReceivedEvent {
   peerId: string
+  /** 転送単位のグループID(file_metaと対応) */
+  gid: string
   fileName: string
   mimeType: string
   size: number
-  data: string  // data:mime;base64,xxx
+  /** base64(生バイト列)。E2EE経路ではsealされた文字列のバイト列 */
+  data: string
+}
+
+/** file_meta受信(受信側がacceptFileを呼ぶとハンドシェイクが進む) */
+export interface FileOfferEvent {
+  peerId: string
+  gid: string
+  fileName: string
+  mimeType: string
+  size: number
 }
 
 export interface FileSentEvent {
   peerId: string
-  fileName: string
+  gid: string
   size: number
 }
 
 export interface FileErrorEvent {
   peerId: string
+  gid?: string
   error: string
 }
 
@@ -97,24 +110,31 @@ export interface WifiAwarePlugin {
    */
   sendMessage(options: WifiAwareSendOptions): Promise<WifiAwareStatusResult>
 
-  /**
-   * TCP用WiFi Awareネットワークを確立（ファイル転送向け）
-   * 成功時に networkAvailable イベントが発火
-   */
-  requestNetwork(options: WifiAwareNetworkOptions): Promise<WifiAwareStatusResult>
-
   /** セッションをすべて停止・クリーンアップ */
   stopSession(): Promise<WifiAwareStatusResult>
 
   /**
-   * WiFi Aware TCP Data Path経由でファイルを送信（高速・数百Mbps）
-   * NAN Messageと違い255バイト制限なし
+   * WiFi Aware TCP Data Path経由でファイルを送信（高速・255B制限なし）。
+   * file_meta送信→受信側のacceptFile→DataPath確立→TCP送出まで一括で行う。
+   * pskはgetAwarePsk(peerPubkey)で導出したペア固有値を渡す(必須)。
    */
   sendFile(options: {
     peerId: string
     fileName: string
-    data: string       // data:mime;base64,xxx 形式
+    data: string       // base64 or data:mime;base64,xxx
     mimeType: string
+    psk: string
+  }): Promise<WifiAwareStatusResult>
+
+  /**
+   * 受信側: fileOfferイベントを受けて転送を承諾する。
+   * Initiatorとして DataPath を確立しTCP受信、完了時にfileReceivedが発火。
+   */
+  acceptFile(options: {
+    peerId: string
+    gid: string
+    psk: string
+    expectedSize: number
   }): Promise<WifiAwareStatusResult>
 
   // ── イベントリスナー ──────────────────────────────────
@@ -129,18 +149,6 @@ export interface WifiAwarePlugin {
   addListener(
     event: 'messageReceived',
     listenerFunc: (data: MessageReceivedEvent) => void
-  ): Promise<{ remove: () => void }>
-
-  /** TCP用ネットワークが確立されたとき */
-  addListener(
-    event: 'networkAvailable',
-    listenerFunc: (data: NetworkAvailableEvent) => void
-  ): Promise<{ remove: () => void }>
-
-  /** TCP用ネットワークが切断されたとき */
-  addListener(
-    event: 'networkLost',
-    listenerFunc: (data: NetworkLostEvent) => void
   ): Promise<{ remove: () => void }>
 
   /** セッションが予期せず終了したとき */
@@ -174,6 +182,12 @@ export interface WifiAwarePlugin {
     }) => void
   ): Promise<{ remove: () => void }>
 
+  /** file_meta受信(転送のオファー) */
+  addListener(
+    event: 'fileOffer',
+    listenerFunc: (data: FileOfferEvent) => void
+  ): Promise<{ remove: () => void }>
+
   /** ファイル受信完了 */
   addListener(
     event: 'fileReceived',
@@ -203,7 +217,7 @@ export const WifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
     startSubscribe: async () => { throw new Error('WiFi Aware is not available on web') },
     sendMessage: async () => { throw new Error('WiFi Aware is not available on web') },
     sendFile: async () => { throw new Error('WiFi Aware is not available on web') },
-    requestNetwork: async () => { throw new Error('WiFi Aware is not available on web') },
+    acceptFile: async () => { throw new Error('WiFi Aware is not available on web') },
     stopSession: async () => ({ status: 'stopped' }),
     addListener: async () => ({ remove: () => {} }),
   },

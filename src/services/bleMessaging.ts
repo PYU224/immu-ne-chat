@@ -1,32 +1,35 @@
 /**
- * bleMessaging.ts
- * BLE メッシュ経由での接続リクエスト・チャットメッセージ送受信
+ * bleMessaging.ts — BLEメッシュ経由の接続リクエスト・メッセージ送受信 (プロトコルv3)
  *
- * プロトコル: MeshMessage.payload = Base64(JSON)
- * {
- *   t: 'cr' | 'ca' | 'cd' | 'msg'   // connect_request/accept/decline/message
- *   dn: string   // displayName
- *   h:  string   // handle
- *   c:  string   // content (msgの場合)
- *   av?: string  // avatarUri
- * }
+ * 【2026-07-18 v3 全面書き換え】後方互換なし。全端末を同時に更新すること。
+ *
+ * MeshMessage.payload = Base64(JSON):
+ *   { v: 3, t: 'msg'|'ack'|'cr'|'ca'|'cd'|'sync', c: <ENCv2 sealed>, mid?: string }
+ *
+ * 変更点:
+ *   - 暗号化必須(fail-closed)。cが復号できないパケットは全type破棄。
+ *     復号成功 = 会話鍵保持者であることの認証を兼ねる。
+ *   - dn/h/av の平文送信を廃止(パッシブ盗聴へのメタデータ漏洩対策)。
+ *     crの表示名等は c の暗号化ペイロード内 {dn,h,av} に移動。
+ *   - ネイティブ自動ACK(MSG_ACK・平文msgId=偽装可能)を廃止し、
+ *     JSレイヤーの暗号化ACK t:'ack', c=seal({mid}) に統一。
+ *   - 旧NIP-04・平文受理・enc/encvフラグは全削除。
  */
 
 import { bleService } from './bleService'
 import { debugLogger } from './debugLogger'
-import { encryptBlePayload, decryptBlePayload } from './bleEncryption'
+import { sealForPeer, openFromPeer, isSealed } from './transportCrypto'
 import type { MeshMessage } from '../../ble-mesh-plugin/src/definitions'
 
-export type BlePayloadType = 'cr' | 'ca' | 'cd' | 'msg' | 'sync'
+export const BLE_PROTOCOL_VERSION = 3
+
+export type BlePayloadType = 'msg' | 'ack' | 'cr' | 'ca' | 'cd' | 'sync'
 
 export interface BlePayload {
+  v: number          // プロトコルバージョン(3)
   t: BlePayloadType
-  dn: string     // displayName
-  h: string      // handle
-  c?: string     // content（msg時、平文 or 暗号化済み）
-  av?: string    // avatarUri
-  enc?: boolean  // trueのとき c は暗号化済み (E2EE)
-  mid?: string   // message ID（BLE↔Nostr重複排除用）
+  c: string          // ENCv2/ENCv2L sealed(必須)
+  mid?: string       // message ID（重複排除・ACK対応付け用）
 }
 
 export interface IncomingBleRequest {
@@ -40,32 +43,27 @@ export interface IncomingBleRequest {
 
 export interface IncomingBleMessage {
   fromPubkey: string
+  /** 復号済みコンテンツ */
   content: string
   transport: 'ble'
   ts: number
-  mid?: string   // message ID（重複排除用）
-  type?: string  // 'msg_ack' など特殊パケット種別
+  mid?: string
 }
 
 export class BleMessagingService {
   onConnectRequest?: (req: IncomingBleRequest) => void
   onConnectResponse?: (fromPubkey: string, accepted: boolean) => void
+  /** 復号済みチャットメッセージ */
   onMessage?: (msg: IncomingBleMessage) => void
-  /** WiFi Direct 招待受信コールバック (type='wd_invite', payload=WD MACアドレス) */
-  onWdInvite?: (fromPubkey: string, wdAddress: string) => void
-  /** 同一アカウント端末からの同期ペイロード受信コールバック */
+  /** 暗号化ACK受信: 元メッセージmid */
+  onAck?: (fromPubkey: string, mid: string) => void
+  /** 同一アカウント端末からの同期ペイロード(復号済み) */
   onSyncMessage?: (payload: string) => void
 
   private myPubkey = ''
-  private myPrivkey = ''   // E2EE暗号化に使用（hex）
-  private myDisplayName = ''
-  private myHandle = ''
 
-  setup(pubkey: string, displayName: string, handle: string, privkey = '') {
+  setup(pubkey: string) {
     this.myPubkey = pubkey
-    this.myPrivkey = privkey
-    this.myDisplayName = displayName
-    this.myHandle = handle
   }
 
   /** bleServiceのmessageReceivedハンドラに登録 */
@@ -73,178 +71,177 @@ export class BleMessagingService {
     bleService.onMessageReceived = (msg: MeshMessage, fromAddress: string, hopCount: number) => {
       void this.handleIncoming(msg, fromAddress, hopCount)
     }
-    debugLogger.info('BLE', 'BleMessaging: attached to bleService.onMessageReceived')
+    debugLogger.info('BLE', 'BleMessaging: attached to bleService.onMessageReceived (v3)')
   }
 
   private async handleIncoming(msg: MeshMessage, fromAddress: string, hopCount: number) {
     if (!msg.srcPubkey) return
-
-    // wd_invite: payload はWiFi Direct MACアドレス（base64 JSONではない）
-    // bleService.sendToAddress(..., 'wd_invite') で送られてくる
-    // MSG_ACK: BleMeshService から JS に渡された ACK パケット
-    // payload に元メッセージの msgId が入っている
-    if ((msg.type as string) === 'msg_ack') {
-      debugLogger.success('BLE', `BleMessaging: ACK received for ${msg.payload.slice(0,16)}`)
-      this.onMessage?.({
-        fromPubkey: msg.srcPubkey,
-        content: msg.payload,   // original msgId
-        transport: 'ble',
-        ts: Date.now(),
-        type: 'msg_ack',
-      })
-      return
-    }
-
-    if (msg.type === 'wd_invite') {
-      // 自分が送ったwd_inviteがメッシュでエコーバックされてくるケースを除外
-      if (msg.srcPubkey === this.myPubkey) return
-      const wdAddress = msg.payload?.trim() ?? ''
-      if (wdAddress) {
-        debugLogger.info('BLE', `BleMessaging: wd_invite from ${msg.srcPubkey.slice(0, 16)}`,
-          `wdAddr=${wdAddress}`)
-        this.onWdInvite?.(msg.srcPubkey, wdAddress)
-      } else {
-        debugLogger.warn('BLE', 'BleMessaging: wd_invite received but payload empty')
-      }
-      return
-    }
-
-    if (msg.type !== 'message') return
+    if (msg.type !== 'message') return  // announce等はネイティブ/別経路で処理
 
     let payload: BlePayload
     try {
-      const json = this._fromBase64(msg.payload)
-      payload = JSON.parse(json)
+      payload = JSON.parse(this._fromBase64(msg.payload))
     } catch {
-      debugLogger.warn('BLE', 'BleMessaging: failed to parse payload', msg.payload?.slice(0, 50))
+      debugLogger.warn('BLE', 'BleMessaging: unparsable payload — discarded')
       return
     }
 
-    // E2EE復号: enc=true のメッセージは暗号化済みコンテンツを復号
-    if (payload.enc && payload.c && this.myPrivkey && msg.srcPubkey) {
-      try {
-        payload.c = await decryptBlePayload(this.myPrivkey, msg.srcPubkey, payload.c)
-      } catch (e: any) {
-        debugLogger.warn('BLE', 'BleMessaging: E2EE decrypt failed', e?.message)
-        return  // 復号失敗は握り潰し（改竄・盗聴防止）
-      }
-    }
-
-    debugLogger.info('BLE', `BleMessaging: received type=${payload.t}`,
-      `from=${payload.h} hops=${hopCount}`)
-
-    // type='sync': 同一アカウント端末からのプロフィール同期
-    if (payload.t === 'sync' && payload.c) {
-      this.onSyncMessage?.(payload.c)
+    // v3厳格検証: バージョン・暗号化必須
+    if (payload.v !== BLE_PROTOCOL_VERSION || typeof payload.c !== 'string' || !isSealed(payload.c)) {
+      debugLogger.warn('BLE',
+        `BleMessaging: non-v3/unsealed packet from ${msg.srcPubkey.slice(0, 12)} — discarded (旧バージョンは非対応)`)
       return
     }
+
+    // 復号 = 認証。失敗は改竄・なりすまし・鍵不一致とみなし破棄。
+    let plain: string
+    try {
+      const opened = await openFromPeer(msg.srcPubkey, payload.c)
+      if (!opened.encrypted) throw new Error('unsealed content')
+      plain = opened.plaintext
+    } catch (e: any) {
+      debugLogger.warn('BLE', `BleMessaging: decrypt failed (t=${payload.t}) — discarded`, e?.message)
+      return
+    }
+
+    debugLogger.info('BLE', `BleMessaging: received t=${payload.t}`,
+      `from=${msg.srcPubkey.slice(0, 12)} hops=${hopCount}`)
 
     switch (payload.t) {
-      case 'cr': // connect_request
-        this.onConnectRequest?.({
+      case 'msg':
+        this.onMessage?.({
           fromPubkey: msg.srcPubkey,
-          fromDeviceAddress: fromAddress,
-          displayName: payload.dn,
-          handle: payload.h,
-          avatarUri: payload.av,
+          content: plain,
           transport: 'ble',
+          ts: Date.now(),
+          mid: payload.mid,
         })
         break
 
-      case 'ca': // connect_accept
-        debugLogger.success('BLE', `connect_accept from ${payload.h}`)
+      case 'ack': {
+        // plain = JSON {mid}
+        try {
+          const ack = JSON.parse(plain)
+          if (typeof ack.mid === 'string' && ack.mid) {
+            this.onAck?.(msg.srcPubkey, ack.mid)
+          }
+        } catch {
+          debugLogger.warn('BLE', 'BleMessaging: malformed ack — discarded')
+        }
+        break
+      }
+
+      case 'cr': {
+        // plain = JSON {dn, h, av?}
+        let meta = { dn: '', h: '', av: undefined as string | undefined }
+        try { meta = { ...meta, ...JSON.parse(plain) } } catch { /* メタなしでも受理 */ }
+        this.onConnectRequest?.({
+          fromPubkey: msg.srcPubkey,
+          fromDeviceAddress: fromAddress,
+          displayName: meta.dn,
+          handle: meta.h,
+          avatarUri: meta.av,
+          transport: 'ble',
+        })
+        break
+      }
+
+      case 'ca':
+        debugLogger.success('BLE', `connect_accept from ${msg.srcPubkey.slice(0, 12)}`)
         this.onConnectResponse?.(msg.srcPubkey, true)
         break
 
-      case 'cd': // connect_decline
-        debugLogger.info('BLE', `connect_decline from ${payload.h}`)
+      case 'cd':
+        debugLogger.info('BLE', `connect_decline from ${msg.srcPubkey.slice(0, 12)}`)
         this.onConnectResponse?.(msg.srcPubkey, false)
         break
 
-      case 'msg': // chat message
-        if (payload.c) {
-          this.onMessage?.({
-            fromPubkey: msg.srcPubkey,
-            content: payload.c,
-            transport: 'ble',
-            ts: Date.now(),
-            mid: payload.mid,
-          })
-        }
+      case 'sync':
+        this.onSyncMessage?.(plain)
         break
     }
   }
 
-  /** BLE経由で接続リクエスト送信 */
-  async sendConnectRequest(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._send(deviceAddress, dstPubkey, { t: 'cr', dn: this.myDisplayName, h: this.myHandle })
-  }
+  // ── 送信API ─────────────────────────────────────────────────────
+  // 全て fail-closed: 暗号化できなければ送らない(falseを返す)。
 
-  /** BLE経由で接続承認
-   * fromDeviceAddressはcrメッセージの送信元MACだが、Androidのランダム化MACの影響で
-   * 送信可能なアドレスと一致しない場合がある。
-   * そのため _sendToAllDevices でpubkeyから全既知アドレスを試みる。
-   */
-  async sendConnectAccept(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._sendToAllDevices(deviceAddress, dstPubkey, { t: 'ca', dn: this.myDisplayName, h: this.myHandle })
-  }
-
-  /** BLE経由で接続拒否 */
-  async sendConnectDecline(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._sendToAllDevices(deviceAddress, dstPubkey, { t: 'cd', dn: this.myDisplayName, h: this.myHandle })
-  }
-
-  /** BLE経由でチャットメッセージ送信（E2EE暗号化）
-   * 同一pubkeyの複数端末（スマホ＋タブレット等）がある場合は全端末に送信する。
-   * deviceAddress は fallback用（peerMapに登録前など）。
-   */
+  /** チャットメッセージ送信(同一pubkeyの全端末へ) */
   async sendMessage(deviceAddress: string, dstPubkey: string, content: string, msgId?: string): Promise<boolean> {
-    let encContent = content
-    let isEncrypted = false
-    if (this.myPrivkey && dstPubkey) {
-      try {
-        encContent = await encryptBlePayload(this.myPrivkey, dstPubkey, content)
-        isEncrypted = true
-      } catch (e: any) {
-        debugLogger.warn('BLE', 'E2EE encrypt failed, sending plaintext', e?.message)
-      }
-    }
-    const blePayload = {
-      t: 'msg' as const, dn: this.myDisplayName, h: this.myHandle,
-      c: encContent, enc: isEncrypted, mid: msgId,
-    }
-    return this._sendToAllDevices(deviceAddress, dstPubkey, blePayload)
+    return this._sealAndSend(deviceAddress, dstPubkey, 'msg', content, msgId, true)
   }
 
-  /** 特定の1アドレスだけにメッセージを送る（WiFi Aware成功時のBLE-only端末向け）
-   * bleMessaging.sendMessage は全デバイスに送るが、
-   * このメソッドは指定アドレスにのみ送る。
-   */
-  async sendMessageToAddress(deviceAddress: string, dstPubkey: string, content: string, msgId?: string): Promise<boolean> {
-    let encContent = content
-    let isEncrypted = false
-    if (this.myPrivkey && dstPubkey) {
-      try {
-        encContent = await encryptBlePayload(this.myPrivkey, dstPubkey, content)
-        isEncrypted = true
-      } catch (e: any) {
-        debugLogger.warn('BLE', 'E2EE encrypt failed, sending plaintext', e?.message)
-      }
-    }
-    const blePayload = {
-      t: 'msg' as const, dn: this.myDisplayName, h: this.myHandle,
-      c: encContent, enc: isEncrypted, mid: msgId,
-    }
-    return this._send(deviceAddress, dstPubkey, blePayload)
+  /** 暗号化ACK送信(配達確認。偽装にはNIP-44会話鍵が必要) */
+  async sendAck(deviceAddress: string, dstPubkey: string, originalMid: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'ack', JSON.stringify({ mid: originalMid }), undefined, true)
   }
 
-  /** 同期ペイロードをBLE経由で送信（E2EE不要・type='sync'）
-   * 同一アカウントの全端末に同期するため、全デバイスアドレスに送信する。
-   */
+  /** 接続リクエスト(表示名等は暗号化ペイロード内) */
+  async sendConnectRequest(deviceAddress: string, dstPubkey: string,
+                           dn: string, h: string, av?: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'cr',
+      JSON.stringify({ dn, h, ...(av ? { av } : {}) }), undefined, false)
+  }
+
+  /** 接続承認(全既知アドレスへ) */
+  async sendConnectAccept(deviceAddress: string, dstPubkey: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'ca', '{}', undefined, true)
+  }
+
+  /** 接続拒否 */
+  async sendConnectDecline(deviceAddress: string, dstPubkey: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'cd', '{}', undefined, true)
+  }
+
+  /** 同一アカウント端末への同期ペイロード送信 */
   async sendRawMessage(deviceAddress: string, dstPubkey: string, payload: string): Promise<boolean> {
-    return this._sendToAllDevices(deviceAddress, dstPubkey, {
-      t: 'sync', dn: this.myDisplayName, h: this.myHandle, c: payload,
-    })
+    return this._sealAndSend(deviceAddress, dstPubkey, 'sync', payload, undefined, true)
+  }
+
+  // ── 内部 ────────────────────────────────────────────────────────
+
+  private async _sealAndSend(
+    fallbackAddress: string, dstPubkey: string, t: BlePayloadType,
+    plain: string, mid: string | undefined, toAllDevices: boolean,
+  ): Promise<boolean> {
+    let sealed: string
+    try {
+      sealed = await sealForPeer(dstPubkey, plain)
+    } catch (e: any) {
+      debugLogger.error('BLE', `E2EE encrypt failed (t=${t}) — send aborted (fail-closed)`, e?.message)
+      return false
+    }
+    const payload: BlePayload = { v: BLE_PROTOCOL_VERSION, t, c: sealed, ...(mid ? { mid } : {}) }
+    return toAllDevices
+      ? this._sendToAllDevices(fallbackAddress, dstPubkey, payload)
+      : this._send(fallbackAddress, dstPubkey, payload)
+  }
+
+  /** 同一pubkeyの全デバイスアドレスに送信。1台でも成功したらtrue。
+   * アドレス未登録時はfallbackAddressに送る。
+   * (Androidのランダム化MACでcr送信元MACと送信可能アドレスが一致しない
+   *  ことがあるため、pubkey→全既知アドレスを試す) */
+  private async _sendToAllDevices(
+    fallbackAddress: string, dstPubkey: string, payload: BlePayload,
+  ): Promise<boolean> {
+    const addresses = bleService.getAllDeviceAddressesByPubkey(dstPubkey)
+    const targets = addresses.length > 0 ? addresses : [fallbackAddress]
+    if (targets.length === 0 || !targets[0]) return false
+    const results = await Promise.all(targets.map(addr => this._send(addr, dstPubkey, payload)))
+    return results.some(Boolean)
+  }
+
+  private async _send(deviceAddress: string, dstPubkey: string, payload: BlePayload): Promise<boolean> {
+    if (!deviceAddress) return false
+    try {
+      const b64 = this._toBase64(JSON.stringify(payload))
+      await bleService.sendToAddress(deviceAddress, this.myPubkey, dstPubkey, b64, 'message', 3)
+      debugLogger.success('BLE', `BleMessaging: sent t=${payload.t}`,
+        `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
+      return true
+    } catch (e: any) {
+      debugLogger.error('BLE', `BleMessaging: send failed t=${payload.t}`, e?.message)
+      return false
+    }
   }
 
   // ── Unicode対応 Base64 ──
@@ -260,43 +257,6 @@ export class BleMessagingService {
     const bytes = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
     return new TextDecoder().decode(bytes)
-  }
-
-  /** 同一pubkeyの全デバイスアドレスに送信する内部ヘルパー。
-   * bleService.getAllDeviceAddressesByPubkey で複数端末を取得し、
-   * 全台に送信する。1台でも成功したら true を返す。
-   * アドレスが1件も登録されていない場合は fallbackAddress に送信する。
-   */
-  private async _sendToAllDevices(
-    fallbackAddress: string,
-    dstPubkey: string,
-    payload: BlePayload,
-  ): Promise<boolean> {
-    const addresses = bleService.getAllDeviceAddressesByPubkey(dstPubkey)
-    const targets = addresses.length > 0 ? addresses : [fallbackAddress]
-
-    if (addresses.length > 1) {
-      debugLogger.info('BLE',
-        `BleMessaging: multi-device send type=${payload.t}`,
-        `dst=${dstPubkey.slice(0, 16)} devices=${targets.length}`)
-    }
-
-    const results = await Promise.all(targets.map(addr => this._send(addr, dstPubkey, payload)))
-    return results.some(Boolean)
-  }
-
-  private async _send(deviceAddress: string, dstPubkey: string, payload: BlePayload): Promise<boolean> {
-    try {
-      const json = JSON.stringify(payload)
-      const b64 = this._toBase64(json)  // Unicode対応
-      await bleService.sendToAddress(deviceAddress, this.myPubkey, dstPubkey, b64, 'message', 3)
-      debugLogger.success('BLE', `BleMessaging: sent type=${payload.t}`,
-        `to=${deviceAddress} dst=${dstPubkey.slice(0,16)}`)
-      return true
-    } catch (e: any) {
-      debugLogger.error('BLE', `BleMessaging: send failed type=${payload.t}`, e?.message)
-      return false
-    }
   }
 }
 

@@ -13,10 +13,15 @@ import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import { marked } from 'marked'
 import type { Conversation, Message, PeerProfile, ExportFormat } from '@/types'
 import { nostrService } from '@/services/nostrService'
-import { bleMessaging } from '@/services/bleMessaging'
-import { WifiAware } from '@/plugins/WifiAware'
 import { bleService } from '@/services/bleService'
+import { transportSend } from '@/composables/useTransport'
 import { useSettingsStore } from '@/stores/settings'
+import {
+  loadConversations as storageLoadConversations,
+  saveConversations as storageSaveConversations,
+  loadMessages as storageLoadMessages,
+  saveMessages as storageSaveMessages,
+} from '@/services/storage'
 import { debugLogger } from '@/services/debugLogger'
 
 const CONVERSATIONS_KEY = 'immunechat_conversations'
@@ -54,12 +59,11 @@ export const useConversationsStore = defineStore('conversations', () => {
   // ---------- 初期化 ----------
 
   async function load() {
-    // 会話リストを復元
-    const { value: convValue } = await Preferences.get({ key: CONVERSATIONS_KEY })
-    if (convValue) {
-      const arr: Conversation[] = JSON.parse(convValue)
-      arr.forEach((c) => conversations.value.set(c.id, c))
-    }
+    // 会話リストを復元(SQLite。旧Preferencesキーからの移行も内部で処理)
+    const convArr = await storageLoadConversations()
+    convArr.forEach((c) => conversations.value.set(c.id, c))
+    // 旧・店独自キー(immunechat_conversations)からの一回限りの取り込み
+    await _migrateLegacyStoreKeys()
 
     // 連絡先・フォロー・ブロックを復元
     const { value: contactValue } = await Preferences.get({ key: CONTACTS_KEY })
@@ -95,7 +99,8 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
     for (const id of invalidIds) {
       conversations.value.delete(id)
-      await Preferences.remove({ key: `msgs_${id}` })
+      await storageSaveMessages(id, [])  // 空保存でSQLite側の当該行も掃除
+      await Preferences.remove({ key: `msgs_${id}` })  // 旧キーの掃除
     }
     if (invalidIds.length > 0) await _saveConversations()
 
@@ -110,12 +115,37 @@ export const useConversationsStore = defineStore('conversations', () => {
       pendingQueue.value = allQueued.filter((m: any) => m.expiresAt > now)
       debugLogger.info('APP', `pendingQueue restored: ${pendingQueue.value.length} msgs`)
     }
-    // 各会話のメッセージを復元
+    // 各会話のメッセージを復元(SQLite)
     for (const conv of conversations.value.values()) {
-      const { value: msgValue } = await Preferences.get({ key: `msgs_${conv.id}` })
-      if (msgValue) {
-        messages.value.set(conv.id, JSON.parse(msgValue))
+      const msgs = await storageLoadMessages(conv.id)
+      if (msgs.length > 0) messages.value.set(conv.id, msgs)
+    }
+  }
+
+  /** 店独自の旧Preferencesキー(immunechat_conversations / msgs_<id>)を
+   * storage(SQLite)へ一回だけ取り込む。取り込み後は旧キーを削除。
+   * storage.ts側の移行(conversations / messages: プレフィックス)とは別系統。 */
+  async function _migrateLegacyStoreKeys() {
+    try {
+      const { value: convValue } = await Preferences.get({ key: CONVERSATIONS_KEY })
+      if (!convValue) return
+      const arr: Conversation[] = JSON.parse(convValue)
+      for (const c of arr) {
+        if (!conversations.value.has(c.id)) conversations.value.set(c.id, c)
+        const { value: msgValue } = await Preferences.get({ key: `msgs_${c.id}` })
+        if (msgValue) {
+          const msgs: Message[] = JSON.parse(msgValue)
+          await storageSaveMessages(c.id, msgs)
+          messages.value.set(c.id, msgs)
+        }
       }
+      await storageSaveConversations(Array.from(conversations.value.values()))
+      // 取り込み完了 → 旧キー削除
+      for (const c of arr) await Preferences.remove({ key: `msgs_${c.id}` })
+      await Preferences.remove({ key: CONVERSATIONS_KEY })
+      debugLogger.success('DB', `店独自キー移行完了: 会話${arr.length}件`)
+    } catch (e) {
+      debugLogger.warn('DB', `店独自キー移行スキップ: ${e}`)
     }
   }
 
@@ -390,17 +420,15 @@ export const useConversationsStore = defineStore('conversations', () => {
     debugLogger.info('APP', `retryAckWaiting: ${limited.length}/${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
     for (const [msgId, entry] of limited) {
       try {
-        const { bleMessaging } = await import('@/services/bleMessaging')
-        const { bleService } = await import('@/services/bleService')
-        const bleAddr = bleService.getDeviceAddressByPubkey(targetPubkey)
-        if (!bleAddr) break
-        const ok = await bleMessaging.sendMessage(bleAddr, targetPubkey, entry.content, msgId)
-        if (ok) {
-          debugLogger.success('APP', `ACK-retry sent: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
-          // sentAtを更新してクールダウンをリセット
+        // 2026-07-18: 統一送信経路(transportSend)に一本化。
+        // 以前はbleMessaging直呼びでBLEアドレス未登録だと即break、
+        // WiFi Aware経路も使われなかった。
+        const via = await transportSend(targetPubkey, entry.content, msgId, { allowNostr: false })
+        if (via) {
+          debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
           ackWaitingMap.value.set(msgId, { ...entry, sentAt: now })
         }
-        // GATTの書き込みキューが詰まらないよう500msインターバル
+        // 書き込みキューが詰まらないよう500msインターバル
         await new Promise(r => setTimeout(r, 500))
       } catch { break }
     }
@@ -556,40 +584,28 @@ export const useConversationsStore = defineStore('conversations', () => {
     debugLogger.warn('APP', `markSendFailed: queued ${messageId.slice(0,16)} for retry`, `retentionMs=${_pendingRetentionMs}`)
   }
 
+  const flushInFlight = new Set<string>()
+
   async function flushPendingQueue(targetPubkey?: string) {
     const now = Date.now()
     const toSend = pendingQueue.value.filter(m =>
       m.expiresAt > now && (!targetPubkey || m.peerPublicKey === targetPubkey)
     )
     if (toSend.length === 0) return
+    // 多重実行防止(以前はpeerDiscoveredとpeerFoundの両方から呼ばれ全件が二重送信されていた)
+    const flightKey = targetPubkey ?? '__all__'
+    if (flushInFlight.has(flightKey)) return
+    flushInFlight.add(flightKey)
+    try {
     debugLogger.info('APP', `flushPendingQueue: ${toSend.length} msgs`, targetPubkey?.slice(0,16) ?? 'all')
     const sentIds: string[] = []
     for (const item of toSend) {
-      let ok = false
-      // Transport 1: WiFi Aware（peerHandleが既に登録済みなら最速）
-      const isItemLarge = item.content.startsWith('__IMG__') || item.content.startsWith('__FILE__')
-      if (!isItemLarge) {
-        try {
-          await WifiAware.sendMessage({ peerId: item.peerPublicKey, data: item.content, mid: item.id })
-          ok = true
-          debugLogger.success('APP', `pending → WiFi Aware OK: ${item.id.slice(0,16)}`)
-        } catch {
-          // WiFi Aware未接続はフォールバック
-        }
-      }
-      // Transport 2: BLE
-      if (!ok) {
-        const bleAddr = bleService.getDeviceAddressByPubkey(item.peerPublicKey)
-        if (bleAddr) ok = await bleMessaging.sendMessage(bleAddr, item.peerPublicKey, item.content, item.id).catch(() => false)
-      }
-      // Transport 3: Nostr（BLE失敗時）
-      if (!ok) {
-        try {
-          const nostrPayload = JSON.stringify({ _mid: item.id, c: item.content })
-          await nostrService.sendEncryptedDM(item.peerPublicKey, nostrPayload)
-          ok = true
-        } catch { }
-      }
+      // 2026-07-18: 統一送信経路に一本化。
+      // 以前は生のWifiAware.sendMessageを直接呼んでおり「暗号化なし・
+      // チャンク分割なし」= 255B超で即死 or 平文送信になっていた。
+      const via = await transportSend(item.peerPublicKey, item.content, item.id)
+      const ok = via !== null
+      if (ok) debugLogger.success('APP', `pending → ${via} OK: ${item.id.slice(0,16)}`)
       if (ok) {
         sentIds.push(item.id)
         const conv = getOrCreateConversation(item.peerPublicKey)
@@ -601,6 +617,9 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
     pendingQueue.value = pendingQueue.value.filter(m => !sentIds.includes(m.id))
     await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
+    } finally {
+      flushInFlight.delete(flightKey)
+    }
   }
 
   // ---------- メッセージ取り消し ----------
@@ -627,14 +646,8 @@ export const useConversationsStore = defineStore('conversations', () => {
     // 相手への取り消し通知を送信
     if (peerPubkey) {
       const retractPayload = JSON.stringify({ type: 'immunechat_retract', msgId: messageId })
-      const bleAddr = bleService.getDeviceAddressByPubkey(peerPubkey)
-      let notified = false
-      if (bleAddr) {
-        notified = await bleMessaging.sendMessage(bleAddr, peerPubkey, retractPayload).catch(() => false)
-      }
-      if (!notified) {
-        nostrService.sendEncryptedDM(peerPubkey, retractPayload).catch(() => {})
-      }
+      const retractMid = `rt_${Math.random().toString(36).slice(2, 10)}`
+      await transportSend(peerPubkey, retractPayload, retractMid).catch(() => null)
     }
     debugLogger.success('APP', `unsendMessage: retracted ${messageId}`)
     return true
@@ -762,21 +775,18 @@ export const useConversationsStore = defineStore('conversations', () => {
   async function deleteConversation(conversationId: string) {
     conversations.value.delete(conversationId)
     messages.value.delete(conversationId)
-    // Preferencesからメッセージも削除
-    await Preferences.remove({ key: `msgs_${conversationId}` })
+    await storageSaveMessages(conversationId, [])  // SQLite側の当該メッセージを削除
+    await Preferences.remove({ key: `msgs_${conversationId}` })  // 旧キーの掃除
     await _saveConversations()
   }
 
   async function _saveConversations() {
-    const arr = Array.from(conversations.value.values())
-    await Preferences.set({ key: CONVERSATIONS_KEY, value: JSON.stringify(arr) })
+    // 2026-07-19: storage.ts経由でSQLiteへ(Web/失敗時はPreferencesに自動フォールバック)
+    await storageSaveConversations(Array.from(conversations.value.values()))
   }
 
   async function _saveMessages(conversationId: string, msgs: Message[]) {
-    await Preferences.set({
-      key: `msgs_${conversationId}`,
-      value: JSON.stringify(msgs),
-    })
+    await storageSaveMessages(conversationId, msgs)
   }
 
   async function _saveContacts() {

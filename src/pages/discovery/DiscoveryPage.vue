@@ -397,7 +397,13 @@ async function sendRequest() {
     const bleAddress = bleService.getDeviceAddressByPubkey(targetPubkey)
     if (bleAddress) {
       debugLogger.info('APP', `sendConnectRequest via BLE → ${peer.handle ?? targetPubkey.slice(0,16)}`)
-      sent = await bleMessaging.sendConnectRequest(bleAddress, targetPubkey)
+      // v3: 表示名等は暗号化ペイロード内で送る(平文メタデータ漏洩対策)
+      sent = await bleMessaging.sendConnectRequest(
+        bleAddress, targetPubkey,
+        accountStore.account?.displayName ?? '',
+        accountStore.account?.handle ?? '',
+        accountStore.account?.avatarUri || undefined,
+      )
       if (sent) debugLogger.success('APP', 'BLE connect request sent')
       else debugLogger.warn('APP', 'BLE connect request failed, trying Nostr...')
     }

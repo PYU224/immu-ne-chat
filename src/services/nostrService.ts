@@ -49,12 +49,15 @@ const NIP50_RELAYS = [
   'wss://nostr.wine',
 ]
 
+// 2026-07-18更新: 実機テストで relay.nostr.band / relay.snort.social が
+// 応答なし(empty)だったため入れ替え。NIP-17(kind:1059 gift wrap)を
+// 受け付ける汎用リレーを優先。リレーは設定画面から変更可能。
 export const DEFAULT_RELAYS = [
   'wss://relay.damus.io',
   'wss://nos.lol',
-  'wss://relay.nostr.band',
+  'wss://relay.primal.net',
+  'wss://relay.0xchat.com',
   'wss://nostr.mom',
-  'wss://relay.snort.social',
 ]
 
 const GEOHASH_PRECISION_MAP = [
@@ -199,32 +202,33 @@ export class NostrService {
       hexToBytes(wrapKey.privateKey)
     )
 
-    // ACK確認: 少なくとも1リレーがOKを返すまで待つ（最大8秒）。すべてのリレー(設定 + フォールバック)に送信
+    // ACK確認: 少なくとも1リレーがOK(true)を返すまで待つ（最大8秒）。
+    // ★ 2026-07-19 重大修正: nostr-toolsのpool.publish()が返すPromiseは
+    // 「resolve = リレーがOK(true)で受理」「reject = OK(false)や接続失敗」であり、
+    // resolve値は理由文字列(成功時は空が正常)。以前は空文字列を失敗扱いに
+    // していたため、実際にはリレーに届いているのに全滅と誤判定して例外を投げ、
+    // 全メッセージが保留中に落ちていた(実機ログの「relay response: (empty)」×N
+    // →「all relays failed」はすべてこの誤判定)。
     const allSendRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
     const pubResults = this.pool.publish(allSendRelays, wrap)
     let ackOk = false
     const ackPromise = Promise.any(
-      pubResults.map((p: Promise<string>) =>
-        p.then((result: string) => {
-          const isError = !result || result.includes('failure') || result.includes('error') || result.includes('timeout')
-          if (isError) {
-            debugLogger.warn('NOSTR', `relay response: ${result || '(empty)'}`)
-          } else {
-            debugLogger.success('NOSTR', `relay response: ${result}`)
-          }
-          if (isError) throw new Error(result)
-          return result
+      pubResults.map((p: Promise<string>, i: number) =>
+        p.then((reason: string) => {
+          // resolve = 受理。理由は空でも成功。
+          debugLogger.success('NOSTR', `relay OK: ${allSendRelays[i]}`, reason || '')
+          return allSendRelays[i]
+        }).catch((err: any) => {
+          debugLogger.warn('NOSTR', `relay NG: ${allSendRelays[i]}`, String(err?.message ?? err))
+          throw err
         })
       )
     ).then(url => { ackOk = true; debugLogger.success('NOSTR', `relay ACK OK: ${url}`); return url })
-     .catch(() => { debugLogger.warn('NOSTR', 'all relays failed or timed out'); return null })
+     .catch(() => { debugLogger.warn('NOSTR', 'all relays rejected or unreachable'); return null })
     await Promise.race([ackPromise, new Promise(res => setTimeout(res, 8000))])
     if (!ackOk) {
-      // ★ 修正: 以前はここで警告ログを出すだけで正常終了(return wrap)していたため、
-      // どのリレーにも届かなかった場合でも呼び出し元(flushPendingQueue等)からは
-      // 「送信成功」にしか見えず、実際には届いていないメッセージが「送信済み」に
-      // なってしまっていた。ACKが一件も取れなかった場合は例外を投げて失敗を伝える。
-      debugLogger.warn('NOSTR', 'no valid relay ACK — message may not be delivered')
+      // どのリレーにも受理されなかった場合のみ失敗(呼び出し元が保留キューへ)
+      debugLogger.warn('NOSTR', 'no relay ACK — message may not be delivered')
       throw new Error('No relay acknowledged the message within timeout')
     }
     return wrap
@@ -250,14 +254,49 @@ export class NostrService {
    * NIP-17 gift wrap の受信・復号
    * wrap(使い捨て鍵で復号) → seal(署名検証 必須) → rumor(実送信者・実時刻)
    */
-  subscribeDMs(since: number, onMessage: (event: Event, plaintext: string) => void) {
+  private _dmSub: { close: () => void } | null = null
+  private _dmResubTimer: ReturnType<typeof setInterval> | null = null
+
+  /**
+   * NIP-17 DM購読。
+   * ★ 2026-07-19: WebSocketはアイドル切断・ネットワーク切替で沈黙死し、
+   * nostr-toolsのsubscribeManyは自動再接続しないため、5分ごとに購読を
+   * 張り直す(重複受信はwrap idのLRUで排除)。sinceは常に「今−7日」で
+   * 再計算(NIP-17のcreated_atジッター最大48hをカバー)。
+   */
+  subscribeDMs(_since: number, onMessage: (event: Event, plaintext: string) => void) {
     if (!this.account) return
+    if (this._dmResubTimer) clearInterval(this._dmResubTimer)
+    this._dmResubTimer = setInterval(() => {
+      debugLogger.debug('NOSTR', 'DM subscription refresh (5min)')
+      this._openDmSub(onMessage)
+    }, 5 * 60_000)
+    this._openDmSub(onMessage)
+  }
+
+  private _seenWraps = new Set<string>()
+  private _markWrapSeen(id: string): boolean {
+    if (this._seenWraps.has(id)) return false
+    this._seenWraps.add(id)
+    if (this._seenWraps.size > 1024) {
+      const oldest = this._seenWraps.values().next().value
+      if (oldest !== undefined) this._seenWraps.delete(oldest)
+    }
+    return true
+  }
+
+  private _openDmSub(onMessage: (event: Event, plaintext: string) => void) {
+    if (!this.account) return
+    try { this._dmSub?.close() } catch { /* ignore */ }
+    const since = Math.floor(Date.now() / 1000) - 7 * 86400
     const allSubRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
     debugLogger.info('NOSTR', `subscribeDMs(NIP-17): listening on ${allSubRelays.length} relays`, `pubkey=${this.account.publicKey.slice(0,16)}`)
     const myPrivHex = this.account.privateKey
     const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
     const sub = this.pool.subscribeMany(allSubRelays, [filter] as any, {
       onevent: async (wrap) => {
+        // 再購読で7日窓を再取得するため、同じwrapが繰り返し届く → idで排除
+        if (!this._markWrapSeen(wrap.id)) return
         try {
           // 1. wrap復号: wrap.pubkeyは使い捨て鍵なので中身(seal)を取り出すためだけに使う
           const sealJson = decryptNip44(wrap.content, myPrivHex, wrap.pubkey)
@@ -296,6 +335,7 @@ export class NostrService {
         }
       },
     })
+    this._dmSub = sub
     return sub
   }
 

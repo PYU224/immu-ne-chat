@@ -62,7 +62,9 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware } from '@/plugins/WifiAware'
-import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware } from '@/composables/useTransport'
+import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady } from '@/composables/useTransport'
+import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks } from '@/composables/useWifiAware'
+import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -229,38 +231,49 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
 // WiFi Aware用ACK送信ヘルパー。BLEはネイティブ側(BleMeshService.kt sendAck)が
 // 自動でACKを返すが、WiFi Awareには同等のネイティブ機構が無いため、JS側で
 // 同じ役割(受信確認をチャンネルパケット形式で送り返す)を担う。
-async function sendWifiAwareAck(peerId: string, originalMsgId: string) {
+// ── 統一配達ACK ──
+// v3ではネイティブの平文MSG_ACK(偽装可能)を廃止し、全トランスポートで
+// NIP-44暗号化ACKに統一した。会話鍵を持たない第三者は配達偽装できない。
+// 受信側は「重複メッセージに対しても」再ACKする(初回ACKが失われた場合に
+// 送信側が永遠に保留中のままになるのを防ぐ)。
+async function sendDeliveryAck(peerId: string, originalMsgId: string) {
   try {
-    const ackMid = crypto.randomUUID()
-    const ackEnvelope = {
-      _mid: ackMid, _via: 'aware', _src: accountStore.account?.publicKey ?? '',
-      _i: 0, _t: 1,
-      content: JSON.stringify({ type: 'wifiaware_ack', mid: originalMsgId }),
+    const cap = getPeerCapabilities().get(peerId)
+    if (cap?.wifiAware) {
+      // WiFi Aware: 内包JSON {type:'ack'} をsealしてチャンク送信
+      const sealed = await sealForPeer(peerId, JSON.stringify({ type: 'ack', mid: originalMsgId }))
+      await sendChunkedAwareMessage(peerId, sealed, `ak_${Math.random().toString(36).slice(2, 10)}`)
+      debugLogger.debug('WIFI', `ack sent (aware) for ${originalMsgId.slice(0,16)}`)
+      return
     }
-    await WifiAware.sendMessage({ peerId, data: JSON.stringify(ackEnvelope), mid: ackMid })
-    debugLogger.debug('WIFI', `wifiaware_ack sent for ${originalMsgId.slice(0,16)}`)
+    const bleAddr = bleService.getDeviceAddressByPubkey(peerId)
+    if (bleAddr) {
+      // BLE: t:'ack' パケット(ネイティブ通知の対象外)
+      await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
+      debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
+      return
+    }
+    debugLogger.debug('APP', `ack skipped (no local transport) for ${originalMsgId.slice(0,16)}`)
   } catch (e) {
-    debugLogger.warn('WIFI', `sendWifiAwareAck failed: ${e}`)
+    debugLogger.warn('APP', `sendDeliveryAck failed: ${e}`)
   }
 }
 
 // ── BLE経由チャットメッセージ受信 ──
 async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
-  debugLogger.info('APP', `BLE chat message from ${msg.fromPubkey.slice(0,16)}`)
-  // MSG_ACK: BLE配達確認
-  if (msg.type === 'msg_ack') {
-    await conversationsStore.handleAck(msg.content)  // contentにoriginal msgIdが入っている
-    return
-  }
-  // ※ wd_invite は bleMessaging.onWdInvite で処理済み。ここには届かない。
-  // 取り消し通知 / WiFi Aware ACK の処理
+  debugLogger.info('APP', `inbound message from ${msg.fromPubkey.slice(0,16)}`, `via=${msg.transport ?? 'ble'}`)
+  // 復号済みコンテンツの内包JSON型ルーティング(全トランスポート共通)
   if (msg.content.startsWith('{')) {
     try {
       const parsed = JSON.parse(msg.content)
-      // WiFi Aware用ACK: BLEはネイティブ側でsendAckするが、WiFi Awareには
-      // 同等のネイティブ機構が無いためJS側で同じ役割を担う
-      if (parsed.type === 'wifiaware_ack' && parsed.mid) {
+      // 統一配達ACK
+      if (parsed.type === 'ack' && parsed.mid) {
         await conversationsStore.handleAck(parsed.mid)
+        return
+      }
+      // awareチャンク欠損の再要求(NACK) → キャッシュから該当チャンク再送
+      if (parsed.type === 'nack' && typeof parsed.m === 'string' && Array.isArray(parsed.need)) {
+        void resendChunks(parsed.m, parsed.need, msg.fromPubkey)
         return
       }
       if (parsed.type === 'immunechat_retract' && parsed.msgId) {
@@ -283,6 +296,9 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   // mid がない場合は送信元pubkey+タイムスタンプで安定したIDを生成
   // ※ Math.random()を使うと再送のたびに異なるIDになり重複チェックをすり抜けるため使用しない
   const bleMessageId = msg.mid ?? `ble-${msg.fromPubkey.slice(0, 16)}-${msg.ts}`
+  // 配達ACKはisNew判定の「前」に送る: 重複受信=送信側の再送=初回ACKが
+  // 届いていない可能性が高いため、重複にも必ず再ACKする。
+  void sendDeliveryAck(msg.fromPubkey, bleMessageId)
   const isNew = await conversationsStore.addMessage(conv.id, {
     id: bleMessageId,
     senderPubkey: msg.fromPubkey,
@@ -298,10 +314,6 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   })
   // 重複メッセージ（既存）の場合は通知しない
   if (!isNew) return
-  // WiFi Aware経由の新規メッセージにはこちらからACKを返す(BLEはネイティブ側が自動送信)
-  if (msg.transport === 'wifiaware') {
-    void sendWifiAwareAck(msg.fromPubkey, bleMessageId)
-  }
   // アクティブチャット時: 既読にして通知しない
   if (activeChatPubkey.value === msg.fromPubkey) {
     await conversationsStore.markAsRead(conv.id)
@@ -410,9 +422,17 @@ async function initializeWithAccount(acc: any) {
     // アカウント情報をデバッグログに記録（どの端末がどのアカウントか追跡しやすくする）
     debugLogger.logAccountInfo(acc.publicKey, acc.displayName || acc.handle)
 
-    // BLEメッセージングのセットアップ
-    bleMessaging.setup(acc.publicKey, acc.displayName, acc.handle, acc.privateKey)
+    // BLEメッセージングのセットアップ (v3: 表示名等は暗号化ペイロードへ移動)
+    bleMessaging.setup(acc.publicKey)
     bleMessaging.attachToBleService()
+    // BLE/WiFi Aware 共通E2EE層(NIP-44)の鍵設定 — 2026-07-18導入
+    setTransportKeys(acc.publicKey, acc.privateKey)
+    // 全トランスポート失敗時のハンドラ(モジュール単一スロット)。
+    // ChatPage表示中はChatPage側が同等の登録で上書きするが動作は同一。
+    setTransportFailureHandler((mid: string, dstPubkey: string) => {
+      debugLogger.warn('APP', 'all transports failed — marking pending', `mid=${mid.slice(0,16)}`)
+      conversationsStore.markSendFailed(mid, dstPubkey)
+    })
 
     // ── BLE初期化・起動（アカウント確定後に一度だけ） ──
     // Note: bleService.initialize()内で権限チェック・リクエストを行う
@@ -432,11 +452,12 @@ async function initializeWithAccount(acc: any) {
     }
     // BLE接続応答受信
     bleMessaging.onConnectResponse = handleConnectResponse
-    // BLEチャット受信
+    // BLEチャット受信(復号済み)
     bleMessaging.onMessage = handleBleMessage
-    // WiFi Direct 招待受信: BLE経由でWDアドレスを受け取りP2P接続を開始
-    // WiFi Direct無効化（WiFi Awareに移行済み）
-    bleMessaging.onWdInvite = () => {}
+    // BLE暗号化ACK受信 (v3: ネイティブMSG_ACK廃止に伴う置き換え)
+    bleMessaging.onAck = (_fromPubkey: string, mid: string) => {
+      void conversationsStore.handleAck(mid)
+    }
     // BLEピア発見時フック（保留キュー + プロフィール同期）
     bleService.onPeerFound = (peer: NearbyBLEPeer) => { handleBlePeerFound(peer) }
     bleService.onPeerLost = (pubkey?: string, address?: string) => {
@@ -523,14 +544,34 @@ async function initializeWithAccount(acc: any) {
     conversationsStore.setPendingRetention(pendingMs)
 
     try {
-      const awaResult = await WifiAware.isAvailable()
-      if (awaResult.available) {
-        const myPeerId = acc.publicKey
-        // Publish（他のSubscriberが自分を発見できる）
-        await WifiAware.startPublish({ peerId: myPeerId })
-        // Subscribe（他のPublisherを自分が発見する）
-        await WifiAware.startSubscribe({ peerId: myPeerId })
-        debugLogger.success('WIFI', 'WiFi Aware started: publish + subscribe')
+      const myPeerId = acc.publicKey
+      let awareSessionsStarted = false
+
+      /** セッション開始(成功でwifiAwareReadyを即時セット)。
+       * ★ 2026-07-19: 以前はwifiAwareReadyがChatPageを開いた時の
+       * initTransport()でしか立たず、起動直後のflushPendingQueueが
+       * awareを使えずNostrに流れていた。App.vueがセッションを開始した
+       * 瞬間に立てる。 */
+      const startAwareSessions = async (): Promise<boolean> => {
+        try {
+          const r = await WifiAware.isAvailable()
+          if (!r.available) return false
+          await WifiAware.startPublish({ peerId: myPeerId })
+          await WifiAware.startSubscribe({ peerId: myPeerId })
+          wifiAwareReady.value = true
+          awareSessionsStarted = true
+          debugLogger.success('WIFI', 'WiFi Aware started: publish + subscribe')
+          return true
+        } catch (e: any) {
+          debugLogger.warn('WIFI', 'WiFi Aware session start failed', e?.message)
+          return false
+        }
+      }
+
+      // ★ 2026-07-19構造変更: リスナー登録を可用性チェックの「前」に無条件で行う。
+      // 以前はavailable分岐の内側だったため、起動直後にNANがunavailableを返すと
+      // (実機Xiaomiで発生)、後からセッションを開始できてもイベントを受け取れなかった。
+      {
 
         // ピア発見 → BLEと同じhandleBleMessage経路に流す
         await WifiAware.addListener('peerDiscovered', (data) => {
@@ -551,66 +592,114 @@ async function initializeWithAccount(acc: any) {
             discoveredAt: Date.now(),
             transport: 'wifiaware',  // WiFi Aware経由での発見
           })
-          // WiFi Aware接続確立 → 保留メッセージを即送信
-          conversationsStore.flushPendingQueue(peerId)
+          // 保留メッセージの送出はhandleBlePeerFound内のflushPendingQueueが行う
+          // (以前はここでも直呼びしており全件が二重送信されていた)
         })
-        await WifiAware.addListener('messageReceived', (data) => {
-          let peerId = data.peerId ?? ''
+        await WifiAware.addListener('messageReceived', async (data) => {
           if (!data.content) return
 
-          // ChunkPacketのJSONをパースして実際のcontentを取り出す
-          let actualContent = data.content
-          let mid: string | undefined
-          try {
-            const pkt = JSON.parse(data.content)
-            // _mid/_i/_t/_via があればChunkPacket形式
-            if (pkt && '_mid' in pkt && 'content' in pkt) {
-              actualContent = pkt.content  // 実際のメッセージ本文
-              mid = pkt._mid               // midを取り出して重複排除に使う
-
-              // peer_xxx形式の場合は_srcからpeerIdを解決
-              if (peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
-                const src = pkt._src ?? ''
-                if (src && /^[0-9a-f]{16,}/.test(src)) {
-                  peerId = src
-                  debugLogger.info('WIFI', `messageReceived: peerId resolved from _src → ${peerId.slice(0,16)}`)
-                } else {
-                  debugLogger.warn('WIFI', `unresolved peerId: ${data.peerId} — dropping message`)
-                  return
-                }
-              }
-            }
-          } catch {
-            // JSONでなければそのまま使う（後方互換）
+          // ── チャンクプロトコルv2 (2026-07-18全面書き換え) ──
+          // 旧形式・平文は受理しない(後方互換なし)。v2形式以外はinvalidで破棄。
+          const result = ingestAwarePacket(data.content, data.peerId ?? '')
+          if (result.kind === 'partial') return   // チャンク待ち or 重複
+          if (result.kind === 'invalid') {
+            debugLogger.warn('WIFI', 'non-v2 aware packet — discarded (旧バージョンは非対応)')
+            return
           }
 
-          // peerIdが未解決のままなら破棄
+          let peerId = data.peerId ?? ''
+          const actual = result.content ?? ''
+          const mid = result.mid
+          // peer_xxx形式の場合はチャンク0のsrc申告値からpeerIdを解決
+          if (peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
+            const src = result.src ?? ''
+            if (src && /^[0-9a-f]{16,}/.test(src)) {
+              peerId = src
+              debugLogger.info('WIFI', `messageReceived: peerId resolved from src → ${peerId.slice(0,16)}`)
+            }
+          }
           if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
             debugLogger.warn('WIFI', `unresolved peerId: ${data.peerId} — dropping message`)
             return
           }
 
+          // ── E2EE復号必須(fail-closed) ──
+          // 復号成功=会話鍵を持つ正当な相手であることの認証。src申告値は信じない。
+          if (!isSealed(actual)) {
+            debugLogger.warn('WIFI', `unsealed aware message from ${peerId.slice(0,16)} — discarded`)
+            return
+          }
+          let plain: string
+          try {
+            const opened = await openFromPeer(peerId, actual)
+            plain = opened.plaintext
+          } catch (e) {
+            debugLogger.warn('WIFI', `decrypt failed from ${peerId.slice(0,16)} — discarding: ${e}`)
+            return
+          }
+
           debugLogger.info('WIFI', `messageReceived from ${peerId.slice(0,16)}`)
-          handleBleMessage({ fromPubkey: peerId, content: actualContent, mid, ts: Date.now(), transport: 'wifiaware' })
+          handleBleMessage({ fromPubkey: peerId, content: plain, mid, ts: Date.now(), transport: 'wifiaware' })
         })
         // WiFi Aware TCP ファイル受信
+        // ── WiFi Aware TCPファイル転送 (2026-07-18 全面実装) ──
+        // fileOffer(file_meta)を受けたら自動承諾してDataPath受信を開始する。
+        // ファイル本体は送信側JSがsealForPeerした文字列のバイト列なので、
+        // 受信後に復号して通常のメッセージ受信経路(handleBleMessage)に合流する。
+        await WifiAware.addListener('fileOffer' as any, async (data: any) => {
+          const peerId = data.peerId ?? ''
+          const gid = data.gid ?? ''
+          const size = Number(data.size ?? 0)
+          if (!gid || !peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
+          if (size <= 0 || size > 20 * 1024 * 1024) {
+            debugLogger.warn('WIFI', `fileOffer rejected: invalid size ${size}B`)
+            return
+          }
+          // フォロー外からの大容量転送は受けない(ディスク/帯域の濫用防止)
+          if (!(conversationsStore.followList as Set<string>).has(peerId)) {
+            debugLogger.warn('WIFI', `fileOffer from non-followed ${peerId.slice(0,16)} — ignored`)
+            return
+          }
+          try {
+            const psk = await getAwarePsk(peerId)
+            debugLogger.info('WIFI', `fileOffer accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
+            await WifiAware.acceptFile({ peerId, gid, psk, expectedSize: size })
+          } catch (e: any) {
+            debugLogger.warn('WIFI', `acceptFile failed: ${e?.message ?? e}`)
+          }
+        })
+
         await WifiAware.addListener('fileReceived', async (data: any) => {
           const peerId = data.peerId ?? ''
           if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
-          debugLogger.success('WIFI', `fileReceived: ${data.fileName} (${data.size}B) from ${peerId.slice(0,16)}`)
-          // 画像・ファイルとして通常のメッセージ受信と同様に処理
-          const isImage = data.mimeType?.startsWith('image/')
-          const prefix = isImage ? '__IMG__' : '__FILE__'
-          const att = JSON.stringify({
-            id: `att_${Date.now()}`,
-            name: data.fileName,
-            mimeType: data.mimeType,
-            uri: data.data,
-            size: data.size,
-          })
+          debugLogger.success('WIFI', `fileReceived: gid=${data.gid} (${data.size}B) from ${peerId.slice(0,16)}`)
+          // base64 → seal済み文字列 → 復号(fail-closed)
+          let sealedStr = ''
+          try {
+            const binary = atob(String(data.data ?? ''))
+            const bytes = new Uint8Array(binary.length)
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+            sealedStr = new TextDecoder().decode(bytes)
+          } catch {
+            debugLogger.warn('WIFI', 'fileReceived: base64 decode failed — discarded')
+            return
+          }
+          if (!isSealed(sealedStr)) {
+            debugLogger.warn('WIFI', 'fileReceived: unsealed payload — discarded')
+            return
+          }
+          let plain: string
+          try {
+            plain = (await openFromPeer(peerId, sealedStr)).plaintext
+          } catch (e) {
+            debugLogger.warn('WIFI', `fileReceived: decrypt failed — discarded: ${e}`)
+            return
+          }
+          // 復号結果は送信時のcontent(__IMG__/__FILE__添付 or 長文テキスト)そのもの
           await handleBleMessage({
             fromPubkey: peerId,
-            content: prefix + att,
+            content: plain,
+            mid: data.gid ? `awf_${data.gid}` : undefined,
             ts: Date.now(),
             transport: 'wifiaware',
           })
@@ -630,24 +719,49 @@ async function initializeWithAccount(acc: any) {
           const session = data.session ? ` session=${data.session}` : ''
           const handles = data.peerHandleCount != null ? ` handles=${data.peerHandleCount}` : ''
           debugLogger.warn('WIFI',
-            `messageSendFailed: ${mid.slice(0,16)} to ${peerId.slice(0,8)} ${errCode}${errReason}${elapsed}${session}${handles}`,
-            'BLE fallback handled by sendMessage()')
+            `messageSendFailed: ${mid.slice(0,16)} to ${peerId.slice(0,8)} ${errCode}${errReason}${elapsed}${session}${handles}`)
+          // ── 2026-07-18 修正 ──
+          // 以前は「BLE fallback handled by sendMessage()」とログを出すだけで、
+          // 実際のフォールバック(useTransportのsetOnSendFailedコールバック)は
+          // リスナー未登録のため一度も発火していなかった。モジュールレベルの
+          // レジストリ経由で確実に通知する。チャンクID(abc#2)は元IDに復元する。
+          const originalMid = mid.includes('#') ? mid.split('#')[0] : mid
+          notifyAwareSendFailed(originalMid, peerId)
         })
 
         await WifiAware.addListener('sessionTerminated', async () => {
-          debugLogger.warn('WIFI', 'session terminated — restarting Publish...')
+          debugLogger.warn('WIFI', 'session terminated — restarting Publish+Subscribe...')
           // Capability マップのWiFi Awareフラグをリセット（PeerHandleが無効化されるため）
           clearAllWifiAware()
-          // Publish側を再起動（Kotlin側でSubscribeは自動再起動済み）
+          // 2026-07-18: 以前はPublishのみ再起動しSubscribeは放置されていた。
+          // Subscribe側ハンドルが死ぬと相手を再発見できず"Peer not found"が続く。
           try {
             await WifiAware.startPublish({ peerId: myPeerId })
             debugLogger.success('WIFI', 'Publish restarted after termination')
           } catch (e: any) {
             debugLogger.warn('WIFI', 'Publish restart failed', e?.message)
           }
+          try {
+            await WifiAware.startSubscribe({ peerId: myPeerId })
+            debugLogger.success('WIFI', 'Subscribe restarted after termination')
+          } catch (e: any) {
+            debugLogger.warn('WIFI', 'Subscribe restart failed', e?.message)
+          }
         })
-      } else {
-        debugLogger.info('WIFI', `WiFi Aware unavailable: ${awaResult.reason ?? 'unknown'}`)
+      }
+
+      // セッション開始。起動直後はNANがunavailableを返すことがある
+      // (実機Xiaomi XIG03で確認。その1回の判定で二度と開始されず、
+      // aware送受信不能のままNostr頼みになっていた)ため、
+      // 失敗時は20秒間隔で最大15回(5分)リトライする。
+      if (!(await startAwareSessions())) {
+        debugLogger.info('WIFI', 'WiFi Aware not yet available — retrying up to 5min')
+        let retries = 0
+        const retryTimer = setInterval(async () => {
+          if (awareSessionsStarted || ++retries > 15) { clearInterval(retryTimer); return }
+          debugLogger.debug('WIFI', `aware availability retry ${retries}/15`)
+          if (await startAwareSessions()) clearInterval(retryTimer)
+        }, 20_000)
       }
     } catch (e: any) {
       debugLogger.warn('WIFI', 'WiFi Aware init failed', e?.message ?? String(e))

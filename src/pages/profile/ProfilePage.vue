@@ -391,10 +391,13 @@ function cancelEdit() {
 
 // bioのURL検出・リンク化
 function renderBio(bio: string): string {
+  // 2026-07-18: 引用符もエスケープ(URL経由のhref属性インジェクション対策)
   const escaped = bio
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
   const urlRe = /(https?:\/\/[^\s<>]+)/g
   return escaped.replace(urlRe, (url) => {
     const display = url.length > 40 ? url.slice(0, 37) + '...' : url

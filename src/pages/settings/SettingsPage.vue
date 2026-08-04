@@ -162,6 +162,13 @@
       <!-- Torネットワーク -->
       <ion-list-header><ion-label>Torネットワーク</ion-label></ion-list-header>
       <ion-list>
+      <ion-item lines="none">
+        <ion-label class="ion-text-wrap" color="warning" style="font-size: 12px">
+          ⚠️ 現在のバージョンでは、この設定はアプリの通信に適用されません（実装準備中）。
+          Tor経由で通信するには、Orbotアプリの「VPNモード」を有効にして
+          端末全体の通信をTorに通してください。
+        </ion-label>
+      </ion-item>
         <ion-item>
           <ion-label>
             Tor経由で通信
