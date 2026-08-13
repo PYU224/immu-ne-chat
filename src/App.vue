@@ -62,7 +62,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware } from '@/plugins/WifiAware'
-import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady } from '@/composables/useTransport'
+import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
 
@@ -268,6 +268,9 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
       const parsed = JSON.parse(msg.content)
       // 統一配達ACK
       if (parsed.type === 'ack' && parsed.mid) {
+        // 配達確認が取れたので、awareの遅延失敗によるフォールバックを止める
+        // (AWARE_PENDING_TTL_MS延長に伴う二重送信の防止)
+        notifyAwareDelivered(parsed.mid)
         await conversationsStore.handleAck(parsed.mid)
         return
       }
@@ -650,7 +653,13 @@ async function initializeWithAccount(acc: any) {
           const peerId = data.peerId ?? ''
           const gid = data.gid ?? ''
           const size = Number(data.size ?? 0)
-          if (!gid || !peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
+          // 受信側が黙ってreturnすると、送信側は永久にawaitし続ける。
+          // どの条件で弾いたかを必ず残す。
+          if (!gid || !peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
+            debugLogger.warn('WIFI', 'fileOffer rejected: 送信元を特定できません',
+              `gid="${gid}" peerId="${peerId.slice(0, 20)}"`)
+            return
+          }
           if (size <= 0 || size > 20 * 1024 * 1024) {
             debugLogger.warn('WIFI', `fileOffer rejected: invalid size ${size}B`)
             return
@@ -671,7 +680,17 @@ async function initializeWithAccount(acc: any) {
 
         await WifiAware.addListener('fileReceived', async (data: any) => {
           const peerId = data.peerId ?? ''
-          if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
+          // ── 入口ログ (2026-08-09 追加) ────────────────────────────
+          // ネイティブが fileReceived を出しても、この直後のガードで
+          // 黙って return していると「何も起きない」ようにしか見えない。
+          // 到達したこと自体を必ず残す。
+          debugLogger.debug('WIFI',
+            `fileReceived受信 gid=${data.gid} size=${data.size}B peer=${String(peerId).slice(0, 16)}`)
+          if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
+            debugLogger.warn('WIFI',
+              `fileReceived: 送信元を特定できず破棄 peerId="${String(peerId).slice(0, 20)}"`)
+            return
+          }
           debugLogger.success('WIFI', `fileReceived: gid=${data.gid} (${data.size}B) from ${peerId.slice(0,16)}`)
           // base64 → seal済み文字列 → 復号(fail-closed)
           let sealedStr = ''
@@ -703,6 +722,8 @@ async function initializeWithAccount(acc: any) {
             ts: Date.now(),
             transport: 'wifiaware',
           })
+          debugLogger.success('WIFI',
+            `fileReceived: メッセージとして取り込み完了 gid=${data.gid} ${plain.length}chars`)
         })
 
         // WiFi Aware サイレント失敗を検出（ログのみ）
@@ -727,6 +748,50 @@ async function initializeWithAccount(acc: any) {
           // レジストリ経由で確実に通知する。チャンクID(abc#2)は元IDに復元する。
           const originalMid = mid.includes('#') ? mid.split('#')[0] : mid
           notifyAwareSendFailed(originalMid, peerId)
+        })
+
+        // ── ファイル転送の握手進捗 (2026-08-07 追加) ────────────────────
+        // 実測で「fileOffer accepted は出るが fileReceived も
+        // sent via WiFi Aware TCP も出ない」状態を確認したが、
+        // 握手の途中を示すログが一切なく原因を特定できなかった。
+        // 各段階をdebugLoggerへ流し、両端末のログを突き合わせられるようにする。
+        // 正常時の遷移:
+        //   [受信] accept_start → file_accept_sent → net_available
+        //          → caps_waiting_port(数回) → datapath_up
+        //   [送信] file_accept_received → responder_listening
+        //          → responder_datapath_up → tcp_accepted
+        await WifiAware.addListener('fileProgress', (data: any) => {
+          const gid = (data?.gid ?? '').slice(0, 8)
+          debugLogger.info('WIFI_AWARE', `[${data?.stage ?? '?'}] gid=${gid}`,
+            `${data?.detail ?? ''} peer=${(data?.peerId ?? '').slice(0, 16)}`)
+        })
+
+        // ── ピアのPeerHandleが尽きた (2026-08-07 追加) ──────────────────
+        // ネイティブ側で送信先ハンドルが無くなった時に飛ぶ。
+        // ここでcapabilityマップを落とさないと、JSは peerAware=true のまま
+        // 毎回WiFi Awareを選び、ネイティブが即"Peer not found"を返す、という
+        // 無駄な巡回(aware即失敗 → BLE失敗 → Nostr)を延々と繰り返す。
+        await WifiAware.addListener('peerHandleLost', (data: any) => {
+          const peerId = data?.peerId ?? ''
+          if (!peerId) return
+          debugLogger.warn('WIFI', `peerHandleLost: ${peerId.slice(0, 16)} — capabilityをリセット`)
+          updatePeerWifiAware(peerId, false)
+        })
+
+        // ── 再発見要求 (2026-08-07 追加) ────────────────────────────────
+        // NANのサービス発見は一度マッチすると再発火しないため、
+        // ネイティブがsubscribeSessionを閉じたあとJS側で張り直す。
+        // sessionTerminatedと同じ復旧手順だが、publishは生きているので
+        // subscribeだけを作り直す。
+        await WifiAware.addListener('rediscoveryNeeded', async (data: any) => {
+          const peerId = (data?.peerId ?? '').slice(0, 16)
+          debugLogger.warn('WIFI', `rediscoveryNeeded (${peerId}) — Subscribeを張り直します`)
+          try {
+            await WifiAware.startSubscribe({ peerId: myPeerId })
+            debugLogger.success('WIFI', 'Subscribe restarted for rediscovery')
+          } catch (e: any) {
+            debugLogger.warn('WIFI', 'Subscribe restart failed', e?.message)
+          }
         })
 
         await WifiAware.addListener('sessionTerminated', async () => {
@@ -763,6 +828,34 @@ async function initializeWithAccount(acc: any) {
           if (await startAwareSessions()) clearInterval(retryTimer)
         }, 20_000)
       }
+
+      // ── 再発見ウォッチドッグ: 無効化 (2026-08-08) ──────────────────
+      // 2026-08-07に「片側だけアプリ再起動すると再会できない」問題の対策として
+      // 45秒周期でsubscribeを張り直す処理を入れたが、実測(2026-08-08 08:33〜08:36)で
+      // 明確に逆効果であることが判明したため撤去した。
+      //
+      // 【なぜ逆効果だったか】
+      //  1. NANのサービス発見自体に数秒〜数十秒かかる。45秒周期で張り直すと
+      //     発見が完了する前に次の再起動が来て、永久に完了しない。
+      //  2. 両端末が独立したタイマーで動くためタイミングがずれる。
+      //     片方がsubscribeした瞬間にもう片方が破棄する噛み合わせが続く。
+      //
+      // 実測:
+      //   [Pixel]  08:34:39 (1/6) → 08:35:24 (2/6) → 08:36:09 (3/6)
+      //   [Xiaomi] 08:33:28 (1/6) → 08:33:42 (2/6) → … → 08:35:57 (5/6)
+      //   この3分間、両端末とも peerDiscovered が一度も出なかった。
+      //   さらにWiFi Awareピアが0のままなのでNostrへフォールバックし続け、
+      //   隣に置いた端末を見つけられない状態が続いた。
+      //
+      // 元々の症状(片側だけ再起動)は、放置しても通常のNAN発見で1〜2分あれば
+      // 回復することが確認できている(2026-08-07テストA)。
+      // 害が確実で効果が不確実な処理なので、入れない方がよい。
+      //
+      // 将来また必要になった場合の注意点:
+      //  - 周期は最低でも5分以上空ける(発見の完了を待てる長さ)
+      //  - 転送中(outgoingFiles/incomingFiles)はスキップする
+      //  - 両端末のタイミングを揃える仕組みが無いと、非同期な張り直しは
+      //    かえって発見を妨げる
     } catch (e: any) {
       debugLogger.warn('WIFI', 'WiFi Aware init failed', e?.message ?? String(e))
     }

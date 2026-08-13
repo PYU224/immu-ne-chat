@@ -5,6 +5,15 @@
     <!-- ネットワーク -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- WiFi Aware の TCP DataPath 確立に必須。
+         WifiAwarePlugin.acceptFile() が ConnectivityManager.requestNetwork() を呼ぶ。
+         ACCESS_NETWORK_STATE(状態の読み取り)とは別権限で、これが無いと
+         requestNetwork が SecurityException を投げてアプリごと落ちる
+         (2026-08-07 実測: 受信側 Redmi がファイル受信時に毎回クラッシュ)。
+         送信側は registerNetworkCallback しか使わないため落ちず、
+         「受信側だけ落ちる」という非対称な症状になっていた。
+         通常権限なので実行時のユーザー承認は不要。 -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
     <!-- BLE (Android 12+ / API 31+) -->
     <!-- neverForLocation を外す: Android 16でservice UUIDフィルターと組み合わせると
@@ -53,7 +62,11 @@
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        tools:replace="android:allowBackup"
+        tools:targetApi="31"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

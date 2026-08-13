@@ -1,9 +1,6 @@
 package chat.immunechat.blemesh
 
-import android.Manifest
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.bluetooth.*
 import android.bluetooth.le.*
@@ -15,9 +12,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -28,19 +22,19 @@ private const val TAG = "BleMeshService"
  * で作成するチャンネルと同じIDを使う。既に存在する場合、Androidは重複作成を無視するので
  * どちらが先に作成しても問題ない。
  */
-private const val MESSAGE_CHANNEL_ID = "messages"
+/** rssiUpdatedをJSへ通知する最小変化量(dB)。
+ *  距離表示は対数スケールなので、5dB未満の揺れは表示上ほぼ変わらない。 */
+private const val RSSI_MIN_DELTA_DB = 5
+
+/** 変化が小さくても最低この間隔では通知する(ms)。
+ *  完全に止めるとピアが「生きている」ことをJS側が確認できなくなる。 */
+private const val RSSI_MIN_INTERVAL_MS = 10_000L
 
 /**
- * srcPubkeyから決定的な通知IDを生成する。
- * JS側(App.vue sendMessageNotification)も同じアルゴリズム(Javaの文字列hashCode相当)で
- * 同じpubkeyから同じIDを計算するため、後からJS側が「表示名つきの通知」を発行した際に
- * 同じ通知として上書きされ、二重通知にならずに済む。
+ * 通知ID生成と通知表示は MessageNotifier に移設した(2026-08-06)。
+ * BLE経路とWiFi Aware経路で実装が分かれると、JS側と通知IDがズレて
+ * 二重通知になるため、単一の実装を共有する。
  */
-private fun notificationIdFor(pubkey: String): Int {
-    var h = 0
-    for (c in pubkey) h = 31 * h + c.code
-    return h and 0x7fffffff
-}
 
 @SuppressLint("MissingPermission")
 class BleMeshService(private val context: Context) {
@@ -80,51 +74,9 @@ class BleMeshService(private val context: Context) {
     }
 
     private fun notifyNewMessageNative(msg: MeshMessage) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val granted = ContextCompat.checkSelfPermission(
-                    context, Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!granted) {
-                    Log.w(TAG, "notifyNewMessageNative: POST_NOTIFICATIONS not granted, skip")
-                    return
-                }
-            }
-
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                nm.getNotificationChannel(MESSAGE_CHANNEL_ID) == null
-            ) {
-                nm.createNotificationChannel(
-                    NotificationChannel(
-                        MESSAGE_CHANNEL_ID, "メッセージ", NotificationManager.IMPORTANCE_HIGH
-                    )
-                )
-            }
-
-            val launchIntent = context.packageManager
-                .getLaunchIntentForPackage(context.packageName)
-                ?.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-            val pendingIntent = PendingIntent.getActivity(
-                context, 0, launchIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-
-            val notification = NotificationCompat.Builder(context, MESSAGE_CHANNEL_ID)
-                .setContentTitle("ImmuneChat")
-                .setContentText("新着メッセージがあります")
-                .setSmallIcon(R.drawable.ic_stat_immunechat)
-                .setContentIntent(pendingIntent)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .build()
-
-            NotificationManagerCompat.from(context).notify(notificationIdFor(msg.srcPubkey), notification)
-            Log.d(TAG, "notifyNewMessageNative: posted for srcPubkey=${msg.srcPubkey.take(16)}")
-        } catch (e: Exception) {
-            // 通知表示に失敗してもBLE受信処理自体は継続させる
-            Log.w(TAG, "notifyNewMessageNative failed: ${e.message}")
-        }
+        // 実装は MessageNotifier に集約(WiFi Aware経路と共有)。
+        // 前面判定・権限確認・チャンネル作成・通知ID生成はすべてそちらが持つ。
+        MessageNotifier.notifyNewMessage(context, msg.srcPubkey, "ble")
     }
 
     private var myPubkey = ""
@@ -167,6 +119,11 @@ class BleMeshService(private val context: Context) {
     var onBleDebug: ((stage: String, detail: String) -> Unit)? = null
     var onPeerLost: ((String, String?) -> Unit)? = null
     var onRssiUpdated: ((String, String?, Int) -> Unit)? = null
+
+    /** rssiUpdated間引き用。「最後にJSへ通知したRSSI値とその時刻」。
+     *  peer.rssi はスキャン経路からも書き換わるため比較対象に使えない。 */
+    private data class RssiEmit(val rssi: Int, val at: Long)
+    private val lastRssiEmit = java.util.concurrent.ConcurrentHashMap<String, RssiEmit>()
     var onMessageReceived: ((MeshMessage, String, Int) -> Unit)? = null
     var onWifiDirectMessage: ((MeshMessage, String) -> Unit)? = null
     var onWifiDirectPeerConnected: ((String, Boolean) -> Unit)? = null
@@ -552,7 +509,23 @@ class BleMeshService(private val context: Context) {
             val address = gatt.device.address
             peerTable[address]?.let { peer ->
                 peer.rssi = rssi
-                onRssiUpdated?.invoke(address, peer.pubkey, rssi)
+                // ── 間引き (2026-08-06 修正) ────────────────────────────
+                // 初版は peer.rssi を「前回値」として比較していたが、
+                // peer.rssi はスキャン経路(広告のRSSI)からも上書きされるため
+                // 汚染されていた。実測では広告 -62 に対しGATT読み取り -43 と
+                // 20dB近く乖離しており、差分が常に閾値を超えて
+                // 間引きがまったく効いていなかった。
+                // 「最後にJSへ通知した値」を独立して保持して比較する。
+                val now = System.currentTimeMillis()
+                val last = lastRssiEmit[address]
+                val changedEnough = last == null ||
+                    kotlin.math.abs(rssi - last.rssi) >= RSSI_MIN_DELTA_DB
+                val staleEnough = last == null ||
+                    (now - last.at) >= RSSI_MIN_INTERVAL_MS
+                if (changedEnough || staleEnough) {
+                    lastRssiEmit[address] = RssiEmit(rssi, now)
+                    onRssiUpdated?.invoke(address, peer.pubkey, rssi)
+                }
             }
         }
     }

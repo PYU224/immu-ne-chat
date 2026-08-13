@@ -28,6 +28,61 @@ const inFlight = new Map<string, Promise<OgpData | null>>()
 const URL_REGEX = /https?:\/\/[^\s<>"'）】\]]+/gi
 const MAX_OGP_PER_MSG = 5
 
+// ── 内部ネットワークへのアクセス遮断 (2026-08-06) ────────────────
+// OGP取得は「受信したメッセージ内のURLへ、端末が自発的にHTTPリクエストを出す」
+// 動作である。ChatPage 側で「受信メッセージは手動タップ時のみ」に制限済みだが、
+// タップ1回で以下が起きうる:
+//   (a) 送信者の管理下のサーバーへ、受信者の実IP・開封時刻・UAが記録される
+//   (b) http://192.168.1.1/... のような宅内LANのURLを送られると、
+//       端末が内部ネットワークを叩いてしまう(SSRF相当)。ルーターの管理画面や
+//       NASのエンドポイントに対する存在確認・状態変更が成立しうる。
+// (b) は完全に遮断できるのでここで塞ぐ。(a) は「タップした」というユーザーの
+// 明示的操作が伴うため、UI側の警告表示で扱う(このモジュールの責務外)。
+//
+// 制約: ホスト名の文字列判定のため、外部ドメインが内部IPに解決される
+// DNS rebinding は防げない。完全な防御にはネイティブ側で解決後IPを
+// 検査する必要があり、それは将来の課題とする。
+const PRIVATE_HOST_RE = new RegExp(
+  '^(' +
+  'localhost|' +
+  '.*\\.local|' +                       // mDNS
+  '.*\\.internal|' +
+  '127\\.\\d+\\.\\d+\\.\\d+|' +          // loopback
+  '10\\.\\d+\\.\\d+\\.\\d+|' +           // RFC1918
+  '192\\.168\\.\\d+\\.\\d+|' +
+  '172\\.(1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+|' +
+  '169\\.254\\.\\d+\\.\\d+|' +           // link-local / クラウドメタデータ
+  '100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.\\d+\\.\\d+|' + // CGNAT (Tailscale等)
+  '0\\.\\d+\\.\\d+\\.\\d+' +
+  ')$', 'i')
+
+/** IPv6のループバック・ULA・link-local (URL.hostname は [] 付きで返る) */
+function isPrivateIpv6(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (!h.includes(':')) return false
+  return h === '::1' || h === '::' ||
+    /^f[cd][0-9a-f]{2}:/.test(h) ||   // fc00::/7 ULA
+    /^fe[89ab][0-9a-f]:/.test(h)      // fe80::/10 link-local
+}
+
+/**
+ * OGP取得を許可してよいURLか。
+ * - http / https 以外のスキームは全て拒否(javascript:, file:, content:, data: 等)
+ * - プライベート/ループバック/リンクローカル宛は拒否
+ * - 認証情報入りURL(user:pass@host)は拒否
+ */
+export function isFetchableUrl(raw: string): boolean {
+  let u: URL
+  try { u = new URL(raw) } catch { return false }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+  if (u.username || u.password) return false
+  const host = u.hostname
+  if (!host) return false
+  if (PRIVATE_HOST_RE.test(host)) return false
+  if (isPrivateIpv6(host)) return false
+  return true
+}
+
 export function extractFirstUrl(text: string): string | null {
   return extractUrls(text)[0] ?? null
 }
@@ -39,6 +94,7 @@ export function extractUrls(text: string, max = MAX_OGP_PER_MSG): string[] {
   return matches
     .map(m => m[0].replace(/[.,!?；。、）】\]]+$/, ''))
     .filter((u, i, arr) => arr.indexOf(u) === i)  // dedup
+    .filter(isFetchableUrl)                       // 内部ネットワーク宛を除外
     .slice(0, max)
 }
 
@@ -237,6 +293,9 @@ async function _fetchOgp(url: string): Promise<OgpData | null> {
 
 /** 外部向けAPI（重複リクエストdedup付き） */
 export async function fetchOgp(url: string): Promise<OgpData | null> {
+  // extractUrls 側でも弾いているが、呼び出し元がURLを直接渡す経路もあるため
+  // 実際にネットへ出る直前でもう一度検査する(多層防御)。
+  if (!isFetchableUrl(url)) return null
   if (inFlight.has(url)) return inFlight.get(url)!
   const p = _fetchOgp(url).finally(() => inFlight.delete(url))
   inFlight.set(url, p)

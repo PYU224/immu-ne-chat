@@ -154,6 +154,8 @@
             <ion-select-option :value="1">1時間</ion-select-option>
             <ion-select-option :value="6">6時間</ion-select-option>
             <ion-select-option :value="24">1日</ion-select-option>
+            <ion-select-option :value="72">3日</ion-select-option>
+            <ion-select-option :value="168">1週間</ion-select-option>
             <ion-select-option :value="null">無期限</ion-select-option>
           </ion-select>
         </ion-item>

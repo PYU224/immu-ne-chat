@@ -124,6 +124,11 @@ export interface WifiAwarePlugin {
     data: string       // base64 or data:mime;base64,xxx
     mimeType: string
     psk: string
+    /** 自分のpubkey(64hex)。file_metaの "s" として送出される。
+     *  これが無いと受信側がPeerHandle逆引きに失敗した際、送信元を
+     *  peer_<ts> という仮IDとしか認識できず、fileOfferが黙って
+     *  拒否されて転送が必ずタイムアウトする(2026-08-06 実測)。 */
+    srcPubkey: string
   }): Promise<WifiAwareStatusResult>
 
   /**
@@ -204,6 +209,30 @@ export interface WifiAwarePlugin {
   addListener(
     event: 'fileError',
     listenerFunc: (data: FileErrorEvent) => void
+  ): Promise<{ remove: () => void }>
+
+  /** ファイル転送の握手進捗。デバッグ計測用。
+   *  stage の遷移で、どの段階で止まったかが一意に決まる。 */
+  addListener(
+    event: 'fileProgress',
+    listenerFunc: (data: {
+      gid: string; peerId: string; stage: string; detail?: string
+    }) => void
+  ): Promise<{ remove: () => void }>
+
+  /** 指定ピアのPeerHandleが尽きた。capabilityマップをfalseに戻すこと。
+   *  これを無視すると、JSは送れないピアにWiFi Awareを選び続ける。 */
+  addListener(
+    event: 'peerHandleLost',
+    listenerFunc: (data: { peerId: string }) => void
+  ): Promise<{ remove: () => void }>
+
+  /** ネイティブがsubscribeSessionを閉じた。JS側でstartSubscribeし直すこと。
+   *  NANのサービス発見は一度マッチすると再発火しないため、
+   *  張り直さないとPeerHandleが更新されない。 */
+  addListener(
+    event: 'rediscoveryNeeded',
+    listenerFunc: (data: { peerId: string }) => void
   ): Promise<{ remove: () => void }>
 }
 

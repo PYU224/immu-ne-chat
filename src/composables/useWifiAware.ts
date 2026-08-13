@@ -30,7 +30,26 @@ const NAN_BUDGET_BYTES = 240
 /** 1メッセージの最大チャンク数(これ×約200B ≒ 上限ペイロード) */
 const MAX_CHUNKS = 160
 /** チャンク間の送信インターバル(STATUS_QUEUE_FULL回避・実測値) */
-const INTER_CHUNK_DELAY_MS = 10
+/** チャンク間の送信間隔。
+ *
+ * ── 10ms → 35ms + バースト休止 (2026-08-08) ──────────────────────
+ * 実測(2026-08-08 15:40)で、6KBの画像を47チャンクで送ったところ
+ * 受信側から NACK missing=34 が返った。47通中34通、実に7割超が
+ * 欠落している。NANのfollow-upメッセージ送信キューが溢れており、
+ * 10ms間隔では速すぎる。
+ *
+ * 欠落するとNACK往復で再送するため、結果的に「時間はかかるが届く」
+ * 状態になっていた。最初から取りこぼさない方が速い。
+ *
+ * 47チャンクの場合: 46×35ms + 5×150ms ≒ 2.4秒。
+ * NACK往復(数十秒)より遥かに短い。 */
+const INTER_CHUNK_DELAY_MS = 35
+
+/** 何チャンクごとに長めの休止を入れるか。
+ *  一定間隔で送り続けるとキューが徐々に埋まるため、
+ *  区切りでドレインさせる。 */
+const CHUNK_BURST_SIZE = 8
+const CHUNK_BURST_PAUSE_MS = 150
 /** 受信バッファのタイムアウト */
 const CHUNK_TIMEOUT_MS = 60_000
 /** NACK発動: 最後のチャンク到着からこの時間進展がなければ欠損再要求 */
@@ -173,9 +192,14 @@ export async function sendChunkedAwareMessage(
   for (let i = 0; i < total; i++) {
     await WifiAware.sendMessage({ peerId, data: packets[i], mid: `${mid}#${i}` })
     if (total > 1 && i < total - 1) {
-      await new Promise(r => setTimeout(r, INTER_CHUNK_DELAY_MS))
+      // 一定数ごとに長めに休んでNANの送信キューをドレインさせる
+      const pause = ((i + 1) % CHUNK_BURST_SIZE === 0)
+        ? CHUNK_BURST_PAUSE_MS : INTER_CHUNK_DELAY_MS
+      await new Promise(r => setTimeout(r, pause))
     }
   }
+  debugLogger.debug('WIFI_AWARE',
+    `sendChunked完了 mid=${mid.slice(0, 12)} chunks=${total}`)
 }
 
 /** NACK要求を受けた側: キャッシュから該当チャンクだけ再送する */

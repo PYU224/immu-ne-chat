@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  backup_rules.xml (API 30以下 / Android 11まで)
+
+  minSdkVersion=26 のため、data_extraction_rules.xml が効かない
+  API 26-30 の端末向けに同等の除外を定義する。
+
+  android:allowBackup="false" を指定しているので本来この定義は使われないが、
+  将来 allowBackup を戻した場合の保険として明示的に全除外しておく
+  (allowBackup だけに依存すると、設定を1文字戻しただけで
+   メッセージ履歴がクラウドに出る状態に逆戻りするため)。
+-->
+<full-backup-content>
+    <exclude domain="root" />
+    <exclude domain="file" />
+    <exclude domain="database" />
+    <exclude domain="sharedpref" />
+    <exclude domain="external" />
+</full-backup-content>

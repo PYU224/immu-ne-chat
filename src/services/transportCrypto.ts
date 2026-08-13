@@ -120,16 +120,42 @@ export async function sealForPeer(peerPubkey: string, plaintext: string): Promis
 
 export interface OpenResult {
   plaintext: string
-  /** false = 旧バージョンからの平文(移行期のみ受理) */
+  /** false = 旧バージョンからの平文(明示的にopt-inした場合のみ返る) */
   encrypted: boolean
+}
+
+export interface OpenOptions {
+  /**
+   * true にすると、暗号化されていないデータを平文として受理し
+   * { encrypted: false } を返す(旧バージョンとの移行期用)。
+   *
+   * 既定は false = fail-closed。呼び出し側が明示的に「平文でもよい」と
+   * 宣言しない限り例外を投げる。
+   */
+  allowLegacyPlaintext?: boolean
 }
 
 /**
  * 受信データを復号する。
  * - ENCv2 / ENCv2L 形式 → 復号(失敗は例外=破棄)
- * - それ以外 → 移行期の後方互換として平文のまま返す(encrypted:false)
+ * - それ以外 → **既定では例外**。opts.allowLegacyPlaintext:true の時だけ
+ *   平文として返す。
+ *
+ * 2026-08-06 変更の背景:
+ *   従来は未暗号化データを黙って { encrypted:false } で返していた。
+ *   現在の呼び出し元(bleMessaging / App.vue の messageReceived / fileReceived)は
+ *   いずれも呼ぶ前に isSealed() で弾いているため実害は無かったが、
+ *   「呼び出し側が忘れたら平文が通る」という形は
+ *   ダウングレード攻撃に対して脆い既定値である。
+ *   sealForPeer が fail-closed なのだから、対になる open も fail-closed に揃える。
+ *   新しい受信経路を追加した開発者が isSealed() を書き忘れても、
+ *   平文が素通りするのではなく例外で落ちる。
  */
-export async function openFromPeer(senderPubkey: string, data: string): Promise<OpenResult> {
+export async function openFromPeer(
+  senderPubkey: string,
+  data: string,
+  opts: OpenOptions = {},
+): Promise<OpenResult> {
   if (data.startsWith(ENC_PREFIX)) {
     if (!hasTransportKeys()) throw new Error('transportCrypto: keys not set')
     const plaintext = decryptNip44(data.slice(ENC_PREFIX.length), _myPrivkey, senderPubkey)
@@ -143,6 +169,11 @@ export async function openFromPeer(senderPubkey: string, data: string): Promise<
       base64ToBytes(env.d), base64ToBytes(env.n), base64ToBytes(symKeyB64))
     return { plaintext: new TextDecoder().decode(plainBytes), encrypted: true }
   }
-  // 旧形式(平文)。移行完了後はここで例外を投げるよう変更する。
+  // 旧形式(平文)。既定では拒否する。
+  if (!opts.allowLegacyPlaintext) {
+    debugLogger.warn('E2EE',
+      `openFromPeer: unsealed data from ${senderPubkey.slice(0, 16)}… — rejected (fail-closed)`)
+    throw new Error('transportCrypto: unsealed payload rejected')
+  }
   return { plaintext: data, encrypted: false }
 }

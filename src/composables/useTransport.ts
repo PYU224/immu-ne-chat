@@ -23,7 +23,7 @@ import {
   sendChunkedAwareMessage, registerAwareSendFailed, checkAwareAvailability,
 } from '@/composables/useWifiAware'
 import { WifiAware } from '@/plugins/WifiAware'
-import { sealForPeer, getAwarePsk } from '@/services/transportCrypto'
+import { sealForPeer, getAwarePsk, getTransportPubkey } from '@/services/transportCrypto'
 import { bleMessaging } from '@/services/bleMessaging'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
@@ -35,7 +35,93 @@ import { debugLogger } from '@/services/debugLogger'
 const AWARE_MAX_SEALED_BYTES = 24_000
 /** aware送信後、非同期のmessageSendFailedを待つ猶予。
  * チャンク送信+NACK再送を考慮して8秒。 */
-const AWARE_PENDING_TTL_MS = 8_000
+/** awareのフォールバック用に平文を保持する時間。
+ *
+ * ── 8秒 → 45秒へ延長 (2026-08-08) ────────────────────────────────
+ * ネイティブのNAN送信失敗通知は、送信APIが成功を返した「かなり後」に届く。
+ * 実測(2026-08-08 03:13:00送信 → 03:13:20失敗通知)では20秒後だった。
+ * 旧値8秒ではその時点で _pendingAware から消えており、
+ * 「already settled, ignoring」で捨てられてフォールバックが走らなかった。
+ * 結果、送信側は「送信済み」と表示するのに相手には届かない、という
+ * 最も分かりにくい形の取りこぼしが起きていた。
+ *
+ * 平文を長く抱えるのはメモリと秘匿の両面で望ましくないが、
+ * 保持するのは自分が送ろうとした自分のメッセージであり、
+ * プロセス内メモリに留まる。届かないより保持する方が実害が小さい。
+ * ネイティブ側のMAX_SEND_ATTEMPTS(3回)分の再送を待てる長さにする。 */
+const AWARE_PENDING_TTL_MS = 45_000
+
+/** TCP DataPath(sendFile)の完走を待つ上限。
+ *  相手のacceptFileが来ないと await が永久に返らないため必須。
+ *
+ *  2026-08-09: ネイティブ側で file_meta 送信を最大800ms遅延させる
+ *  対処を入れたため、その分の余裕を見て35秒とする。
+ *  なお file_meta の送信失敗はネイティブ側で即座に fileError を返すので、
+ *  「確実に失敗する転送」でこの上限まで待たされることはない。 */
+/** 2026-08-09: 握手が3-way(file_meta → file_accept → file_ready)になり、
+ *  さらにmeta遅延が最大800ms入るため50秒に延長。
+ *  制御メッセージの送信失敗はネイティブ側が即座にfileErrorを返すので、
+ *  「確実に失敗する転送」でこの上限まで待たされることはない。 */
+const AWARE_FILE_TIMEOUT_MS = 50_000
+
+/** TCP DataPathの排他制御。
+ *
+ * ── mid単位 → ピア単位へ変更 (2026-08-08) ──────────────────────────
+ * 同一ピア間のNAN DataPathは物理的に1本しか存在できない。
+ * 2本目の requestNetwork は新しいリンクを作らず既存リンクに相乗りするため、
+ * 両方のコールバックが同じネットワークに対して発火し、
+ * 「先に確立した方のポート」だけが相手に伝わる。
+ *
+ * 実測(2026-08-08 00:19〜00:20):
+ *   [送信] responder_listening gid=13a2b5f9 port=39543
+ *   [送信] responder_listening gid=1101f523 port=37577
+ *   [受信] datapath_up        gid=1101f523 port=39543  ← gidとportが食い違う
+ * 受信側は 1101f523 の転送のつもりで 39543 に繋ぎ、そこには
+ * 13a2b5f9 のServerSocketが居るためTCPが成立しなかった。
+ *
+ * 旧実装は mid をキーにしていたため、異なるmidの並行送信を防げなかった。
+ * ピア単位に変えて1本ずつ直列化する。
+ */
+const _awareFileLock = new Map<string, { mid: string; at: number }>()
+
+/** ロックの強制解放期限。finallyでの解放に加えた保険。
+ *  解放漏れが起きるとそのピアへのファイル転送が永久に不能になるため、
+ *  必ず自己回復させる(2026-08-07のPeer not foundと同じ轍を踏まない)。 */
+const AWARE_FILE_LOCK_TTL_MS = 150_000
+
+function _acquireAwareFileLock(peerId: string, mid: string): boolean {
+  const cur = _awareFileLock.get(peerId)
+  if (cur) {
+    const age = Date.now() - cur.at
+    if (age < AWARE_FILE_LOCK_TTL_MS) return false
+    debugLogger.warn('TRANSPORT',
+      `awareFileLock: 強制解放 peer=${peerId.slice(0, 16)} (${Math.round(age / 1000)}s超過)`,
+      `stale=${cur.mid.slice(0, 20)}`)
+  }
+  _awareFileLock.set(peerId, { mid, at: Date.now() })
+  debugLogger.debug('TRANSPORT',
+    `awareFileLock: 取得 peer=${peerId.slice(0, 16)} mid=${mid.slice(0, 20)}`)
+  return true
+}
+
+function _releaseAwareFileLock(peerId: string, mid: string): void {
+  const cur = _awareFileLock.get(peerId)
+  // 強制解放後に別の転送がロックを取得していたら触らない
+  if (!cur || cur.mid !== mid) return
+  _awareFileLock.delete(peerId)
+  debugLogger.debug('TRANSPORT',
+    `awareFileLock: 解放 peer=${peerId.slice(0, 16)} 経過${((Date.now() - cur.at) / 1000).toFixed(1)}s`)
+}
+
+/** Promiseにタイムアウトを付ける。元のPromiseはキャンセルできないが、
+ *  待ちを打ち切ってフォールバックへ進むことはできる。 */
+function _withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} (${ms}ms)`)), ms)
+    p.then(v => { clearTimeout(timer); resolve(v) },
+           e => { clearTimeout(timer); reject(e) })
+  })
+}
 
 // ── 重複排除(受信用・512件LRU) ──────────────────────────────
 const SEEN_MAX = 512
@@ -74,6 +160,12 @@ export const wifiAwareReady = ref(false)
 
 let _myPubkey = ''
 
+/** 自分のpubkey。transportCryptoの鍵ストアを唯一の情報源とし、
+ *  未設定なら空文字を返す(呼び出し側で弾く)。 */
+function _selfPubkey(): string {
+  return getTransportPubkey() || _myPubkey
+}
+
 export function getPeerCapabilities(): Map<string, PeerCapability> {
   return _peerCapabilities
 }
@@ -93,6 +185,30 @@ export function updatePeerWifiAware(pubkey: string, available: boolean): void {
 
 /** BLE発見時にアドレス登録。peerDiscoveredから5秒以内なら同一端末とみなし
  * wifiAwareCapable=true（実測由来の相関窓 — HANDOFF.md §2.2） */
+/** BLEアドレスの有効期限。AndroidはBLE広告MACを約15分で無作為に変更するため、
+ *  古いアドレスは相手が生きていても必ず死ぬ。peerLostを取りこぼした分が
+ *  永久に残らないよう、登録のたびに期限切れを掃除する。
+ *  (2026-08-06: 実測13分で1台の相手が5アドレスまで増殖し、
+ *   BLE送信が20/20で失敗していた) */
+const BLE_ADDRESS_TTL_MS = 90_000
+
+/** 同一pubkeyへ同時にBLE送信する最大アドレス数。
+ *  「同一アカウントの複数台」を想定した機能だが、実際にはMACローテーション後の
+ *  古いアドレスが混ざるため上限を設ける。2台持ちまでは救済できる。 */
+const MAX_BLE_FANOUT = 2
+
+/** 期限切れのBLEアドレスを除去する。1件でも消したらtrueを返す。 */
+function _pruneBleAddresses(cap: PeerCapability, now: number): boolean {
+  let pruned = false
+  for (const [addr, info] of cap.bleAddresses) {
+    if (now - info.lastSeen > BLE_ADDRESS_TTL_MS) {
+      cap.bleAddresses.delete(addr)
+      pruned = true
+    }
+  }
+  return pruned
+}
+
 export function updatePeerBle(pubkey: string, deviceAddress: string): void {
   if (!pubkey || !/^[0-9a-f]{16,}/.test(pubkey) || !deviceAddress) return
   let cap = _peerCapabilities.get(pubkey)
@@ -108,6 +224,11 @@ export function updatePeerBle(pubkey: string, deviceAddress: string): void {
     wifiAwareCapable: wifiAwareCapable || (existing?.wifiAwareCapable ?? false),
     lastSeen: now,
   })
+  // 今登録したものは now なので消えない
+  if (_pruneBleAddresses(cap, now)) {
+    debugLogger.debug('TRANSPORT',
+      `peerCap[${pubkey.slice(0, 8)}] 期限切れBLEアドレスを除去 → ${cap.bleAddresses.size}件`)
+  }
   cap.lastSeen = now
 }
 
@@ -153,10 +274,21 @@ export function setTransportFailureHandler(cb: (mid: string, dstPubkey: string) 
   _totalFailureHandler = cb
 }
 
-/** BLEアドレス解決(能力マップ → bleService) */
+/** BLEアドレス解決(能力マップ → bleService)
+ *  MACローテーションがあるため、必ず lastSeen が最新のものを選ぶ。
+ *  従来は [...keys()][0] で「挿入順の先頭 = 最も古い死んだアドレス」を
+ *  返しており、これがBLE送信失敗の直接原因だった。 */
 function _resolveBleAddress(dstPubkey: string, fallback?: string): string | undefined {
   const cap = _peerCapabilities.get(dstPubkey)
-  return (cap && cap.bleAddresses.size > 0 ? [...cap.bleAddresses.keys()][0] : undefined)
+  let newest: string | undefined
+  if (cap && cap.bleAddresses.size > 0) {
+    _pruneBleAddresses(cap, Date.now())
+    let newestSeen = -1
+    for (const [addr, info] of cap.bleAddresses) {
+      if (info.lastSeen > newestSeen) { newestSeen = info.lastSeen; newest = addr }
+    }
+  }
+  return newest
     ?? fallback
     ?? bleService.getDeviceAddressByPubkey(dstPubkey)
     ?? undefined
@@ -215,8 +347,22 @@ export async function transportSend(
   const allowNostr = opts.allowNostr !== false
   const cap = _peerCapabilities.get(dstPubkey)
 
+  // ── 経路判定の入力値を必ず残す (2026-08-06 追加) ─────────────
+  // 添付送信が「送信中...」のまま止まる不具合で、ログに sendChunked も
+  // fileError も一切出ず、どの段階で止まったか特定できなかった。
+  // transportSendに到達したかどうかが最初の分岐点なので、
+  // 経路選択に使う全変数をここで記録する。
+  const kind = content.startsWith('__IMG__') ? 'IMG'
+    : content.startsWith('__FILE__') ? 'FILE' : 'text'
+  debugLogger.info('TRANSPORT',
+    `transportSend[${kind}] → ${dstPubkey.slice(0, 16)}`,
+    `plain=${content.length}chars mid=${mid.slice(0, 20)} ` +
+    `awareReady=${wifiAwareReady.value} peerAware=${cap?.wifiAware ?? false} ` +
+    `bleAddrs=${cap?.bleAddresses.size ?? 0} allowNostr=${allowNostr}`)
+
   // ── 暗号化(1回だけ・fail-closed) ──
   let sealed: string
+  const sealStart = Date.now()
   try {
     sealed = await sealForPeer(dstPubkey, content)
   } catch (e) {
@@ -224,6 +370,17 @@ export async function transportSend(
     return null
   }
   const sealedBytes = new TextEncoder().encode(sealed).length
+  // 経路は「サイズ」だけでなく「相手がWiFi Awareで見えているか」でも決まる。
+  // 旧実装はサイズだけで "→ TCP sendFile" と出していたため、
+  // peerAware=false で実際はBLEに直行しているのに TCP を使ったように
+  // 読める誤解を招いていた(2026-08-07 実測ログ)。実際の分岐を出す。
+  const awareUsable = wifiAwareReady.value && !!cap?.wifiAware
+  const route = !awareUsable ? 'BLE/Nostr (aware不可)'
+    : sealedBytes <= AWARE_MAX_SEALED_BYTES ? 'aware follow-up'
+    : 'aware TCP sendFile'
+  debugLogger.debug('TRANSPORT',
+    `sealed[${kind}] ${sealedBytes}B in ${Date.now() - sealStart}ms`,
+    `awareLimit=${AWARE_MAX_SEALED_BYTES}B → ${route}`)
 
   // ── Step 1: WiFi Aware ──
   if (wifiAwareReady.value && cap?.wifiAware && sealedBytes <= AWARE_MAX_SEALED_BYTES) {
@@ -261,20 +418,72 @@ export async function transportSend(
     // ── Step 1b: 大容量はNAN follow-upではなくTCP DataPath(sendFile)で送る ──
     // 中身はseal済み文字列のバイト列(fileName等のメタデータは実質ダミー)。
     // 受信側はfileReceived → openFromPeer → 通常のメッセージ処理に合流する。
+    //
+    // 2026-08-06: この経路は添付送信のバグ(ChatPage.attachFileがtransportSendを
+    // 呼んでいなかった)により一度も実行されたことがなかった。初回実行に備え、
+    // 各段階のログとタイムアウトを入れる。
+    // ── 同一ピアへのDataPathを直列化 (2026-08-08) ──────────────────
+    // 同一ピア間のNAN DataPathは1本しか張れない(詳細は _awareFileLock 参照)。
+    // 先行転送が走っている間は開始せず、BLE/Nostrへ回す。
+    // 待機して順番に流す案もあるが、待つ間UIが「送信中」で固まるより
+    // 別経路で確実に届けた方が体験がよい。
+    // ── 自分のpubkeyが無ければTCPを試さない (2026-08-13 追加) ──────
+    // srcPubkey が空だと file_meta に "s" が載らず、受信側が
+    // 「送信元を特定できません」で必ず破棄する。そうと分かっている
+    // 転送を開始すると、ロックを45秒占有した挙句に失敗するだけで、
+    // その間ほかのファイル転送も全てブロックされる(2026-08-13実測)。
+    // 最初からNostr/BLEへ回す。
+    const selfPk = _selfPubkey()
+    if (!/^[0-9a-f]{64}$/i.test(selfPk)) {
+      debugLogger.warn('TRANSPORT',
+        `aware TCP: 自分のpubkeyが未設定 — TCP経路をスキップ`,
+        `selfPk="${selfPk.slice(0, 16)}" mid=${mid.slice(0, 20)}`)
+    } else if (!_acquireAwareFileLock(dstPubkey, mid)) {
+      debugLogger.info('TRANSPORT',
+        `aware TCP: peer=${dstPubkey.slice(0, 16)} は別ファイル転送中 — BLE/Nostrへ`)
+    } else {
     try {
+      const t0 = Date.now()
       const psk = await getAwarePsk(dstPubkey)
       const b64 = _asciiToBase64(sealed)
-      await WifiAware.sendFile({
-        peerId: dstPubkey,
-        fileName: `${mid}.enc`,
-        mimeType: 'application/octet-stream',
-        data: b64,
-        psk,
-      })
-      debugLogger.success('TRANSPORT', `sent via WiFi Aware TCP → ${dstPubkey.slice(0, 16)} (${sealedBytes}B)`)
+      debugLogger.info('TRANSPORT',
+        `aware TCP: sendFile開始 → ${dstPubkey.slice(0, 16)}`,
+        `sealed=${sealedBytes}B b64=${b64.length}chars prep=${Date.now() - t0}ms mid=${mid.slice(0, 20)}`)
+
+      // sendFile の PluginCall は「相手がacceptFileし、転送が完走する」まで
+      // resolveしない。相手のWebViewが凍結していたり、fileOfferが
+      // followList判定で無視された場合、await が永久に返らず
+      // メッセージが「送信中...」のまま固まる。
+      // タイムアウトを設けてBLE/Nostrへフォールバックさせる。
+      await _withTimeout(
+        WifiAware.sendFile({
+          peerId: dstPubkey,
+          fileName: `${mid}.enc`,
+          mimeType: 'application/octet-stream',
+          data: b64,
+          psk,
+          // ── _myPubkey ではなく鍵ストアから取る (2026-08-13 修正) ──────
+          // _myPubkey は initTransport() でしか設定されないが、
+          // その関数はどこからも呼ばれていなかった(=常に空文字)。
+          // 結果 file_meta に "s" が載らず、受信側が送信元を解決できず
+          // 「fileOffer rejected: 送信元を特定できません」で破棄していた。
+          // (2026-08-13 16:18:50 実測)
+          // setTransportKeys はアカウント確定直後に必ず呼ばれるので、
+          // そちらを唯一の情報源にする。
+          srcPubkey: selfPk,
+        }),
+        AWARE_FILE_TIMEOUT_MS,
+        'aware sendFile timeout',
+      )
+      debugLogger.success('TRANSPORT',
+        `sent via WiFi Aware TCP → ${dstPubkey.slice(0, 16)} (${sealedBytes}B)`,
+        `${Date.now() - t0}ms`)
       return 'aware'
     } catch (e) {
       debugLogger.warn('TRANSPORT', `aware TCP file send failed: ${e} — BLE/Nostrへ`)
+    } finally {
+      _releaseAwareFileLock(dstPubkey, mid)
+    }
     }
   }
 
@@ -314,9 +523,14 @@ function _asciiToBase64(str: string): string {
 function _sendToBleOnlyDevices(dstPubkey: string, content: string, mid: string): void {
   const cap = _peerCapabilities.get(dstPubkey)
   if (!cap || cap.bleAddresses.size === 0) return
+  _pruneBleAddresses(cap, Date.now())
   const bleOnly = [...cap.bleAddresses.entries()]
     .filter(([, info]) => !info.wifiAwareCapable)
+    // 新しい順。同一端末のローテーション後アドレスが複数残っていても、
+    // 総当たり送信をせず最新1件だけに送る。
+    .sort((a, b) => b[1].lastSeen - a[1].lastSeen)
     .map(([addr]) => addr)
+    .slice(0, MAX_BLE_FANOUT)
   if (bleOnly.length === 0) return
   debugLogger.debug('TRANSPORT', `BLE-only端末 ${bleOnly.length}台に追加送信`)
   for (const addr of bleOnly) {
@@ -351,6 +565,22 @@ registerAwareSendFailed(async (mid: string, dstPubkey: string) => {
 })
 
 // ── composable(ChatPage向けの薄いラッパー) ───────────────────
+/** 配達ACKを受け取ったmidを保留から外す (2026-08-08 追加)。
+ *
+ * AWARE_PENDING_TTL_MS を45秒に延ばしたことで、遅延した失敗通知でも
+ * フォールバックできるようになった。しかしその副作用として、
+ * 「実際には相手に届いてACKも返ってきたのに、後からネイティブの
+ * 失敗通知が届いてBLE/Nostrへ再送してしまう」二重送信が起こりうる。
+ * 受信側はmidで重複排除するので致命傷ではないが、無駄な送信は避ける。
+ * ACKが来た時点で保留を解除し、以降の失敗通知は無視させる。 */
+export function notifyAwareDelivered(mid: string): void {
+  const entry = _pendingAware.get(mid)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  _pendingAware.delete(mid)
+  debugLogger.debug('TRANSPORT', `aware delivered (ACK) mid=${mid.slice(0, 12)} — 保留解除`)
+}
+
 export interface SendOptions {
   dstPubkey: string
   deviceAddress?: string

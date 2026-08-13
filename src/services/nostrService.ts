@@ -69,11 +69,19 @@ const GEOHASH_PRECISION_MAP = [
   { precision: 2, rangeKm: 2500 },
 ]
 
+/** 発行する階層geohashの下限(約±1250km)と上限(約±0.6km)。
+ *  上限を7にしない理由は publishProfile 内のコメントを参照。 */
+export const GEOHASH_MIN_PRECISION = 2
+export const GEOHASH_PUBLISH_MAX_PRECISION = 6
+
 export function rangeToGeohashPrecision(rangeKm: number): number {
   for (const entry of GEOHASH_PRECISION_MAP) {
-    if (rangeKm <= entry.rangeKm) return entry.precision
+    if (rangeKm <= entry.rangeKm) {
+      // 発行していない精度で検索しても完全一致しないため、上限で頭打ちにする
+      return Math.min(entry.precision, GEOHASH_PUBLISH_MAX_PRECISION)
+    }
   }
-  return 2
+  return GEOHASH_MIN_PRECISION
 }
 
 export function generateAccount(handle: string, displayName: string): Account {
@@ -140,7 +148,25 @@ export class NostrService {
     if (!this.account) return
     const tags: string[][] = []
     if (lat !== undefined && lng !== undefined) {
-      tags.push(['g', ngeohash.encode(lat, lng, 6)])
+      // ── 階層geohashタグ (2026-08-06 修正) ────────────────────
+      // Nostrのタグフィルタ('#g')は完全一致で、前方一致に対応しない。
+      // 従来は精度6固定で発行していたが、検索側は
+      // rangeToGeohashPrecision(rangeKm) で桁数を決めるため
+      // (既定10km → 精度4)、文字列が一致せず発見が常に0件だった。
+      //
+      // 対策として精度2〜GEOHASH_PUBLISH_MAX_PRECISIONの全階層を付与する。
+      // Nostrの位置情報系で一般的な手法で、検索側は無変更で動く。
+      //
+      // 上限を6に留める理由:
+      //   精度7は約±76mまで位置が絞られ、公開リレーに恒久的に残る。
+      //   リレーは削除要求に応じない前提で運用すべきなので、
+      //   近距離チャットに不要な精度は最初から発行しない。
+      //   精度6は約±0.6kmで、BLE/WiFi Awareの実効距離を十分覆う。
+      // 副作用: 検索範囲0.15km(精度7)を選ぶとNostr発見は成立しなくなるが、
+      //   その距離帯はBLE/WiFi Awareの担当領域なので実害はない。
+      for (let p = GEOHASH_MIN_PRECISION; p <= GEOHASH_PUBLISH_MAX_PRECISION; p++) {
+        tags.push(['g', ngeohash.encode(lat, lng, p)])
+      }
     }
     const event: UnsignedEvent = {
       kind: 0,
@@ -255,6 +281,11 @@ export class NostrService {
    * wrap(使い捨て鍵で復号) → seal(署名検証 必須) → rumor(実送信者・実時刻)
    */
   private _dmSub: { close: () => void } | null = null
+  /** discoverNearbyUsers の購読。scan()が30秒ごとに呼ぶため、保持して
+   *  次回呼び出し時に必ず閉じる。放置すると購読が単調増加し、
+   *  各購読が全リレーへのWebSocketを保持し続けて電池を消費する。
+   *  (2026-08-06: 実測13分で14本リークしていた) */
+  private _discoverySub: { close: () => void } | null = null
   private _dmResubTimer: ReturnType<typeof setInterval> | null = null
 
   /**
@@ -295,8 +326,18 @@ export class NostrService {
     const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
     const sub = this.pool.subscribeMany(allSubRelays, [filter] as any, {
       onevent: async (wrap) => {
+        // ── 入口ログ (2026-08-07 追加) ──────────────────────────────
+        // 従来は wrap が届いたかどうかを示すログが一切なく、
+        // 「リレーはACKを返すのに相手に届かない」現象(2026-08-07実測)が
+        // 「そもそも配信されていない」のか「復号に失敗している」のか
+        // 判別できなかった。まず到達を可視化する。
+        debugLogger.debug('NOSTR', `gift wrap受信 id=${wrap.id.slice(0, 12)}`,
+          `kind=${wrap.kind} created_at=${wrap.created_at} tags=${wrap.tags.length}`)
         // 再購読で7日窓を再取得するため、同じwrapが繰り返し届く → idで排除
-        if (!this._markWrapSeen(wrap.id)) return
+        if (!this._markWrapSeen(wrap.id)) {
+          debugLogger.debug('NOSTR', `gift wrap重複 id=${wrap.id.slice(0, 12)} — スキップ`)
+          return
+        }
         try {
           // 1. wrap復号: wrap.pubkeyは使い捨て鍵なので中身(seal)を取り出すためだけに使う
           const sealJson = decryptNip44(wrap.content, myPrivHex, wrap.pubkey)
@@ -328,6 +369,8 @@ export class NostrService {
           // 呼び出し元(App.vue等)には実送信者・実時刻を持つ論理イベントを渡す
           // (wrap自体のpubkey/created_atは使い捨て鍵・ジッター済み時刻なので会話の紐付けに使えない)
           const logicalEvent: Event = { ...wrap, pubkey: rumor.pubkey, created_at: rumor.created_at }
+          debugLogger.success('NOSTR', `DM復号OK from ${rumor.pubkey.slice(0, 16)}`,
+            `${plaintext.length}chars`)
           onMessage(logicalEvent, plaintext)
         } catch (e: any) {
           // 自分宛てでないgift wrap、または復号失敗
@@ -341,16 +384,28 @@ export class NostrService {
 
   async discoverNearbyUsers(lat: number, lng: number, rangeKm: number, onFound: (profile: PeerProfile) => void) {
     debugLogger.info('NOSTR', 'discoverNearbyUsers()', `lat=${lat.toFixed(4)} lng=${lng.toFixed(4)} range=${rangeKm}km`)
+    // 前回の購読を必ず閉じてから新規購読する(P2: 購読リーク対策)
+    this.closeDiscovery()
     const precision = rangeToGeohashPrecision(rangeKm)
     const geohash = ngeohash.encode(lat, lng, precision)
     const filter: Filter = { kinds: [0], '#g': [geohash], since: Math.floor(Date.now() / 1000) - 86400 }
-    this.pool.subscribeMany(this.relays, [filter] as any, {
+    debugLogger.debug('NOSTR', `discovery filter g=${geohash} (precision=${precision})`)
+    const sub = this.pool.subscribeMany(this.relays, [filter] as any, {
       onevent: (event) => {
         if (!verifyEvent(event)) return
         if (event.pubkey === this.account?.publicKey) return
         try { const p = eventToProfile(event); debugLogger.success('NOSTR', `found: ${p.displayName}`, `@${p.handle}`); onFound(p) } catch { }
       },
     })
+    this._discoverySub = sub
+    return sub
+  }
+
+  /** 近傍探索の購読を閉じる。DiscoveryPageのonUnmountedからも呼ぶこと。 */
+  closeDiscovery(): void {
+    if (!this._discoverySub) return
+    try { this._discoverySub.close() } catch { /* ignore */ }
+    this._discoverySub = null
   }
 
   async broadcastLocation(lat: number, lng: number): Promise<void> {

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  data_extraction_rules.xml (API 31+ / Android 12以降)
+
+  ImmuneChat は近距離P2PのE2EEチャットであり、以下の平文データを端末内に持つ:
+    - databases/immunechat.db … 会話・メッセージ本文・相手pubkey・タイムスタンプ(平文SQLite)
+    - shared_prefs/ …           Capacitor Preferences(設定・連絡先・OGPキャッシュ)
+    - shared_prefs/immunechat_secure_store.xml … 秘密鍵の暗号文(Keystore鍵は端末外に出ないため
+                                                  持ち出されても復号不能だが、そもそも出さない)
+
+  これらが Google のクラウドバックアップ(Auto Backup / Backup & Restore)に乗ると、
+  「近距離無線でE2EE」という前提が端末の外側で崩れる。
+  <cloud-backup> と <device-transfer> の両方で root ドメインを除外し、
+  アプリデータを一切バックアップ・移行対象にしない。
+
+  結果としてアカウントの機種変更移行はできなくなるが、これは仕様である。
+  移行はアプリ内のエクスポート(QR / JSON)でユーザーが明示的に行う。
+  (SecureKeyPlugin の Keystore 鍵は元々端末外に持ち出せないため、
+   クラウド経由の復元はどのみち不可能だった。)
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </device-transfer>
+</data-extraction-rules>

@@ -672,6 +672,9 @@ onMounted(() => {
 onUnmounted(() => {
   if (autoScanTimer) clearInterval(autoScanTimer)
   if (geoRetryTimer) clearTimeout(geoRetryTimer)
+  // 画面を離れたらNostr近傍探索の購読も閉じる。
+  // これが無いと、離脱後もリレーへのWebSocketが保持され続ける。
+  nostrService.closeDiscovery()
 })
 </script>
 

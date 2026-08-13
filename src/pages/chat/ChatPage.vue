@@ -530,53 +530,119 @@ async function attachFile() {
           resolve(); return
         }
         const isImage = file.type.startsWith('image/')
+        debugLogger.info('APP', `attachFile: selected ${file.name}`,
+          `size=${file.size}B type=${file.type} isImage=${isImage}`)
 
-        // reader完了を待つPromise
-        await new Promise<void>((resFile, rejFile) => {
+        // ── ファイル本体の読み込み (2026-08-07 改修) ──────────────────
+        // 実測(2026-08-06 20:43:55)で、選択直後に FileReader が
+        // NotFoundError「A requested file or directory could not be found」
+        // で失敗するケースを確認。ほぼ同サイズの別ファイルは同じ操作で
+        // 読めているため、サイズや形式ではなく
+        // SAF(Storage Access Framework)で得たURIが読み込み前に失効するのが原因。
+        // クラウド同期フォルダやギャラリーアプリ経由の選択で起きやすい。
+        //
+        // 完全には防げないため、(1)一度だけ即座に再試行し、
+        // (2)それでも駄目なら原因が分かるメッセージを出す。
+        // 「読み込みに失敗しました」だけでは利用者が次の行動を取れない。
+        const readAsDataUrl = (f: File) => new Promise<string>((res, rej) => {
           const reader = new FileReader()
-          reader.onload = async () => {
-            try {
-              let dataUrl = reader.result as string
-              if (isImage) {
-                dataUrl = await compressImage(dataUrl, 800, 0.7)
-              }
-              const compressedSize = Math.round(dataUrl.length * 0.75)
-              if (isImage && compressedSize > 200 * 1024) {
-                ;(await toastController.create({
-                  message: `画像が大きすぎます (${Math.round(compressedSize/1024)}KB)。より小さい画像を選択してください。`,
-                  duration: 4000, color: 'warning', position: 'top',
-                })).present()
-                resFile(); return
-              }
-              const prefix = isImage ? '__IMG__' : '__FILE__'
-              const att = JSON.stringify({
-                id: `att_${Date.now()}`,
-                name: file.name,
-                mimeType: isImage ? 'image/jpeg' : file.type,
-                uri: isImage ? dataUrl : dataUrl,
-                size: compressedSize,
-              })
-              await conversationsStore.sendMessage(peerPubkey.value, prefix + att)
-              await nextTick()
-              scrollToBottom()
-              resFile()
-            } catch (err: any) {
-              ;(await toastController.create({
-                message: `送信失敗: ${err?.message ?? '不明なエラー'}`,
-                duration: 3000, color: 'danger', position: 'top',
-              })).present()
-              rejFile(err)
+          reader.onload  = () => res(reader.result as string)
+          reader.onerror = () => rej(reader.error ?? new Error('FileReader error'))
+          reader.readAsDataURL(f)
+        })
+
+        let dataUrl: string
+        try {
+          dataUrl = await readAsDataUrl(file)
+        } catch (e1: any) {
+          debugLogger.warn('APP', `attachFile: FileReader 1回目失敗 — 再試行します`,
+            `${e1?.name ?? ''}: ${e1?.message ?? e1}`)
+          try {
+            dataUrl = await readAsDataUrl(file)
+          } catch (e2: any) {
+            const notFound = e2?.name === 'NotFoundError'
+            debugLogger.error('APP', `attachFile: FileReader error (再試行も失敗)`,
+              `${e2?.name ?? ''}: ${e2?.message ?? e2}`)
+            ;(await toastController.create({
+              message: notFound
+                ? 'ファイルにアクセスできませんでした。端末内に保存されたファイルを選び直してください（クラウド同期フォルダは失敗することがあります）。'
+                : `ファイル読み込みに失敗しました: ${e2?.message ?? '不明なエラー'}`,
+              duration: 5000, color: 'danger', position: 'top',
+            })).present()
+            resolve(); return
+          }
+        }
+
+        try {
+          debugLogger.debug('APP', `attachFile: read OK`, `dataUrl=${dataUrl.length}chars`)
+          if (isImage) {
+            const t0 = Date.now()
+            dataUrl = await compressImage(dataUrl, 800, 0.7)
+            debugLogger.debug('APP', `attachFile: compressed in ${Date.now() - t0}ms`,
+              `dataUrl=${dataUrl.length}chars`)
+          }
+          const compressedSize = Math.round(dataUrl.length * 0.75)
+          if (isImage && compressedSize > 200 * 1024) {
+            debugLogger.warn('APP', `attachFile: rejected — over 200KB after compression`,
+              `${Math.round(compressedSize / 1024)}KB`)
+            ;(await toastController.create({
+              message: `画像が大きすぎます (${Math.round(compressedSize/1024)}KB)。より小さい画像を選択してください。`,
+              duration: 4000, color: 'warning', position: 'top',
+            })).present()
+            resolve(); return
+          }
+          const prefix = isImage ? '__IMG__' : '__FILE__'
+          const att = JSON.stringify({
+            id: `att_${Date.now()}`,
+            name: file.name,
+            mimeType: isImage ? 'image/jpeg' : file.type,
+            uri: isImage ? dataUrl : dataUrl,
+            size: compressedSize,
+          })
+          debugLogger.info('APP', `attachFile: → sendMessage`,
+            `payload=${(prefix + att).length}chars (${Math.round((prefix + att).length / 1024)}KB)`)
+          const payload = prefix + att
+          const messageId = await conversationsStore.sendMessage(peerPubkey.value, payload)
+          if (!messageId) {
+            debugLogger.error('APP', 'attachFile: sendMessage returned empty id — 送信されません')
+            resolve(); return
+          }
+
+          // ── 実送信 (2026-08-06 修正) ────────────────────────────
+          // conversationsStore.sendMessage は「保存のみ」で、電波には出さない
+          // (関数内コメントにも明記されている)。テキスト送信は sendMessage() 内で
+          // 別途 transport.sendMessage を呼んでいたが、添付経路はそれが抜けており、
+          // 保存だけされて status:'sending' のまま永久に止まっていた。
+          // ログ上 transportSend[IMG] が一度も出ないのがその証拠。
+          // テキスト送信と同じ経路に合流させる。
+          const deviceAddress = bleService.getDeviceAddressByPubkey(peerPubkey.value)
+          transport.sendMessage({
+            dstPubkey: peerPubkey.value,
+            deviceAddress: deviceAddress ?? undefined,
+            content: payload,
+            mid: messageId,
+          }).then(usedTransport => {
+            if (usedTransport) {
+              debugLogger.info('APP', `attachFile: sent via ${usedTransport}`)
+              conversationsStore.markSent(messageId, peerPubkey.value)
+            } else {
+              debugLogger.warn('APP', 'attachFile: all transports failed, queuing for retry')
+              conversationsStore.markSendFailed(messageId, peerPubkey.value)
             }
-          }
-          reader.onerror = () => {
-            toastController.create({
-              message: 'ファイル読み込みに失敗しました',
-              duration: 3000, color: 'danger', position: 'top',
-            }).then(t => t.present())
-            rejFile(new Error('FileReader error'))
-          }
-          reader.readAsDataURL(file)
-        }).catch(() => {})
+          }).catch(e => {
+            debugLogger.warn('APP', `attachFile: transport send failed: ${e}`)
+            conversationsStore.markSendFailed(messageId, peerPubkey.value)
+          })
+
+          await nextTick()
+          scrollToBottom()
+        } catch (err: any) {
+          debugLogger.error('APP', `attachFile: send failed`, err?.message ?? String(err))
+          ;(await toastController.create({
+            message: `送信失敗: ${err?.message ?? '不明なエラー'}`,
+            duration: 3000, color: 'danger', position: 'top',
+          })).present()
+        }
       } catch (err: any) {
         ;(await toastController.create({
           message: `添付失敗: ${err?.message ?? '不明なエラー'}`,
