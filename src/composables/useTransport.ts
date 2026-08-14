@@ -20,7 +20,8 @@
 
 import { ref, reactive, computed } from 'vue'
 import {
-  sendChunkedAwareMessage, registerAwareSendFailed, checkAwareAvailability,
+  sendChunkedAwareMessage, registerAwareSendFailed, checkAwareAvailability, waitForAwarePeerIdle,
+  cancelAwareRecovery,
 } from '@/composables/useWifiAware'
 import { WifiAware } from '@/plugins/WifiAware'
 import { sealForPeer, getAwarePsk, getTransportPubkey } from '@/services/transportCrypto'
@@ -32,7 +33,7 @@ import { debugLogger } from '@/services/debugLogger'
 // ── 定数 ────────────────────────────────────────────────────
 /** aware follow-upで送る暗号化済みコンテンツの上限。
  * 超過分(添付等)はBLE/Nostrへ。(将来はWifiAware.sendFileのTCP経路) */
-const AWARE_MAX_SEALED_BYTES = 24_000
+const AWARE_MAX_SEALED_BYTES = 256
 /** aware送信後、非同期のmessageSendFailedを待つ猶予。
  * チャンク送信+NACK再送を考慮して8秒。 */
 /** awareのフォールバック用に平文を保持する時間。
@@ -50,19 +51,6 @@ const AWARE_MAX_SEALED_BYTES = 24_000
  * プロセス内メモリに留まる。届かないより保持する方が実害が小さい。
  * ネイティブ側のMAX_SEND_ATTEMPTS(3回)分の再送を待てる長さにする。 */
 const AWARE_PENDING_TTL_MS = 45_000
-
-/** TCP DataPath(sendFile)の完走を待つ上限。
- *  相手のacceptFileが来ないと await が永久に返らないため必須。
- *
- *  2026-08-09: ネイティブ側で file_meta 送信を最大800ms遅延させる
- *  対処を入れたため、その分の余裕を見て35秒とする。
- *  なお file_meta の送信失敗はネイティブ側で即座に fileError を返すので、
- *  「確実に失敗する転送」でこの上限まで待たされることはない。 */
-/** 2026-08-09: 握手が3-way(file_meta → file_accept → file_ready)になり、
- *  さらにmeta遅延が最大800ms入るため50秒に延長。
- *  制御メッセージの送信失敗はネイティブ側が即座にfileErrorを返すので、
- *  「確実に失敗する転送」でこの上限まで待たされることはない。 */
-const AWARE_FILE_TIMEOUT_MS = 50_000
 
 /** TCP DataPathの排他制御。
  *
@@ -111,16 +99,6 @@ function _releaseAwareFileLock(peerId: string, mid: string): void {
   _awareFileLock.delete(peerId)
   debugLogger.debug('TRANSPORT',
     `awareFileLock: 解放 peer=${peerId.slice(0, 16)} 経過${((Date.now() - cur.at) / 1000).toFixed(1)}s`)
-}
-
-/** Promiseにタイムアウトを付ける。元のPromiseはキャンセルできないが、
- *  待ちを打ち切ってフォールバックへ進むことはできる。 */
-function _withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} (${ms}ms)`)), ms)
-    p.then(v => { clearTimeout(timer); resolve(v) },
-           e => { clearTimeout(timer); reject(e) })
-  })
 }
 
 // ── 重複排除(受信用・512件LRU) ──────────────────────────────
@@ -309,6 +287,8 @@ async function _sendViaNostr(dstPubkey: string, content: string, mid: string): P
 async function _fallbackBleNostr(
   dstPubkey: string, content: string, mid: string, allowNostr: boolean,
 ): Promise<TransportKind | null> {
+  // ここから先は別経路が所有する。同じmidのNAN NACK再送を停止する。
+  cancelAwareRecovery(mid, 'transport_fallback')
   const bleAddr = _resolveBleAddress(dstPubkey)
   if (bleAddr) {
     const ok = await bleMessaging.sendMessage(bleAddr, dstPubkey, content, mid).catch(() => false)
@@ -329,6 +309,10 @@ export interface TransportSendOptions {
   deviceAddress?: string
   /** Nostr経路を使うか(既定true。ACK等のローカル限定メッセージはfalse) */
   allowNostr?: boolean
+  /** 再配達など、即時P2Pより確実性を優先する場合はNostrを先に試す。 */
+  preferNostr?: boolean
+  /** 大きい自動再配達を近接経路へ戻さず、新規通信を優先する。 */
+  nostrOnlyOnPreferredFailure?: boolean
 }
 
 /**
@@ -382,6 +366,19 @@ export async function transportSend(
     `sealed[${kind}] ${sealedBytes}B in ${Date.now() - sealStart}ms`,
     `awareLimit=${AWARE_MAX_SEALED_BYTES}B → ${route}`)
 
+  // ACK待ちの再配達は「近接を検出する度にP2Pへ再投入」すると、新しい通信を
+  // 古い画像が塞ぐ。利用可能ならリレーを先に使い、失敗時だけP2Pへ戻す。
+  if (opts.preferNostr && allowNostr) {
+    debugLogger.info('TRANSPORT',
+      `preferNostr retry → ${dstPubkey.slice(0, 16)} mid=${mid.slice(0, 20)}`)
+    if (await _sendViaNostr(dstPubkey, content, mid)) return 'nostr'
+    if (opts.nostrOnlyOnPreferredFailure) {
+      debugLogger.info('TRANSPORT',
+        `automatic large retry deferred — local P2P queue is reserved for new traffic`)
+      return null
+    }
+  }
+
   // ── Step 1: WiFi Aware ──
   if (wifiAwareReady.value && cap?.wifiAware && sealedBytes <= AWARE_MAX_SEALED_BYTES) {
     // 失敗フォールバック用に平文を保持(BLE/Nostrは各自暗号化する)
@@ -412,6 +409,7 @@ export async function transportSend(
     } catch (e) {
       clearTimeout(entry.timer)
       _pendingAware.delete(mid)
+      cancelAwareRecovery(mid, 'aware_send_failed')
       debugLogger.warn('TRANSPORT', `WiFi Aware send failed: ${e} — BLEへ`)
     }
   } else if (wifiAwareReady.value && cap?.wifiAware && sealedBytes > AWARE_MAX_SEALED_BYTES) {
@@ -444,23 +442,23 @@ export async function transportSend(
     } else {
     try {
       const t0 = Date.now()
+      await waitForAwarePeerIdle(dstPubkey)
       const psk = await getAwarePsk(dstPubkey)
-      const b64 = _asciiToBase64(sealed)
+      const transferGid = `wf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       debugLogger.info('TRANSPORT',
-        `aware TCP: sendFile開始 → ${dstPubkey.slice(0, 16)}`,
-        `sealed=${sealedBytes}B b64=${b64.length}chars prep=${Date.now() - t0}ms mid=${mid.slice(0, 20)}`)
+        `aware TCP: prepareFile開始 → ${dstPubkey.slice(0, 16)}`,
+        `sealed=${sealedBytes}B prep=${Date.now() - t0}ms mid=${mid.slice(0, 20)}`)
 
-      // sendFile の PluginCall は「相手がacceptFileし、転送が完走する」まで
-      // resolveしない。相手のWebViewが凍結していたり、fileOfferが
-      // followList判定で無視された場合、await が永久に返らず
-      // メッセージが「送信中...」のまま固まる。
-      // タイムアウトを設けてBLE/Nostrへフォールバックさせる。
-      await _withTimeout(
-        WifiAware.sendFile({
+      // タイムアウトの所有者はネイティブ側だけにする。以前のPromise.raceは
+      // JSだけを50秒で解放し、NetworkCallback/ServerSocketを残したため、
+      // フォールバック後も「file transfer already active」が続いていた。
+      await WifiAware.prepareFile({
           peerId: dstPubkey,
+          gid: transferGid,
+          messageId: mid,
           fileName: `${mid}.enc`,
           mimeType: 'application/octet-stream',
-          data: b64,
+          size: sealedBytes,
           psk,
           // ── _myPubkey ではなく鍵ストアから取る (2026-08-13 修正) ──────
           // _myPubkey は initTransport() でしか設定されないが、
@@ -471,13 +469,17 @@ export async function transportSend(
           // setTransportKeys はアカウント確定直後に必ず呼ばれるので、
           // そちらを唯一の情報源にする。
           srcPubkey: selfPk,
-        }),
-        AWARE_FILE_TIMEOUT_MS,
-        'aware sendFile timeout',
-      )
+        })
+      debugLogger.info('TRANSPORT',
+        `aware TCP: file_accept受信 gid=${transferGid.slice(0, 18)}`,
+        `acceptWait=${Date.now() - t0}ms — payloadをBridgeへ渡します`)
+
+      const bridgeStart = Date.now()
+      const b64 = _asciiToBase64(sealed)
+      await WifiAware.sendPreparedFile({ gid: transferGid, data: b64 })
       debugLogger.success('TRANSPORT',
         `sent via WiFi Aware TCP → ${dstPubkey.slice(0, 16)} (${sealedBytes}B)`,
-        `${Date.now() - t0}ms`)
+        `total=${Date.now() - t0}ms bridgeAndTransfer=${Date.now() - bridgeStart}ms b64=${b64.length}chars`)
       return 'aware'
     } catch (e) {
       debugLogger.warn('TRANSPORT', `aware TCP file send failed: ${e} — BLE/Nostrへ`)
@@ -574,6 +576,7 @@ registerAwareSendFailed(async (mid: string, dstPubkey: string) => {
  * 受信側はmidで重複排除するので致命傷ではないが、無駄な送信は避ける。
  * ACKが来た時点で保留を解除し、以降の失敗通知は無視させる。 */
 export function notifyAwareDelivered(mid: string): void {
+  cancelAwareRecovery(mid, 'delivery_ack')
   const entry = _pendingAware.get(mid)
   if (!entry) return
   clearTimeout(entry.timer)

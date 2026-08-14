@@ -172,8 +172,80 @@ const PEER_FOUND_DEBOUNCE_MS = 10_000
 // 最後に同期した時刻（pubkey→ts）
 const lastSyncSent = new Map<string, number>()
 
+// NANは公開鍵だけでも発見できるため、BLE announceが失敗しても「不明」に
+// ならないようプロフィール解決を独立させる。同一ピアへのNostr問い合わせは
+// 5分に1回まで、同時実行は1本だけにする。
+const profileResolveInFlight = new Map<string, Promise<void>>()
+const profileResolveLastAttempt = new Map<string, number>()
+const PROFILE_RESOLVE_RETRY_MS = 5 * 60_000
+
+function hasResolvedProfile(peerId: string): boolean {
+  const p = conversationsStore.contacts.get(peerId)
+  return !!p && !!p.handle && !!p.displayName && !p.displayName.startsWith('ユーザー ')
+}
+
+function resolvePeerProfile(peerId: string): Promise<void> {
+  if (hasResolvedProfile(peerId)) return Promise.resolve()
+  const active = profileResolveInFlight.get(peerId)
+  if (active) return active
+  const now = Date.now()
+  if (now - (profileResolveLastAttempt.get(peerId) ?? 0) < PROFILE_RESOLVE_RETRY_MS) {
+    return Promise.resolve()
+  }
+  profileResolveLastAttempt.set(peerId, now)
+
+  const task = (async () => {
+    const existing = conversationsStore.contacts.get(peerId)
+    if (!existing) {
+      // Nostrがオフラインでも公開鍵を表示できる仮連絡先を即座に作る。
+      await conversationsStore.saveContact({
+        publicKey: peerId,
+        handle: peerId.slice(0, 12),
+        displayName: `ユーザー ${peerId.slice(0, 8)}`,
+        following: false,
+        blocked: false,
+      })
+      debugLogger.info('APP', `profile provisional: ${peerId.slice(0, 16)}`)
+    }
+    try {
+      const profile = await nostrService.fetchProfile(peerId)
+      if (!profile || profile.publicKey !== peerId) {
+        debugLogger.info('APP', `profile unresolved: ${peerId.slice(0, 16)}`)
+        return
+      }
+      const current = conversationsStore.contacts.get(peerId)
+      await conversationsStore.saveContact({
+        ...profile,
+        publicKey: peerId,
+        following: current?.following ?? false,
+        blocked: current?.blocked ?? false,
+      })
+      debugLogger.success('APP', `profile resolved: ${profile.displayName}`, `@${profile.handle}`)
+    } catch (e: any) {
+      debugLogger.warn('APP', `profile fetch failed: ${peerId.slice(0, 16)}`, e?.message ?? String(e))
+    }
+  })().finally(() => profileResolveInFlight.delete(peerId))
+  profileResolveInFlight.set(peerId, task)
+  return task
+}
+
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
   if (!peer.pubkey) return
+  // プロフィール保存はACK再送のデバウンスより前に行う。NAN SSIから得た名前を
+  // BLEの直前イベントに遮られて捨てないため。
+  if (peer.displayName || peer.handle) {
+    const existing = conversationsStore.contacts.get(peer.pubkey)
+    await conversationsStore.saveContact({
+      publicKey: peer.pubkey,
+      handle: peer.handle || existing?.handle || '',
+      displayName: peer.displayName || existing?.displayName || peer.pubkey.slice(0, 12),
+      avatarUri: peer.avatar ?? existing?.avatarUri,
+      following: existing?.following ?? false,
+      blocked: existing?.blocked ?? false,
+    })
+  } else {
+    void resolvePeerProfile(peer.pubkey)
+  }
   // デバウンス: 同一ピアを10秒以内に複数回発火してもACKリトライは1回だけ実行
   const now = Date.now()
   const lastSeen = peerFoundDebounce.get(peer.pubkey) ?? 0
@@ -197,18 +269,6 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
           .catch(() => debugLogger.warn('APP', 'Social sync send failed'))
       }
     }
-  }
-  // プロフィール更新（BLEビーコンに含まれる情報で上書き）
-  if (peer.displayName || peer.handle) {
-    const existing = conversationsStore.contacts.get(peer.pubkey)
-    await conversationsStore.saveContact({
-      publicKey: peer.pubkey,
-      handle: peer.handle ?? existing?.handle ?? '',
-      displayName: peer.displayName ?? existing?.displayName ?? peer.pubkey.slice(0, 12),
-      avatarUri: peer.avatar ?? existing?.avatarUri,
-      following: existing?.following ?? false,
-      blocked: existing?.blocked ?? false,
-    })
   }
   // NOTE: WiFi Direct (DNS-SD) は discoverServices() が BLE ラジオと干渉するため一時無効化。
   // onDnsSdTxtRecordAvailable が安定発火するようになったら下記を解除する。
@@ -237,15 +297,22 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
 // 受信側は「重複メッセージに対しても」再ACKする(初回ACKが失われた場合に
 // 送信側が永遠に保留中のままになるのを防ぐ)。
 async function sendDeliveryAck(peerId: string, originalMsgId: string) {
-  try {
-    const cap = getPeerCapabilities().get(peerId)
-    if (cap?.wifiAware) {
+  const cap = getPeerCapabilities().get(peerId)
+  if (cap?.wifiAware) {
+    try {
       // WiFi Aware: 内包JSON {type:'ack'} をsealしてチャンク送信
       const sealed = await sealForPeer(peerId, JSON.stringify({ type: 'ack', mid: originalMsgId }))
-      await sendChunkedAwareMessage(peerId, sealed, `ak_${Math.random().toString(36).slice(2, 10)}`)
+      await sendChunkedAwareMessage(
+        peerId, sealed, `ak_${Math.random().toString(36).slice(2, 10)}`, { control: true },
+      )
       debugLogger.debug('WIFI', `ack sent (aware) for ${originalMsgId.slice(0,16)}`)
       return
+    } catch (e) {
+      // ACKは制御メッセージなので、Aware失敗後もBLE経路を必ず試す。
+      debugLogger.warn('WIFI', `ack send failed (aware) — trying BLE: ${e}`)
     }
+  }
+  try {
     const bleAddr = bleService.getDeviceAddressByPubkey(peerId)
     if (bleAddr) {
       // BLE: t:'ack' パケット(ネイティブ通知の対象外)
@@ -559,7 +626,11 @@ async function initializeWithAccount(acc: any) {
         try {
           const r = await WifiAware.isAvailable()
           if (!r.available) return false
-          await WifiAware.startPublish({ peerId: myPeerId })
+          await WifiAware.startPublish({
+            peerId: myPeerId,
+            handle: acc.handle,
+            displayName: acc.displayName,
+          })
           await WifiAware.startSubscribe({ peerId: myPeerId })
           wifiAwareReady.value = true
           awareSessionsStarted = true
@@ -584,11 +655,11 @@ async function initializeWithAccount(acc: any) {
           // Capability マップ更新（WiFi Aware発見済みとして登録）
           updatePeerWifiAware(peerId, true)
           // BLEのpeerFoundと同様にhandleBlePeerFound経由でACKリトライ・プロフィール取得
-          handleBlePeerFound({
+          void handleBlePeerFound({
             pubkey: peerId,
             deviceAddress: '',
-            handle: '',
-            displayName: '',
+            handle: data.handle ?? '',
+            displayName: data.displayName ?? '',
             rssi: 0,
             distanceMeters: 0,
             reachability: 'direct',
@@ -652,6 +723,7 @@ async function initializeWithAccount(acc: any) {
         await WifiAware.addListener('fileOffer' as any, async (data: any) => {
           const peerId = data.peerId ?? ''
           const gid = data.gid ?? ''
+          const messageId = data.messageId ?? `awf_${gid}`
           const size = Number(data.size ?? 0)
           // 受信側が黙ってreturnすると、送信側は永久にawaitし続ける。
           // どの条件で弾いたかを必ず残す。
@@ -662,17 +734,30 @@ async function initializeWithAccount(acc: any) {
           }
           if (size <= 0 || size > 20 * 1024 * 1024) {
             debugLogger.warn('WIFI', `fileOffer rejected: invalid size ${size}B`)
+            await WifiAware.rejectFile({ peerId, gid, reason: 'invalid_offer' })
+              .catch((e: any) => debugLogger.warn('WIFI', `file reject send failed: ${e?.message ?? e}`))
             return
           }
-          // フォロー外からの大容量転送は受けない(ディスク/帯域の濫用防止)
-          if (!(conversationsStore.followList as Set<string>).has(peerId)) {
-            debugLogger.warn('WIFI', `fileOffer from non-followed ${peerId.slice(0,16)} — ignored`)
+          if ((conversationsStore.blockList as Set<string>).has(peerId)) {
+            debugLogger.warn('WIFI', `fileOffer from blocked ${peerId.slice(0,16)} — rejected`)
+            await WifiAware.rejectFile({ peerId, gid, reason: 'blocked' })
+              .catch((e: any) => debugLogger.warn('WIFI', `file reject send failed: ${e?.message ?? e}`))
+            return
+          }
+          // テキストを受け入れて会話が成立済みなら、フォロー前でも添付を許可する。
+          // 会話もフォローも無い完全な未知相手だけを拒否し、理由を即時返信する。
+          const knownConversation = !!conversationsStore.getConversationByPeer(peerId)
+          const followed = (conversationsStore.followList as Set<string>).has(peerId)
+          if (!followed && !knownConversation) {
+            debugLogger.warn('WIFI', `fileOffer from unknown ${peerId.slice(0,16)} — rejected`)
+            await WifiAware.rejectFile({ peerId, gid, reason: 'not_followed' })
+              .catch((e: any) => debugLogger.warn('WIFI', `file reject send failed: ${e?.message ?? e}`))
             return
           }
           try {
             const psk = await getAwarePsk(peerId)
             debugLogger.info('WIFI', `fileOffer accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
-            await WifiAware.acceptFile({ peerId, gid, psk, expectedSize: size })
+            await WifiAware.acceptFile({ peerId, gid, messageId, psk, expectedSize: size })
           } catch (e: any) {
             debugLogger.warn('WIFI', `acceptFile failed: ${e?.message ?? e}`)
           }
@@ -680,6 +765,7 @@ async function initializeWithAccount(acc: any) {
 
         await WifiAware.addListener('fileReceived', async (data: any) => {
           const peerId = data.peerId ?? ''
+          const messageId = data.messageId ?? (data.gid ? `awf_${data.gid}` : undefined)
           // ── 入口ログ (2026-08-09 追加) ────────────────────────────
           // ネイティブが fileReceived を出しても、この直後のガードで
           // 黙って return していると「何も起きない」ようにしか見えない。
@@ -718,7 +804,7 @@ async function initializeWithAccount(acc: any) {
           await handleBleMessage({
             fromPubkey: peerId,
             content: plain,
-            mid: data.gid ? `awf_${data.gid}` : undefined,
+            mid: messageId,
             ts: Date.now(),
             transport: 'wifiaware',
           })
@@ -778,37 +864,25 @@ async function initializeWithAccount(acc: any) {
           updatePeerWifiAware(peerId, false)
         })
 
-        // ── 再発見要求 (2026-08-07 追加) ────────────────────────────────
-        // NANのサービス発見は一度マッチすると再発火しないため、
-        // ネイティブがsubscribeSessionを閉じたあとJS側で張り直す。
-        // sessionTerminatedと同じ復旧手順だが、publishは生きているので
-        // subscribeだけを作り直す。
-        await WifiAware.addListener('rediscoveryNeeded', async (data: any) => {
-          const peerId = (data?.peerId ?? '').slice(0, 16)
-          debugLogger.warn('WIFI', `rediscoveryNeeded (${peerId}) — Subscribeを張り直します`)
-          try {
-            await WifiAware.startSubscribe({ peerId: myPeerId })
-            debugLogger.success('WIFI', 'Subscribe restarted for rediscovery')
-          } catch (e: any) {
-            debugLogger.warn('WIFI', 'Subscribe restart failed', e?.message)
-          }
-        })
-
         await WifiAware.addListener('sessionTerminated', async () => {
-          debugLogger.warn('WIFI', 'session terminated — restarting Publish+Subscribe...')
+          debugLogger.warn('WIFI', 'session terminated — ensuring Publish+Subscribe...')
           // Capability マップのWiFi Awareフラグをリセット（PeerHandleが無効化されるため）
           clearAllWifiAware()
           // 2026-07-18: 以前はPublishのみ再起動しSubscribeは放置されていた。
           // Subscribe側ハンドルが死ぬと相手を再発見できず"Peer not found"が続く。
           try {
-            await WifiAware.startPublish({ peerId: myPeerId })
-            debugLogger.success('WIFI', 'Publish restarted after termination')
+            await WifiAware.startPublish({
+              peerId: myPeerId,
+              handle: acc.handle,
+              displayName: acc.displayName,
+            })
+            debugLogger.success('WIFI', 'Publish session is ready after termination')
           } catch (e: any) {
             debugLogger.warn('WIFI', 'Publish restart failed', e?.message)
           }
           try {
             await WifiAware.startSubscribe({ peerId: myPeerId })
-            debugLogger.success('WIFI', 'Subscribe restarted after termination')
+            debugLogger.success('WIFI', 'Subscribe session is ready after termination')
           } catch (e: any) {
             debugLogger.warn('WIFI', 'Subscribe restart failed', e?.message)
           }

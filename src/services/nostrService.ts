@@ -122,6 +122,10 @@ export class NostrService {
   private pool: SimplePool
   private relays: string[]
   account: Account | null = null  // conversations.ts から参照するためpublic
+  private _lastProfilePublishKey = ''
+  private _lastProfilePublishAt = 0
+  private _profilePublishInFlight: Promise<void> | null = null
+  private readonly _profileRepublishIntervalMs = 6 * 60 * 60_000
 
   onConnectRequest?: (fromPubkey: string, payload: ConnectRequestPayload) => void
   onConnectResponse?: (fromPubkey: string, accepted: boolean) => void
@@ -131,7 +135,13 @@ export class NostrService {
     this.relays = relays
   }
 
-  setAccount(account: Account) { this.account = account }
+  setAccount(account: Account) {
+    if (this.account?.publicKey !== account.publicKey) {
+      this._lastProfilePublishKey = ''
+      this._lastProfilePublishAt = 0
+    }
+    this.account = account
+  }
   setRelays(relays: string[]) { this.relays = relays.length > 0 ? relays : DEFAULT_RELAYS }
 
   private get privateKeyBytes(): Uint8Array {
@@ -146,6 +156,26 @@ export class NostrService {
    */
   async publishProfile(lat?: number, lng?: number): Promise<void> {
     if (!this.account) return
+    const locationKey = lat !== undefined && lng !== undefined
+      ? ngeohash.encode(lat, lng, GEOHASH_PUBLISH_MAX_PRECISION) : ''
+    const publishKey = JSON.stringify({
+      p: this.account.publicKey,
+      h: this.account.handle,
+      n: this.account.displayName,
+      a: this.account.avatar ?? this.account.avatarUri ?? '',
+      g: locationKey,
+    })
+    const now = Date.now()
+    if (publishKey === this._lastProfilePublishKey &&
+        now - this._lastProfilePublishAt < this._profileRepublishIntervalMs) {
+      debugLogger.debug('NOSTR', 'publishProfile skipped (unchanged)',
+        `age=${now - this._lastProfilePublishAt}ms`)
+      return
+    }
+    if (this._profilePublishInFlight) {
+      debugLogger.debug('NOSTR', 'publishProfile joined in-flight request')
+      return this._profilePublishInFlight
+    }
     const tags: string[][] = []
     if (lat !== undefined && lng !== undefined) {
       // ── 階層geohashタグ (2026-08-06 修正) ────────────────────
@@ -183,10 +213,21 @@ export class NostrService {
     const signed = finalizeEvent(event, this.privateKeyBytes)
     const allRelays = [...new Set([...this.relays, ...NIP50_RELAYS])]
     debugLogger.info('NOSTR', 'publishProfile()', `handle=${this.account.handle} lat=${lat?.toFixed(4)} to ${allRelays.length} relays`)
+    this._profilePublishInFlight = (async () => {
+      try {
+        await this.pool.publish(allRelays, signed)
+        this._lastProfilePublishKey = publishKey
+        this._lastProfilePublishAt = Date.now()
+        debugLogger.success('NOSTR', 'publishProfile OK')
+      } catch(e: any) {
+        debugLogger.error('NOSTR', 'publishProfile failed', e?.message)
+      }
+    })()
     try {
-      await this.pool.publish(allRelays, signed)
-      debugLogger.success('NOSTR', 'publishProfile OK')
-    } catch(e: any) { debugLogger.error('NOSTR', 'publishProfile failed', e?.message) }
+      await this._profilePublishInFlight
+    } finally {
+      this._profilePublishInFlight = null
+    }
   }
 
   /**
@@ -413,17 +454,26 @@ export class NostrService {
   }
 
   async fetchProfile(publicKey: string): Promise<PeerProfile | null> {
+    if (!/^[0-9a-f]{64}$/i.test(publicKey)) return null
     return new Promise((resolve) => {
       const filter: Filter = { kinds: [0], authors: [publicKey], limit: 1 }
       let resolved = false
       const sub = this.pool.subscribeMany(this.relays, [filter] as any, {
         onevent: (event) => {
           if (resolved) return
+          // authorsフィルタはリレーを信用した場合の条件に過ぎない。
+          // 必ず署名とpubkeyを端末側でも検証してからプロフィールへ変換する。
+          if (event.pubkey.toLowerCase() !== publicKey.toLowerCase() || !verifyEvent(event)) {
+            debugLogger.warn('NOSTR', `fetchProfile: invalid event for ${publicKey.slice(0, 16)}`)
+            return
+          }
           resolved = true
           sub.close()
           try { resolve(eventToProfile(event)) } catch { resolve(null) }
         },
-        oneose: () => { if (!resolved) { resolved = true; resolve(null) } },
+        oneose: () => {
+          if (!resolved) { resolved = true; sub.close(); resolve(null) }
+        },
       })
       setTimeout(() => { if (!resolved) { resolved = true; sub.close(); resolve(null) } }, 8000)
     })

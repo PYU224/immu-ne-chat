@@ -27,8 +27,11 @@ import { sealForPeer, hasTransportKeys, getTransportPubkey } from '@/services/tr
 // ── プロトコル定数 ───────────────────────────────────────────────
 /** NAN Messageの実効上限255Bに対する安全予算 */
 const NAN_BUDGET_BYTES = 240
-/** 1メッセージの最大チャンク数(これ×約200B ≒ 上限ペイロード) */
+/** 受信互換性のために許容する旧形式の最大チャンク数。新規送信には使わない。 */
 const MAX_CHUNKS = 160
+/** follow-up は制御面専用。通常データを大量チャンク化しない。 */
+const MAX_DATA_FOLLOWUP_CHUNKS = 2
+const MAX_CONTROL_FOLLOWUP_CHUNKS = 4
 /** チャンク間の送信インターバル(STATUS_QUEUE_FULL回避・実測値) */
 /** チャンク間の送信間隔。
  *
@@ -53,7 +56,7 @@ const CHUNK_BURST_PAUSE_MS = 150
 /** 受信バッファのタイムアウト */
 const CHUNK_TIMEOUT_MS = 60_000
 /** NACK発動: 最後のチャンク到着からこの時間進展がなければ欠損再要求 */
-const NACK_AFTER_MS = 2_500
+const NACK_AFTER_MS = 15_000
 /** 送信済みチャンクキャッシュ(NACK応答用) */
 const SENT_CACHE_MAX = 32
 const SENT_CACHE_TTL_MS = 60_000
@@ -107,7 +110,111 @@ export function notifyAwareSendFailed(mid: string, peerId: string): void {
 
 // ── 送信済みチャンクキャッシュ(NACK応答用・LRU) ──────────────────
 interface SentEntry { peerId: string; packets: string[]; at: number }
+export interface AwareSendOptions { control?: boolean }
 const _sentCache = new Map<string, SentEntry>()
+
+/**
+ * 上位層がBLE/Nostrへフォールバックした、または配達ACKを受けた時に、
+ * NAN側のNACK再送権を明示的に破棄する。これが無いとフォールバック後も
+ * 遅れて届いたNACKへ応答し、同じ本文を複数経路で送って輻輳を増やす。
+ */
+export function cancelAwareRecovery(mid: string, reason = 'settled'): void {
+  const removed = _sentCache.delete(mid)
+  if (removed) {
+    debugLogger.debug('WIFI_AWARE',
+      `aware recovery cancelled mid=${mid.slice(0, 12)} reason=${reason}`)
+  }
+}
+
+// ── ピア単位の送信スケジューラ ──────────────────────────────────
+// Native の sendMessage callback は「その呼び出しの完了」しか直列化しない。
+// 複数 coroutine (通常送信 / ACK / NACK / 再送) が同時に走ると、端末の
+// NAN follow-up キューへ並列投入されるため、JS側でも全呼び出しを1本化する。
+interface QueuedAwarePacket {
+  peerId: string
+  data: string
+  mid: string
+  control: boolean
+  enqueuedAt: number
+  resolve: () => void
+  reject: (reason: unknown) => void
+}
+interface PeerSendQueue {
+  running: boolean
+  control: QueuedAwarePacket[]
+  normal: QueuedAwarePacket[]
+}
+const _peerSendQueues = new Map<string, PeerSendQueue>()
+
+function _enqueueAwarePacket(
+  peerId: string, data: string, mid: string, control = false,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let q = _peerSendQueues.get(peerId)
+    if (!q) {
+      q = { running: false, control: [], normal: [] }
+      _peerSendQueues.set(peerId, q)
+    }
+    const item: QueuedAwarePacket = {
+      peerId, data, mid, control, enqueuedAt: Date.now(), resolve, reject,
+    }
+    ;(control ? q.control : q.normal).push(item)
+    debugLogger.debug('WIFI_AWARE',
+      `awareQueue enqueue mid=${mid.slice(0, 18)} control=${control}`,
+      `peer=${peerId.slice(0, 16)} controlQ=${q.control.length} normalQ=${q.normal.length}`)
+    void _drainAwareQueue(peerId, q)
+  })
+}
+
+async function _drainAwareQueue(peerId: string, q: PeerSendQueue): Promise<void> {
+  if (q.running) return
+  q.running = true
+  try {
+    for (;;) {
+      const item = q.control.shift() ?? q.normal.shift()
+      if (!item) break
+      const startedAt = Date.now()
+      try {
+        await WifiAware.sendMessage({
+          peerId: item.peerId,
+          data: item.data,
+          mid: item.mid,
+          control: item.control,
+        })
+        debugLogger.debug('WIFI_AWARE',
+          `awareQueue sent mid=${item.mid.slice(0, 18)}`,
+          `wait=${startedAt - item.enqueuedAt}ms callback=${Date.now() - startedAt}ms ` +
+          `controlQ=${q.control.length} normalQ=${q.normal.length}`)
+        item.resolve()
+      } catch (e) {
+        debugLogger.warn('WIFI_AWARE',
+          `awareQueue failed mid=${item.mid.slice(0, 18)}: ${e}`,
+          `wait=${startedAt - item.enqueuedAt}ms callback=${Date.now() - startedAt}ms`)
+        item.reject(e)
+      }
+    }
+  } finally {
+    q.running = false
+    if (q.control.length === 0 && q.normal.length === 0) {
+      _peerSendQueues.delete(peerId)
+    } else {
+      void _drainAwareQueue(peerId, q)
+    }
+  }
+}
+
+/** file_metaをNativeから直接送る前に、JS follow-upキューの完了を待つ。 */
+export async function waitForAwarePeerIdle(peerId: string, timeoutMs = 15_000): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    const q = _peerSendQueues.get(peerId)
+    if (!q || (!q.running && q.control.length === 0 && q.normal.length === 0)) return
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`aware peer queue did not become idle within ${timeoutMs}ms`)
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+}
 function _cacheSent(gid: string, peerId: string, packets: string[]): void {
   if (_sentCache.has(gid)) _sentCache.delete(gid)
   _sentCache.set(gid, { peerId, packets, at: Date.now() })
@@ -131,7 +238,7 @@ function _cacheSent(gid: string, peerId: string, packets: string[]): void {
  * 240Bを超えない。throwした場合は1チャンクも保証されない。
  */
 export async function sendChunkedAwareMessage(
-  peerId: string, data: string, mid: string
+  peerId: string, data: string, mid: string, options: AwareSendOptions = {},
 ): Promise<void> {
   const src = getTransportPubkey()
   const encoder = new TextEncoder()
@@ -173,6 +280,13 @@ export async function sendChunkedAwareMessage(
   }
 
   const total = pieces.length
+  const sendLimit = options.control
+    ? MAX_CONTROL_FOLLOWUP_CHUNKS : MAX_DATA_FOLLOWUP_CHUNKS
+  if (total > sendLimit) {
+    throw new Error(
+      `aware follow-up is control-only (${total} chunks > ${sendLimit}); use TCP/BLE/Nostr`,
+    )
+  }
   const packets: string[] = pieces.map((c, i) => JSON.stringify(
     i === 0 ? { m: mid, i, t: total, s: src, c } : { m: mid, i, t: total, c }
   ))
@@ -190,7 +304,7 @@ export async function sendChunkedAwareMessage(
   _cacheSent(mid, peerId, packets)
 
   for (let i = 0; i < total; i++) {
-    await WifiAware.sendMessage({ peerId, data: packets[i], mid: `${mid}#${i}` })
+    await _enqueueAwarePacket(peerId, packets[i], `${mid}#${i}`, options.control === true)
     if (total > 1 && i < total - 1) {
       // 一定数ごとに長めに休んでNANの送信キューをドレインさせる
       const pause = ((i + 1) % CHUNK_BURST_SIZE === 0)
@@ -213,9 +327,17 @@ export async function resendChunks(gid: string, need: number[], requesterPeerId:
   debugLogger.info('WIFI_AWARE', `resendChunks: gid=${gid.slice(0, 12)} → ${targets.length} chunks`)
   for (const i of targets) {
     try {
-      await WifiAware.sendMessage({ peerId: requesterPeerId, data: entry.packets[i], mid: `${gid}#${i}r` })
+      await _enqueueAwarePacket(requesterPeerId, entry.packets[i], `${gid}#${i}r`)
       await new Promise(r => setTimeout(r, INTER_CHUNK_DELAY_MS))
     } catch (e) {
+      const reason = String((e as any)?.message ?? e)
+      if (reason.includes('file_transfer_busy') || reason.includes('file transfer active')) {
+        // TCP転送中は通常チャンクが意図的に拒否される。残りを連打せず、
+        // 次回NACKまたは上位トランスポートの再試行に委ねる。
+        debugLogger.info('WIFI_AWARE',
+          `resendChunks: file transfer busy — stopped at chunk ${i}`)
+        break
+      }
       debugLogger.warn('WIFI_AWARE', `resendChunks: chunk ${i} failed: ${e}`)
     }
   }
@@ -240,6 +362,8 @@ function _pruneBuffers(): void {
 async function _maybeRequestMissing(gid: string): Promise<void> {
   const buf = _buffers.get(gid)
   if (!buf || buf.nackSent || !hasTransportKeys()) return
+  // NACK/ACK自身へNACKを返すと、制御メッセージが再帰的に増殖する。
+  if (gid.startsWith('nk_') || gid.startsWith('ak_')) return
   if (buf.received.size >= buf.total) return
   if (Date.now() - buf.lastAt < NACK_AFTER_MS) return
   const src = buf.src
@@ -254,7 +378,7 @@ async function _maybeRequestMissing(gid: string): Promise<void> {
     const sealed = await sealForPeer(src, JSON.stringify({ type: 'nack', m: gid, need }))
     const nackId = `nk_${Math.random().toString(36).slice(2, 10)}`
     debugLogger.info('WIFI_AWARE', `NACK → ${src.slice(0, 16)} gid=${gid.slice(0, 12)} missing=${need.length}`)
-    await sendChunkedAwareMessage(buf.peerId, sealed, nackId)
+    await sendChunkedAwareMessage(buf.peerId, sealed, nackId, { control: true })
   } catch (e) {
     debugLogger.warn('WIFI_AWARE', `NACK send failed: ${e}`)
   }

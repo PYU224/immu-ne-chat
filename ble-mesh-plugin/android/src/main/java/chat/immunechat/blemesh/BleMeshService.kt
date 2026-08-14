@@ -93,6 +93,16 @@ class BleMeshService(private val context: Context) {
 
     private var gattServer: BluetoothGattServer? = null
     private val connectedClients = ConcurrentHashMap<String, BluetoothGatt>()
+    /**
+     * GATT接続確立前のクライアントをアドレス単位で追跡する。
+     * connectedClients だけでは connectGatt() ～ STATE_CONNECTED の間を判定できず、
+     * 同じ広告を受け取るたび同一端末へ並行接続してBluetoothスタックを輻輳させていた。
+     */
+    private val connectingClients = ConcurrentHashMap<String, BluetoothGatt>()
+    /** 同一アドレスの再接続タイマー多重登録を防ぐ。 */
+    private val retryScheduledAddresses = ConcurrentHashMap.newKeySet<String>()
+    /** 規定回数失敗した端末を広告のたび即再試行しないための期限。 */
+    private val retryCooldownUntil = ConcurrentHashMap<String, Long>()
     private val peerTable = ConcurrentHashMap<String, DiscoveredPeer>()
     // pubkey → 複数アドレス（同一アカウントの複数端末対応）
     private val pubkeyToAddresses = ConcurrentHashMap<String, MutableList<String>>()
@@ -145,6 +155,8 @@ class BleMeshService(private val context: Context) {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val gattConnectTimeoutMs = 20_000L
+    private val gattRetryCooldownMs = 30_000L
     private var announceRunnable: Runnable? = null
     private var scanHeartbeatRunnable: Runnable? = null
     private var lastScanResultAt: Long = 0L
@@ -206,6 +218,14 @@ class BleMeshService(private val context: Context) {
         bleAdvertiser.stopAdvertising(advertiseCallback)
         connectedClients.values.forEach { it.disconnect(); it.close() }
         connectedClients.clear()
+        connectingClients.values.forEach {
+            try { it.disconnect() } catch (_: Exception) {}
+            try { it.close() } catch (_: Exception) {}
+        }
+        connectingClients.clear()
+        retryScheduledAddresses.clear()
+        retryCooldownUntil.clear()
+        connectAttempts.clear()
         gattServer?.close()
         gattServer = null
         peerTable.clear()
@@ -323,25 +343,71 @@ class BleMeshService(private val context: Context) {
     // ============================================================
 
     // 接続リトライ管理: announce読み取り成功までの試行回数(アドレス別)
-    private val connectAttempts = mutableMapOf<String, Int>()
+    private val connectAttempts = ConcurrentHashMap<String, Int>()
     private val MAX_CONNECT_ATTEMPTS = 3
 
     private fun connectToDevice(device: BluetoothDevice) {
-        if (connectedClients.containsKey(device.address)) return
-        val attempt = (connectAttempts[device.address] ?: 0) + 1
-        connectAttempts[device.address] = attempt
+        val address = device.address
+        if (connectedClients.containsKey(address)) return
+
+        val now = System.currentTimeMillis()
+        val cooldownUntil = retryCooldownUntil[address] ?: 0L
+        if (now < cooldownUntil) {
+            onBleDebug?.invoke("connectCooldown",
+                "addr=$address remaining=${cooldownUntil - now}ms")
+            return
+        }
+        if (cooldownUntil != 0L) retryCooldownUntil.remove(address)
+
+        // connectGatt()のコールバック待ちも「接続中」として扱う。
+        // putIfAbsent相当の判定を先に行わないと、数ms間隔のscanResultから
+        // 同じ端末へ2～3本のGATTが作られる。
+        if (connectingClients.containsKey(address)) {
+            onBleDebug?.invoke("connectDedup", "addr=$address already_connecting")
+            return
+        }
+
+        val attempt = (connectAttempts[address] ?: 0) + 1
+        connectAttempts[address] = attempt
         // ★ 2026-07-19: 実機で直接接続がstatus=147(接続タイムアウト)を
         // 繰り返す事象を確認。2回目以降はautoConnect=true(バックグラウンド
         // 接続)に切り替える。遅いが省電力制御下の相手にも繋がりやすい。
         val auto = attempt >= 2
-        Log.d(TAG, "Connecting to ${device.address} (attempt $attempt, auto=$auto)")
-        onBleDebug?.invoke("connecting", "addr=${device.address} attempt=$attempt auto=$auto")
-        device.connectGatt(context, auto, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
+        Log.d(TAG, "Connecting to $address (attempt $attempt, auto=$auto)")
+        onBleDebug?.invoke("connecting", "addr=$address attempt=$attempt auto=$auto")
+        val gatt = try {
+            device.connectGatt(context, auto, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: Exception) {
+            Log.w(TAG, "connectGatt threw for $address: ${e.message}")
+            onBleDebug?.invoke("connectThrow", "addr=$address error=${e.javaClass.simpleName}")
+            maybeRetryConnect(device)
+            return
+        }
+
+        // connectGatt()直後に登録し、以降のscanResultを抑止する。
+        // 万一OEM実装が同期的にコールバックした場合でも、connectedClients側の
+        // 判定が効くため二重接続にはならない。
+        connectingClients[address] = gatt
+
+        // Androidが接続コールバックを一切返さないケースもあるため、接続中を
+        // 永久固定せずタイムアウトで閉じてバックオフ再試行へ進める。
+        mainHandler.postDelayed({
+            val active = connectingClients[address]
+            if (active === gatt && !connectedClients.containsKey(address)) {
+                connectingClients.remove(address, gatt)
+                Log.w(TAG, "GATT connect timeout: $address attempt=$attempt")
+                onBleDebug?.invoke("connectTimeout", "addr=$address attempt=$attempt")
+                try { gatt.disconnect() } catch (_: Exception) {}
+                try { gatt.close() } catch (_: Exception) {}
+                maybeRetryConnect(device)
+            }
+        }, gattConnectTimeoutMs)
     }
 
     /** announce未取得のまま切断された場合、バックオフ付きで再接続する。
      * Android実機ではstatus=133等で初回connectGattが失敗するのは日常茶飯事。 */
     private fun maybeRetryConnect(device: BluetoothDevice) {
+        if (!isActive) return
         val addr = device.address
         val hasPubkey = peerTable[addr]?.pubkey != null
         val attempt = connectAttempts[addr] ?: 0
@@ -349,16 +415,25 @@ class BleMeshService(private val context: Context) {
             if (!hasPubkey) {
                 Log.w(TAG, "connect retries exhausted for $addr")
                 onBleDebug?.invoke("connectGiveUp", "addr=$addr attempts=$attempt")
-                // 次回のonScanResultで再挑戦できるようテーブルから外す
+                // peerTableを外すだけでは次の広告(数ms後)で即attempt=1へ戻り、
+                // 実質無限再試行になる。一定時間はアドレス単位で冷却する。
+                retryCooldownUntil[addr] = System.currentTimeMillis() + gattRetryCooldownMs
                 peerTable.remove(addr)
                 connectAttempts.remove(addr)
             }
+            retryScheduledAddresses.remove(addr)
             return
         }
         val delayMs = 2_000L * attempt
+        if (!retryScheduledAddresses.add(addr)) {
+            onBleDebug?.invoke("retryDedup", "addr=$addr already_scheduled")
+            return
+        }
         Log.d(TAG, "scheduling reconnect to $addr in ${delayMs}ms (attempt ${attempt + 1})")
         mainHandler.postDelayed({
-            if (!connectedClients.containsKey(addr) && peerTable.containsKey(addr)) {
+            retryScheduledAddresses.remove(addr)
+            if (isActive && !connectedClients.containsKey(addr) &&
+                !connectingClients.containsKey(addr) && peerTable.containsKey(addr)) {
                 connectToDevice(device)
             }
         }, delayMs)
@@ -367,18 +442,21 @@ class BleMeshService(private val context: Context) {
     private val gattClientCallback = object : BluetoothGattCallback() {
 
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            val address = gatt.device.address
+            connectingClients.remove(address, gatt)
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    Log.d(TAG, "Connected to ${gatt.device.address} (status=$status)")
-                    onBleDebug?.invoke("connected", "addr=${gatt.device.address}")
-                    connectedClients[gatt.device.address] = gatt
+                    retryScheduledAddresses.remove(address)
+                    Log.d(TAG, "Connected to $address (status=$status)")
+                    onBleDebug?.invoke("connected", "addr=$address")
+                    connectedClients[address] = gatt
                     // MTU交渉してからサービス探索（信頼性向上）
                     gatt.requestMtu(512)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    Log.d(TAG, "Disconnected from ${gatt.device.address} (status=$status)")
-                    onBleDebug?.invoke("disconnected", "addr=${gatt.device.address} status=$status")
-                    connectedClients.remove(gatt.device.address)
+                    Log.d(TAG, "Disconnected from $address (status=$status)")
+                    onBleDebug?.invoke("disconnected", "addr=$address status=$status")
+                    connectedClients.remove(address, gatt)
                     gatt.close()
                     val device = gatt.device
                     val hadPubkey = peerTable[device.address]?.pubkey != null
@@ -457,6 +535,8 @@ class BleMeshService(private val context: Context) {
                 if (msg.type == MeshMessageType.ANNOUNCE) {
                     onBleDebug?.invoke("announceRead", "addr=${gatt.device.address} pubkey=${msg.srcPubkey.take(12)}")
                     connectAttempts.remove(gatt.device.address)  // 成功: リトライカウンタをリセット
+                    retryCooldownUntil.remove(gatt.device.address)
+                    retryScheduledAddresses.remove(gatt.device.address)
                     handleAnnounce(msg, gatt.device.address, -80)
                 }
 
@@ -613,8 +693,12 @@ class BleMeshService(private val context: Context) {
             if (!serviceUuids.contains(ParcelUuid(BleUuids.SERVICE))) return
 
             val address = device.address
-            val localAddr = getLocalAddress()
-            if (address == null || (localAddr != null && address == localAddr)) return
+            // Android 6以降、通常アプリは端末自身のBluetooth MACを取得できない。
+            // bluetoothAdapter.addressをスキャン結果ごとに読むとPixelで
+            // LOCAL_MAC_ADDRESS権限エラーを大量発生させるだけで、自己判定にも
+            // 利用できない。自己広告はOSが通常返さず、返ってもannounceの
+            // pubkey照合で除外できるためMAC比較は行わない。
+            if (address.isNullOrEmpty()) return
 
             val isNew = !peerTable.containsKey(address)
             val peer = peerTable.getOrPut(address) {
@@ -738,9 +822,19 @@ class BleMeshService(private val context: Context) {
     private fun scheduleScanHeartbeat() {
         val runnable = object : Runnable {
             override fun run() {
+                val heartbeatNow = System.currentTimeMillis()
+                for ((addr, cooldownDeadline) in retryCooldownUntil) {
+                    if (cooldownDeadline <= heartbeatNow) {
+                        retryCooldownUntil.remove(addr, cooldownDeadline)
+                    }
+                }
                 val elapsed = System.currentTimeMillis() - lastScanResultAt
-                Log.d(TAG, "scan heartbeat: ${elapsed}ms since last result, total=$totalScanResultsSeen")
+                val stateDetail = "connected=${connectedClients.size} " +
+                    "connecting=${connectingClients.size} retryScheduled=${retryScheduledAddresses.size} " +
+                    "cooldown=${retryCooldownUntil.size} peers=${peerTable.size}"
+                Log.d(TAG, "scan heartbeat: ${elapsed}ms since last result, total=$totalScanResultsSeen $stateDetail")
                 onScanHeartbeat?.invoke(elapsed, totalScanResultsSeen)
+                onBleDebug?.invoke("connectionState", stateDetail)
 
                 // フィルタ付きスキャンでは「結果0件=相手不在(正常)」のため
                 // 結果の有無での生存判定はしない。時間経過で無条件に再起動する。
@@ -1017,6 +1111,4 @@ class BleMeshService(private val context: Context) {
         return wifiDirectManager.isConnected(peerPubkey)
     }
 
-    private fun getLocalAddress(): String? =
-        bluetoothAdapter.address.takeIf { it != "02:00:00:00:00:00" }
 }

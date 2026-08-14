@@ -20,6 +20,8 @@ export interface WifiAwareSendOptions {
   data: string
   /** 重複排除用メッセージID。省略時はKotlin側でUUID生成 */
   mid?: string
+  /** ACK/NACKなどの小さい制御メッセージ。ファイル転送中も送信を許可する。 */
+  control?: boolean
 }
 
 export interface WifiAwareNetworkOptions {
@@ -30,12 +32,19 @@ export interface WifiAwareNetworkOptions {
 export interface WifiAwareStartOptions {
   /** 自分自身のpeerId（相手に通知される） */
   peerId: string
+  /** NAN SSIに同梱する最小プロフィール（任意、旧版は無視） */
+  handle?: string
+  displayName?: string
 }
 
 // ── イベントペイロード型 ──────────────────────────────────
 
 export interface PeerDiscoveredEvent {
   peerId: string
+  /** SSI v2で取得できた場合のみ設定 */
+  handle?: string
+  displayName?: string
+  profileVersion?: number
 }
 
 export interface MessageReceivedEvent {
@@ -58,6 +67,8 @@ export interface FileReceivedEvent {
   peerId: string
   /** 転送単位のグループID(file_metaと対応) */
   gid: string
+  /** チャット層の元メッセージID。配達ACKはこのIDへ返す。 */
+  messageId: string
   fileName: string
   mimeType: string
   size: number
@@ -69,6 +80,7 @@ export interface FileReceivedEvent {
 export interface FileOfferEvent {
   peerId: string
   gid: string
+  messageId: string
   fileName: string
   mimeType: string
   size: number
@@ -77,6 +89,7 @@ export interface FileOfferEvent {
 export interface FileSentEvent {
   peerId: string
   gid: string
+  messageId: string
   size: number
 }
 
@@ -120,6 +133,10 @@ export interface WifiAwarePlugin {
    */
   sendFile(options: {
     peerId: string
+    /** JS側で先に発行する転送ID。明示キャンセルに使用する。 */
+    gid: string
+    /** チャット層の論理メッセージID。gidとは分離して維持する。 */
+    messageId: string
     fileName: string
     data: string       // base64 or data:mime;base64,xxx
     mimeType: string
@@ -132,15 +149,53 @@ export interface WifiAwarePlugin {
   }): Promise<WifiAwareStatusResult>
 
   /**
+   * 二段階送信(1/2): 小さい file_meta だけをNANで送り、相手の
+   * file_acceptを待つ。大きいbase64はまだNative Bridgeへ渡さない。
+   */
+  prepareFile(options: {
+    peerId: string
+    gid: string
+    messageId: string
+    fileName: string
+    mimeType: string
+    size: number
+    psk: string
+    srcPubkey: string
+  }): Promise<WifiAwareStatusResult>
+
+  /** 二段階送信(2/2): accept済み転送へ実データを渡してDataPathを開始する。 */
+  sendPreparedFile(options: {
+    gid: string
+    data: string
+  }): Promise<WifiAwareStatusResult>
+
+  /** Native側のセッション・キュー・転送状態をログへ添付する。 */
+  getDiagnostics(): Promise<Record<string, unknown>>
+
+  /**
    * 受信側: fileOfferイベントを受けて転送を承諾する。
    * Initiatorとして DataPath を確立しTCP受信、完了時にfileReceivedが発火。
    */
   acceptFile(options: {
     peerId: string
     gid: string
+    messageId: string
     psk: string
     expectedSize: number
   }): Promise<WifiAwareStatusResult>
+
+  /** 受信できないfileOfferへ理由を即時返し、送信側の45秒待ちを解除する。 */
+  rejectFile(options: {
+    peerId: string
+    gid: string
+    reason: 'not_followed' | 'invalid_offer' | 'blocked' | 'peer_busy' | string
+  }): Promise<{ status: 'rejected'; gid: string }>
+
+  /** 進行中の転送をNetworkCallback/ServerSocketごと明示的に中止する。 */
+  cancelFile(options: {
+    gid: string
+    reason?: string
+  }): Promise<{ status: 'cancelled' | 'not_found'; gid: string }>
 
   // ── イベントリスナー ──────────────────────────────────
 
@@ -227,13 +282,6 @@ export interface WifiAwarePlugin {
     listenerFunc: (data: { peerId: string }) => void
   ): Promise<{ remove: () => void }>
 
-  /** ネイティブがsubscribeSessionを閉じた。JS側でstartSubscribeし直すこと。
-   *  NANのサービス発見は一度マッチすると再発火しないため、
-   *  張り直さないとPeerHandleが更新されない。 */
-  addListener(
-    event: 'rediscoveryNeeded',
-    listenerFunc: (data: { peerId: string }) => void
-  ): Promise<{ remove: () => void }>
 }
 
 // ── プラグイン登録 ────────────────────────────────────────
@@ -244,9 +292,11 @@ export const WifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
     isAvailable: async () => ({ available: false, reason: 'web_not_supported' }),
     startPublish: async () => { throw new Error('WiFi Aware is not available on web') },
     startSubscribe: async () => { throw new Error('WiFi Aware is not available on web') },
+    rejectFile: async (options: any) => ({ status: 'rejected', gid: options?.gid ?? '' }),
     sendMessage: async () => { throw new Error('WiFi Aware is not available on web') },
     sendFile: async () => { throw new Error('WiFi Aware is not available on web') },
     acceptFile: async () => { throw new Error('WiFi Aware is not available on web') },
+    cancelFile: async () => { throw new Error('WiFi Aware is not available on web') },
     stopSession: async () => ({ status: 'stopped' }),
     addListener: async () => ({ remove: () => {} }),
   },

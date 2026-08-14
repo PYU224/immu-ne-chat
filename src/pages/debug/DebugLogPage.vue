@@ -25,7 +25,7 @@
               v-for="tag in TAGS" :key="tag"
               :class="['tag-btn', `tag-${tag.toLowerCase()}`, { active: filterTag === tag }]"
               @click="filterTag = filterTag === tag ? null : tag"
-            >{{ tag === 'WIFI' ? 'WIFI_AWARE' : tag }}</button>
+            >{{ tag }}</button>
             <button :class="['tag-btn', { active: filterTag === null }]" @click="filterTag = null">ALL</button>
           </div>
           <!-- レベルフィルター -->
@@ -64,7 +64,7 @@
         >
           <div class="log-main">
             <span class="log-time">{{ formatTime(entry.ts) }}</span>
-            <span :class="['log-tag', `tag-${entry.tag.toLowerCase()}`]">{{ entry.tag === 'WIFI' ? 'WIFI_AWARE' : entry.tag }}</span>
+            <span :class="['log-tag', `tag-${entry.tag.toLowerCase()}`]">{{ entry.tag }}</span>
             <span :class="['log-level', `lv-${entry.level.toLowerCase()}`]">{{ levelIcon(entry.level) }}</span>
             <span class="log-msg">{{ entry.msg }}</span>
           </div>
@@ -122,7 +122,9 @@ import { Share } from '@capacitor/share'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { WifiAware } from '@/plugins/WifiAware'
 
-const TAGS: LogTag[] = ['BLE', 'GATT', 'NOSTR', 'WIFI', 'APP', 'PERM']
+const TAGS: LogTag[] = [
+  'BLE', 'GATT', 'NOSTR', 'WIFI', 'WIFI_AWARE', 'TRANSPORT', 'DB', 'E2EE', 'DIAG', 'APP', 'PERM',
+]
 const LEVELS: LogLevel[] = ['ERROR', 'WARN', 'SUCCESS', 'INFO', 'DEBUG']
 
 const allEntries = ref<LogEntry[]>(debugLogger.getAll())
@@ -216,7 +218,19 @@ async function copyToClipboard() {
 
 async function shareFile() {
   try {
-    const json = debugLogger.exportJSON()
+    let nativeAware: Record<string, unknown>
+    try {
+      nativeAware = await WifiAware.getDiagnostics()
+      debugLogger.info('DIAG', 'Native WiFi Aware snapshot captured', JSON.stringify(nativeAware))
+    } catch (e) {
+      nativeAware = { error: String(e) }
+      debugLogger.warn('DIAG', `Native WiFi Aware snapshot failed: ${e}`)
+    }
+    const json = await debugLogger.exportFullJSON({
+      nativeAware,
+      visibleEntries: debugLogger.getAll().length,
+      pageCapturedAt: new Date().toISOString(),
+    })
     const filename = debugLogger.buildFileName()
     await Filesystem.writeFile({
       path: filename, data: json, directory: Directory.Cache, encoding: 'utf8' as any,
@@ -255,6 +269,10 @@ async function shareFile() {
 .tag-gatt.active   { background: #7c4dff; border-color: #7c4dff; }
 .tag-nostr.active  { background: var(--ion-color-tertiary); border-color: var(--ion-color-tertiary); }
 .tag-wifi.active   { background: var(--ion-color-success); border-color: var(--ion-color-success); }
+.tag-wifi_aware.active, .tag-transport.active, .tag-diag.active {
+  background: var(--ion-color-success-shade); border-color: var(--ion-color-success-shade);
+}
+.tag-db.active, .tag-e2ee.active { background: #455a64; border-color: #455a64; }
 .tag-app.active    { background: var(--ion-color-medium); border-color: var(--ion-color-medium); }
 .tag-perm.active   { background: var(--ion-color-warning-shade); border-color: var(--ion-color-warning-shade); }
 .lv-error.active   { background: var(--ion-color-danger); border-color: var(--ion-color-danger); }

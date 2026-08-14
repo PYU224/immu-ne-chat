@@ -4,10 +4,11 @@
  * BLE/Nostr/WiFi-Direct のイベントを時系列で記録
  */
 import { Device } from '@capacitor/device'
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem'
 import { BleMesh } from '../../ble-mesh-plugin/src/index'
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | 'SUCCESS'
-export type LogTag = 'BLE' | 'GATT' | 'NOSTR' | 'WIFI' | 'WIFI_AWARE' | 'WIFI_DIRECT' | 'TRANSPORT' | 'DB' | 'APP' | 'PERM' | 'E2EE'
+export type LogTag = 'BLE' | 'GATT' | 'NOSTR' | 'WIFI' | 'WIFI_AWARE' | 'WIFI_DIRECT' | 'TRANSPORT' | 'DB' | 'APP' | 'PERM' | 'E2EE' | 'DIAG'
 
 export interface LogEntry {
   id: number
@@ -16,6 +17,8 @@ export interface LogEntry {
   tag: LogTag
   msg: string
   detail?: string     // スタックトレースや追加JSONなど
+  sessionId: string
+  monoMs: number      // 同一プロセス内の経過時間(時計補正の影響を受けない)
 }
 
 export interface DeviceEnvInfo {
@@ -33,12 +36,21 @@ export interface DeviceEnvInfo {
   accountName?: string
 }
 
-const MAX_ENTRIES = 1000
+const MAX_ENTRIES = 10_000
+const SESSION_FILE_PREFIX = 'immunechat-debug-session-'
 
 class DebugLogger {
   private entries: LogEntry[] = []
   private counter = 0
   private listeners: (() => void)[] = []
+  private readonly sessionStartedAt = Date.now()
+  private readonly sessionId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  private readonly sessionFile = `${SESSION_FILE_PREFIX}${this.sessionId}.ndjson`
+  private droppedCount = 0
+  private persistQueue: string[] = []
+  private persistTimer: ReturnType<typeof setTimeout> | null = null
+  private persistInFlight: Promise<void> | null = null
+  private sessionFileInitialized = false
 
   /** 環境情報（ログ先頭に付与） */
   private envInfo: DeviceEnvInfo | null = null
@@ -79,6 +91,7 @@ class DebugLogger {
       if (battery) {
         this.info('APP', `Battery: ${Math.round((battery.batteryLevel ?? 0) * 100)}% charging=${battery.isCharging}`)
       }
+      void this.prunePersistentLogs()
     } catch (e: any) {
       this.warn('APP', `collectEnvInfo failed: ${e?.message}`)
     }
@@ -87,9 +100,18 @@ class DebugLogger {
   // ── ログ追加 ────────────────────────────────────────────────────
 
   private add(level: LogLevel, tag: LogTag, msg: string, detail?: string) {
-    const entry: LogEntry = { id: ++this.counter, ts: Date.now(), level, tag, msg, detail }
+    const now = Date.now()
+    const entry: LogEntry = {
+      id: ++this.counter, ts: now, level, tag, msg, detail,
+      sessionId: this.sessionId, monoMs: now - this.sessionStartedAt,
+    }
     this.entries.push(entry)
-    if (this.entries.length > MAX_ENTRIES) this.entries.shift()
+    if (this.entries.length > MAX_ENTRIES) {
+      this.entries.shift()
+      this.droppedCount++
+    }
+    this.persistQueue.push(JSON.stringify(entry))
+    this.schedulePersist()
     const line = `[${tag}] ${msg}${detail ? ' | ' + detail : ''}`
     if (level === 'ERROR') console.error(line)
     else if (level === 'WARN') console.warn(line)
@@ -140,6 +162,49 @@ class DebugLogger {
     return () => { this.listeners = this.listeners.filter(l => l !== fn) }
   }
 
+  private schedulePersist(): void {
+    if (this.persistTimer) return
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null
+      void this.flushPersistent()
+    }, 400)
+  }
+
+  private async flushPersistent(): Promise<void> {
+    if (this.persistInFlight) await this.persistInFlight
+    if (this.persistQueue.length === 0) return
+    const batch = this.persistQueue.splice(0).join('\n') + '\n'
+    this.persistInFlight = (async () => {
+      if (!this.sessionFileInitialized) {
+        await Filesystem.writeFile({
+          path: this.sessionFile, data: batch,
+          directory: Directory.Cache, encoding: Encoding.UTF8,
+        })
+        this.sessionFileInitialized = true
+      } else {
+        await Filesystem.appendFile({
+          path: this.sessionFile, data: batch,
+          directory: Directory.Cache, encoding: Encoding.UTF8,
+        })
+      }
+    })().catch((e) => {
+      // 永続化失敗をdebugLogger自身へ書くと再帰するためconsoleだけに出す。
+      console.warn(`[DIAG] persistent log write failed: ${e}`)
+    }).finally(() => { this.persistInFlight = null })
+    await this.persistInFlight
+    if (this.persistQueue.length > 0) this.schedulePersist()
+  }
+
+  private async prunePersistentLogs(): Promise<void> {
+    try {
+      const dir = await Filesystem.readdir({ path: '', directory: Directory.Cache })
+      const old = dir.files.map(f => f.name)
+        .filter(name => name.startsWith(SESSION_FILE_PREFIX) && name.endsWith('.ndjson'))
+        .sort().slice(0, -5)
+      await Promise.all(old.map(path => Filesystem.deleteFile({ path, directory: Directory.Cache })))
+    } catch { /* Cache未作成などは次回に再試行 */ }
+  }
+
   // ── エクスポート ─────────────────────────────────────────────────
 
   /** CSV/テキストエクスポート用文字列 */
@@ -156,9 +221,53 @@ class DebugLogger {
   exportJSON(): string {
     const output = {
       _env: this.envInfo ?? { note: 'collectEnvInfo() was not called' },
+      _export: {
+        exportedAt: new Date().toISOString(), sessionId: this.sessionId,
+        droppedFromMemory: this.droppedCount, persistentSessionsIncluded: 0,
+      },
       logs: this.entries,
     }
     return JSON.stringify(output, null, 2)
+  }
+
+  /** 再起動前を含む直近3セッションと診断スナップショットをまとめる。 */
+  async exportFullJSON(diagnostics: Record<string, unknown> = {}): Promise<string> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
+    await this.flushPersistent()
+    const collected: LogEntry[] = []
+    let sessionFiles: string[] = []
+    try {
+      const dir = await Filesystem.readdir({ path: '', directory: Directory.Cache })
+      sessionFiles = dir.files.map(f => f.name)
+        .filter(name => name.startsWith(SESSION_FILE_PREFIX) && name.endsWith('.ndjson'))
+        .sort().slice(-3)
+      for (const name of sessionFiles) {
+        const read = await Filesystem.readFile({
+          path: name, directory: Directory.Cache, encoding: Encoding.UTF8,
+        })
+        const raw = typeof read.data === 'string' ? read.data : ''
+        for (const line of raw.split('\n')) {
+          if (!line.trim()) continue
+          try { collected.push(JSON.parse(line) as LogEntry) } catch { /* 壊れた末尾行だけ無視 */ }
+        }
+      }
+    } catch (e) {
+      diagnostics.persistentLogReadError = String(e)
+      collected.push(...this.entries)
+    }
+    return JSON.stringify({
+      _env: this.envInfo ?? { note: 'collectEnvInfo() was not called' },
+      _export: {
+        exportedAt: new Date().toISOString(), sessionId: this.sessionId,
+        droppedFromMemory: this.droppedCount,
+        persistentSessionsIncluded: sessionFiles.length,
+      },
+      _diagnostics: diagnostics,
+      logs: collected,
+    }, null, 2)
   }
 
   /**

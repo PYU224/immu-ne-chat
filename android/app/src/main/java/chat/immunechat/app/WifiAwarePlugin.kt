@@ -10,6 +10,7 @@ import android.net.wifi.aware.*
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import androidx.annotation.RequiresApi
@@ -23,6 +24,7 @@ import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG          = "WifiAwarePlugin"
@@ -38,10 +40,12 @@ class WifiAwarePlugin : Plugin() {
     private var awareManager:    WifiAwareManager?        = null
     private var awareSession:    WifiAwareSession?        = null
     private var publishSession:  PublishDiscoverySession?  = null
+    private val publishStarting = AtomicBoolean(false)
 
     /** 自分のpubkey(64hex)。startPublish時に記録し、file_accept の "s" に載せる。 */
     @Volatile private var selfPubkey: String? = null
     private var subscribeSession: SubscribeDiscoverySession? = null
+    private val subscribeStarting = AtomicBoolean(false)
 
     // peerId → (PeerHandle, DiscoverySession) マッピング
     // PeerHandleはそれを取得したセッション（subscribe）でしか送信できないため、
@@ -57,10 +61,46 @@ class WifiAwarePlugin : Plugin() {
     data class PendingSend(
         val mid: String, val peerId: String, val payload: ByteArray,
         val entry: PeerHandleEntry, val attempt: Int,
+        /** 通常sendMessageだけが保持する。制御メッセージは転送本体のcallで完了する。 */
+        val call: PluginCall? = null,
+        val enqueuedElapsedMs: Long = SystemClock.elapsedRealtime(),
     )
     private val pendingMsgTokens = ConcurrentHashMap<Int, PendingSend>()
+    private val pendingMsgTimeouts = ConcurrentHashMap<Int, Runnable>()
     private val msgTokenCounter  = AtomicInteger(1)
     private val MAX_SEND_ATTEMPTS = 3
+    private val sendFailureWindows = ConcurrentHashMap<String, MutableList<Long>>()
+    private val SEND_FAILURE_WINDOW_MS = 20_000L
+    private val SEND_FAILURES_BEFORE_REDISCOVERY = 3
+
+    private fun shouldRediscoverAfterFailure(peerId: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        val times = sendFailureWindows.getOrPut(peerId) { mutableListOf() }
+        return synchronized(times) {
+            times.removeAll { now - it > SEND_FAILURE_WINDOW_MS }
+            times.add(now)
+            times.size >= SEND_FAILURES_BEFORE_REDISCOVERY
+        }
+    }
+
+    /** WifiAware sendMessageはenqueue後、成功/失敗callbackが数十秒遅れることがある。
+     * callbackが消失してPromiseやファイル握手が永久に残らないよう監視する。 */
+    private fun trackPendingSend(token: Int, ps: PendingSend) {
+        pendingMsgTokens[token] = ps
+        val timeout = Runnable {
+            val expired = pendingMsgTokens.remove(token) ?: return@Runnable
+            pendingMsgTimeouts.remove(token)
+            Log.w(TAG, "send callback timeout mid=${expired.mid} token=$token")
+            handleNativeSendFailure("Timeout", expired)
+        }
+        pendingMsgTimeouts[token] = timeout
+        mainHandler.postDelayed(timeout, SEND_CALLBACK_TIMEOUT_MS)
+    }
+
+    private fun takePendingSend(token: Int): PendingSend? {
+        pendingMsgTimeouts.remove(token)?.let { mainHandler.removeCallbacks(it) }
+        return pendingMsgTokens.remove(token)
+    }
 
     /** subscribe張り直しの最短間隔。連発すると逆に発見できなくなる。 */
     private val REDISCOVERY_MIN_INTERVAL_MS = 10_000L
@@ -173,19 +213,24 @@ class WifiAwarePlugin : Plugin() {
         if (next != null && ps.attempt < MAX_SEND_ATTEMPTS) {
             Log.w(TAG, "[$tag] send failed mid=${ps.mid} — retrying via alternate handle (attempt ${ps.attempt + 1})")
             val token = msgTokenCounter.getAndIncrement()
-            pendingMsgTokens[token] = PendingSend(ps.mid, ps.peerId, ps.payload, next, ps.attempt + 1)
+            trackPendingSend(token, PendingSend(
+                ps.mid, ps.peerId, ps.payload, next, ps.attempt + 1, ps.call))
             try {
                 next.session.sendMessage(next.handle, token, ps.payload)
                 return
             } catch (e: Exception) {
-                pendingMsgTokens.remove(token)
+                takePendingSend(token)
                 Log.w(TAG, "[$tag] alternate handle send threw: ${e.message}")
             }
         }
         Log.w(TAG, "[$tag] send failed mid=${ps.mid} (no alternates left, lastOneKept=$lastOneKept)")
         // 代替が尽きたら再発見を促す。NANのサービス発見は一度マッチすると
         // 再発火しないため、subscribeを張り直さないとハンドルが更新されない。
-        requestRediscovery(ps.peerId)
+        if (shouldRediscoverAfterFailure(ps.peerId)) {
+            requestRediscovery(ps.peerId)
+        } else {
+            Log.i(TAG, "rediscovery not triggered by a single transient failure peer=${ps.peerId.take(16)}")
+        }
 
         // ── ファイル転送の制御メッセージなら即座に失敗させる (2026-08-09) ──
         // file_meta / file_accept が送れなかった時点で、その転送は
@@ -197,6 +242,13 @@ class WifiAwarePlugin : Plugin() {
         // BLE/Nostrへのフォールバックを即座に開始させる。
         if (ps.mid.startsWith("filemeta_")) {
             val gid = ps.mid.removePrefix("filemeta_")
+            preparedFiles[gid]?.let { p ->
+                Log.w(TAG, "prepared file_meta送信失敗 — 転送を即座に中止 gid=$gid")
+                notifyListeners("fileProgress", JSObject()
+                    .put("gid", gid).put("peerId", ps.peerId).put("stage", "meta_send_failed"))
+                failPrepared(p, "file_meta send failed (NAN)")
+                return
+            }
             outgoingFiles[gid]?.let { o ->
                 Log.w(TAG, "file_meta送信失敗 — 転送を即座に中止 gid=$gid")
                 notifyListeners("fileProgress", JSObject()
@@ -227,8 +279,54 @@ class WifiAwarePlugin : Plugin() {
             }
         }
 
-        notifyListeners("messageSendFailed",
-            JSObject().put("mid", ps.mid).put("peerId", ps.peerId))
+        ps.call?.reject("WiFi Aware send failed: $tag")
+        val elapsedMs = (SystemClock.elapsedRealtime() - ps.enqueuedElapsedMs).coerceAtLeast(0L)
+        val handleCount = peerHandles[ps.peerId]?.let { synchronized(it) { it.size } } ?: 0
+        notifyListeners("messageSendFailed", JSObject()
+            .put("mid", ps.mid).put("peerId", ps.peerId)
+            .put("reason", "native_send_failed")
+            .put("errorCode", tag)
+            .put("elapsedMs", elapsedMs)
+            .put("session", sessionName(ps.entry.session))
+            .put("attempt", ps.attempt)
+            .put("peerHandleCount", handleCount)
+            .put("pendingNativeSends", pendingMsgTokens.size))
+    }
+
+    /** NAN follow-up は enqueue 成功と無線送達成功が別イベントである。
+     *  ファイル制御メッセージについては送達成功をJSログへ流し、
+     *  file_metaが「Bridge後に消えた」のか「相手側で捨てられた」のかを
+     *  両端ログだけで判定できるようにする。 */
+    private fun handleNativeSendSuccess(ps: PendingSend) {
+        sendFailureWindows.remove(ps.peerId)
+        registerHandleFront(ps.peerId, ps.entry.handle, ps.entry.session)
+        // 通常メッセージはここまで待って初めてJSのPromiseを完了させる。
+        // これによりチャンク送信がAndroidの実キュー速度に追従する。
+        ps.call?.resolve(JSObject().put("mid", ps.mid).put("status", "sent"))
+        val (gid, stage) = when {
+            ps.mid.startsWith("filemeta_") -> {
+                val gid = ps.mid.removePrefix("filemeta_")
+                preparedFiles[gid]?.let { p ->
+                    p.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+                    val timeout = Runnable {
+                        preparedFiles[gid]?.let { failPrepared(it, "file transfer timed out (no accept)") }
+                    }
+                    p.timeoutTask = timeout
+                    mainHandler.postDelayed(timeout, HANDSHAKE_TIMEOUT_MS)
+                } ?: armOutgoingAcceptTimeout(gid)
+                gid to "meta_send_succeeded"
+            }
+            ps.mid.startsWith("fileaccept_") ->
+                ps.mid.removePrefix("fileaccept_") to "accept_send_succeeded"
+            ps.mid.startsWith("fileready_") ->
+                ps.mid.removePrefix("fileready_") to "ready_send_succeeded"
+            ps.mid.startsWith("filereject_") ->
+                ps.mid.removePrefix("filereject_") to "reject_send_succeeded"
+            else -> return
+        }
+        notifyListeners("fileProgress", JSObject()
+            .put("gid", gid).put("peerId", ps.peerId).put("stage", stage)
+            .put("detail", "attempt=${ps.attempt}"))
     }
 
     /** PSKの一致確認用フィンガープリント。
@@ -251,7 +349,7 @@ class WifiAwarePlugin : Plugin() {
 
     /** 全転送が終わったら、先送りしていた再発見を実行する。 */
     private fun runDeferredRediscovery() {
-        if (outgoingFiles.isNotEmpty() || incomingFiles.isNotEmpty()) return
+        if (outgoingFiles.isNotEmpty() || preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty()) return
         val peerId = rediscoveryPending ?: return
         rediscoveryPending = null
         Log.i(TAG, "rediscovery: 転送完了により先送り分を実行 peer=${peerId.take(16)}")
@@ -272,12 +370,12 @@ class WifiAwarePlugin : Plugin() {
         //
         // NANのメッセージ送信失敗は一時的なことも多いので、
         // 転送が終わる(成功/失敗どちらでも)まで再発見を先送りする。
-        if (outgoingFiles.isNotEmpty() || incomingFiles.isNotEmpty()) {
+        if (outgoingFiles.isNotEmpty() || preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty()) {
             Log.w(TAG, "rediscovery deferred: ファイル転送中 " +
-                "(out=${outgoingFiles.size} in=${incomingFiles.size}) peer=${peerId.take(16)}")
+                "(out=${outgoingFiles.size} prepared=${preparedFiles.size} in=${incomingFiles.size}) peer=${peerId.take(16)}")
             notifyListeners("fileProgress", JSObject()
                 .put("gid", "").put("peerId", peerId).put("stage", "rediscovery_deferred")
-                .put("detail", "out=${outgoingFiles.size} in=${incomingFiles.size}"))
+                .put("detail", "out=${outgoingFiles.size} prepared=${preparedFiles.size} in=${incomingFiles.size}"))
             rediscoveryPending = peerId
             return
         }
@@ -300,15 +398,23 @@ class WifiAwarePlugin : Plugin() {
             } catch (e: Exception) {
                 Log.w(TAG, "subscribe close failed: ${e.message}")
             }
-            subscribeSession = null
-            // JS(App.vue)が sessionTerminated と同じ手順で張り直す
-            notifyListeners("rediscoveryNeeded", JSObject().put("peerId", peerId))
+            // closeに伴うonSessionTerminatedだけを唯一の再起動通知にする。
+            // rediscoveryNeededも同時に出すとJSがSubscribeを二重起動する。
         }
     }
 
     // sessionTerminated の二重発火防止（PublishとSubscribeが両方呼ぶため最初の1回だけ処理）
     @Volatile private var sessionRestartInProgress = false
     private val sessionRestartLock = Any()
+
+    private fun notifySessionRestartNeeded() {
+        synchronized(sessionRestartLock) {
+            if (sessionRestartInProgress) return
+            sessionRestartInProgress = true
+        }
+        notifyListeners("sessionTerminated", JSObject())
+        mainHandler.postDelayed({ sessionRestartInProgress = false }, 3000)
+    }
 
     // peerDiscovered 重複排除 (peerId → 最終通知時刻ms)
     private val peerDiscoveredDebounce = ConcurrentHashMap<String, Long>()
@@ -317,21 +423,159 @@ class WifiAwarePlugin : Plugin() {
     // ── TCP / ファイル転送 (2026-07-18 全面実装) ──
     // gid単位のハンドシェイク: file_meta → file_accept → DataPath確立 → TCP転送
     private data class OutgoingFile(
-        val gid: String, val peerId: String, val fileName: String, val mimeType: String,
+        val gid: String, val messageId: String, val peerId: String,
+        val fileName: String, val mimeType: String,
         val bytes: ByteArray, val psk: String, val call: PluginCall,
         var serverSocket: ServerSocket? = null,
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
     )
+    /**
+     * file_metaだけを送った段階の軽量オファー。
+     * 大きいByteArrayを持たないので、NAN制御面とCapacitor Bridgeを塞がない。
+     */
+    private data class PreparedFile(
+        val gid: String, val messageId: String, val peerId: String,
+        val fileName: String, val mimeType: String, val expectedSize: Int,
+        val psk: String, val prepareCall: PluginCall,
+        @Volatile var acceptedSession: DiscoverySession? = null,
+        @Volatile var acceptedHandle: PeerHandle? = null,
+        @Volatile var accepted: Boolean = false,
+        var timeoutTask: Runnable? = null,
+    )
     private data class IncomingFile(
-        val gid: String, val peerId: String, val expectedSize: Int, val psk: String,
+        val gid: String, val messageId: String, val peerId: String,
+        val expectedSize: Int, val psk: String,
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
         @Volatile var connecting: Boolean = false,
     )
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingFile>()
+    private val preparedFiles = ConcurrentHashMap<String, PreparedFile>()
     private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
     private val ioExecutor = Executors.newCachedThreadPool()
+
+    /** file_metaの無線送達が確認できてからaccept待ちを開始する。
+     * enqueue時点から数えると、端末キュー滞留だけで猶予を消費してしまう。 */
+    private fun armOutgoingAcceptTimeout(gid: String) {
+        val out = outgoingFiles[gid] ?: return
+        out.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+        val timeout = Runnable {
+            val o = outgoingFiles[gid] ?: return@Runnable
+            failOutgoing(o, "file transfer timed out (no accept)")
+        }
+        out.timeoutTask = timeout
+        mainHandler.postDelayed(timeout, HANDSHAKE_TIMEOUT_MS)
+    }
+
+    /** NAN DataPathと制御用follow-upを同一peerで直列化する。
+     *  実機ログではout=1/in=1の最中に47チャンクのACK再送まで重なり、
+     *  file_acceptが送達できず双方がタイムアウトしていた。 */
+    private fun hasFileTransferForPeer(peerId: String): Boolean =
+        outgoingFiles.values.any { it.peerId == peerId } ||
+            preparedFiles.values.any { it.peerId == peerId } ||
+            incomingFiles.values.any { it.peerId == peerId }
+
+    private fun failPrepared(p: PreparedFile, reason: String) {
+        if (!preparedFiles.remove(p.gid, p)) return
+        p.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+        notifyListeners("fileError", JSObject()
+            .put("peerId", p.peerId).put("gid", p.gid).put("error", reason))
+        if (!p.accepted) {
+            p.prepareCall.setKeepAlive(false)
+            p.prepareCall.reject("prepareFile failed: $reason")
+        }
+        mainHandler.post { runDeferredRediscovery() }
+    }
+
+    /** 同時転送を45秒待たせず相手へ明示的に拒否する。 */
+    private fun sendFileReject(peerId: String, gid: String, reason: String): Boolean {
+        val entry = findEntryForRole(peerId, wantPublish = false)
+            ?: peerHandles[peerId]?.let { entries ->
+                synchronized(entries) { entries.firstOrNull() }
+            }
+            ?: return false
+        val payload = JSONObject()
+            .put("_type", "file_reject")
+            .put("g", gid)
+            .put("reason", reason.take(48))
+            .apply { selfPubkey?.let { put("s", it) } }
+            .toString().toByteArray(Charsets.UTF_8)
+        if (payload.size > 255) return false
+        val token = msgTokenCounter.getAndIncrement()
+        trackPendingSend(token, PendingSend("filereject_$gid", peerId, payload, entry, 1))
+        try {
+            entry.session.sendMessage(entry.handle, token, payload)
+            notifyListeners("fileProgress", JSObject()
+                .put("gid", gid).put("peerId", peerId).put("stage", "reject_enqueued")
+                .put("detail", reason))
+            return true
+        } catch (e: Exception) {
+            takePendingSend(token)
+            Log.w(TAG, "file_reject send threw gid=$gid: ${e.message}")
+            return false
+        }
+    }
+
+    /** JSの受信ポリシー（非フォロー・ブロック・不正サイズ等）で拒否する場合も、
+     * 無応答にせずfile_rejectを返して送信側の握手待ちを即時解除する。 */
+    @PluginMethod
+    fun rejectFile(call: PluginCall) {
+        val peerId = call.getString("peerId")
+            ?: run { call.reject("peerId required"); return }
+        val gid = call.getString("gid")
+            ?: run { call.reject("gid required"); return }
+        val reason = call.getString("reason")?.trim()?.take(48) ?: "rejected"
+        if (!peerId.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+            call.reject("invalid peerId"); return
+        }
+        if (!gid.matches(Regex("^[A-Za-z0-9_.:-]{1,64}$"))) {
+            call.reject("invalid gid"); return
+        }
+        if (!sendFileReject(peerId.lowercase(), gid, reason)) {
+            call.reject("file_reject could not be sent: peer handle unavailable"); return
+        }
+        call.resolve(JSObject().put("status", "rejected").put("gid", gid))
+    }
+
+    /** 受信側でDataPath/TCPが失敗したことを送信側へ返し、90秒待ちを解放する。 */
+    private fun sendFileAbort(peerId: String, gid: String, reason: String) {
+        val entry = findEntryForRole(peerId, wantPublish = false)
+            ?: peerHandles[peerId]?.let { entries -> synchronized(entries) { entries.firstOrNull() } }
+            ?: return
+        val payload = JSONObject()
+            .put("_type", "file_abort")
+            .put("g", gid)
+            .put("reason", reason.take(48))
+            .apply { selfPubkey?.let { put("s", it) } }
+            .toString().toByteArray(Charsets.UTF_8)
+        if (payload.size > 255) return
+        val token = msgTokenCounter.getAndIncrement()
+        trackPendingSend(token, PendingSend("fileabort_$gid", peerId, payload, entry, 1))
+        try {
+            entry.session.sendMessage(entry.handle, token, payload)
+            notifyListeners("fileProgress", JSObject()
+                .put("gid", gid).put("peerId", peerId).put("stage", "abort_enqueued")
+                .put("detail", reason))
+        } catch (e: Exception) {
+            takePendingSend(token)
+            Log.w(TAG, "file_abort send threw gid=$gid: ${e.message}")
+        }
+    }
+
+    /** DiscoverySessionが終了した時点で、そのsession/PeerHandleに紐づく
+     * DataPath交渉は継続不能。タイムアウトまで残さず全転送を解放する。 */
+    private fun abortAllFileTransfers(reason: String) {
+        outgoingFiles.values.toList().forEach { failOutgoing(it, reason) }
+        preparedFiles.values.toList().forEach { failPrepared(it, reason) }
+        incomingFiles.values.toList().forEach { i ->
+            if (incomingFiles.remove(i.gid, i)) {
+                cleanupIncoming(i)
+                notifyListeners("fileError", JSObject()
+                    .put("peerId", i.peerId).put("gid", i.gid).put("error", reason))
+            }
+        }
+    }
 
     companion object {
         /** 転送ファイルサイズ上限。以前は readInt() の値を無検証でByteArray確保
@@ -348,6 +592,8 @@ class WifiAwarePlugin : Plugin() {
         // 確立待ちには余裕を持たせる。
         const val HANDSHAKE_TIMEOUT_MS = 45_000L
         const val ACCEPT_TIMEOUT_MS = 90_000    // ServerSocket.accept の待ち
+        const val SEND_CALLBACK_TIMEOUT_MS = 45_000L
+        const val PAYLOAD_BRIDGE_TIMEOUT_MS = 30_000L
         const val CONNECT_TIMEOUT_MS = 20_000   // (未使用: リトライ方式へ移行)
 
         // ── connectリトライ (2026-08-13) ────────────────────────────────
@@ -358,10 +604,12 @@ class WifiAwarePlugin : Plugin() {
         // 重要: 送信側のDataPathは接続が無いと約20秒でonLostになる
         // (2026-08-13 12:45:06 up → 12:45:26 lost)。
         // リトライ全体をその20秒に収めないと、繋がる前に相手が消える。
-        // 合計 1.5秒 × 8回 + 待機 0.7秒 × 7回 ≒ 17秒 に収める。
+        // OEM実装差への保険として短い再試行だけ残す。DataPathが正しく
+        // availableなら通常は1回目で接続でき、4回を超える再試行は
+        // 壊れたNetworkRequestを隠すだけなので行わない。
         const val CONNECT_ATTEMPT_TIMEOUT_MS = 1_500
-        const val CONNECT_MAX_ATTEMPTS = 8
-        const val CONNECT_RETRY_INTERVAL_MS = 700L
+        const val CONNECT_MAX_ATTEMPTS = 4
+        const val CONNECT_RETRY_INTERVAL_MS = 500L
         /** 転送開始後のソケット読み書きタイムアウト。acceptの待ちとは別物。 */
         const val IO_TIMEOUT_MS = 30_000
     }
@@ -390,6 +638,42 @@ class WifiAwarePlugin : Plugin() {
             return
         }
         call.resolve(JSObject().put("available", mgr.isAvailable))
+    }
+
+    /** エクスポートログへ添付する、秘密情報を含まないNative状態。 */
+    @PluginMethod
+    fun getDiagnostics(call: PluginCall) {
+        val now = SystemClock.elapsedRealtime()
+        val oldestPendingAge = pendingMsgTokens.values
+            .maxOfOrNull { (now - it.enqueuedElapsedMs).coerceAtLeast(0L) } ?: 0L
+        var publishHandles = 0
+        var subscribeHandles = 0
+        peerHandles.values.forEach { entries ->
+            synchronized(entries) {
+                publishHandles += entries.count { it.session is PublishDiscoverySession }
+                subscribeHandles += entries.count { it.session is SubscribeDiscoverySession }
+            }
+        }
+        call.resolve(JSObject()
+            .put("capturedAt", System.currentTimeMillis())
+            .put("elapsedRealtimeMs", now)
+            .put("awareAvailable", awareManager?.isAvailable == true)
+            .put("awareAttached", awareSession != null)
+            .put("publishActive", publishSession != null)
+            .put("subscribeActive", subscribeSession != null)
+            .put("publishStarting", publishStarting.get())
+            .put("subscribeStarting", subscribeStarting.get())
+            .put("knownPeers", peerHandles.size)
+            .put("publishHandles", publishHandles)
+            .put("subscribeHandles", subscribeHandles)
+            .put("pendingNativeSends", pendingMsgTokens.size)
+            .put("pendingSendTimeouts", pendingMsgTimeouts.size)
+            .put("oldestPendingSendAgeMs", oldestPendingAge)
+            .put("preparedFiles", preparedFiles.size)
+            .put("outgoingFiles", outgoingFiles.size)
+            .put("incomingFiles", incomingFiles.size)
+            .put("rediscoveryPending", rediscoveryPending != null)
+            .put("sessionRestartInProgress", sessionRestartInProgress))
     }
 
     // ── Attach 共通ヘルパー ──────────────────────────────────────────
@@ -422,55 +706,84 @@ class WifiAwarePlugin : Plugin() {
     @PluginMethod
     fun startPublish(call: PluginCall) {
         val myId = call.getString("peerId") ?: run { call.reject("peerId required"); return }
+        val myHandle = call.getString("handle")?.trim()?.take(16).orEmpty()
+        val myDisplayName = call.getString("displayName")?.trim()?.take(20).orEmpty()
         // file_accept の "s" に載せるため保持する。JS側から毎回渡してもらう
         // 手もあるが、acceptFile は fileOffer 起点で呼ばれるため
         // srcPubkey が渡らない経路があり、ここで覚えておく方が確実。
         if (myId.matches(Regex("^[0-9a-fA-F]{64}$"))) selfPubkey = myId
+        if (publishSession != null) {
+            call.resolve(JSObject().put("status", "publishing")); return
+        }
+        if (!publishStarting.compareAndSet(false, true)) {
+            call.resolve(JSObject().put("status", "publishing")); return
+        }
 
         ensureAttached(
             onReady = { session ->
+                // 公開鍵だけでは受信側が表示名を解決できず、BLE announceが失敗した
+                // 端末で「不明」になる。NANのSSIへ小さいプロフィールを同梱し、
+                // ピア発見そのものとID解決を同じ原子的イベントにする。
+                // 旧版互換のため、255Bを超える場合は従来のpubkey文字列へ戻す。
+                val profileSsi = JSONObject()
+                    .put("v", 2)
+                    .put("p", myId)
+                    .put("h", myHandle)
+                    .put("n", myDisplayName)
+                    .toString().toByteArray(Charsets.UTF_8)
+                val ssi = if (profileSsi.size <= 255) profileSsi
+                    else myId.toByteArray(Charsets.UTF_8)
                 val config = PublishConfig.Builder()
                     .setServiceName(SERVICE_NAME)
-                    .setServiceSpecificInfo(myId.toByteArray(Charsets.UTF_8))
+                    .setServiceSpecificInfo(ssi)
                     .build()
 
                 session.publish(config, object : DiscoverySessionCallback() {
+                    private var ownedSession: PublishDiscoverySession? = null
+
                     override fun onPublishStarted(pub: PublishDiscoverySession) {
+                        ownedSession = pub
                         publishSession = pub
+                        publishStarting.set(false)
                         Log.d(TAG, "Publish started myId=$myId")
                         call.resolve(JSObject().put("status", "publishing"))
                     }
 
                     override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
-                        handleIncomingMessage(peerHandle, message, publishSession)
+                        handleIncomingMessage(peerHandle, message, ownedSession)
                     }
 
                     override fun onMessageSendSucceeded(messageId: Int) {
-                        // 成功したハンドルを最優先へ昇格
-                        pendingMsgTokens.remove(messageId)?.let { ps ->
-                            registerHandleFront(ps.peerId, ps.entry.handle, ps.entry.session)
-                        }
+                        takePendingSend(messageId)?.let(::handleNativeSendSuccess)
                     }
 
                     override fun onMessageSendFailed(messageId: Int) {
-                        val ps = pendingMsgTokens.remove(messageId) ?: return
+                        val ps = takePendingSend(messageId) ?: return
                         handleNativeSendFailure("Pub", ps)
                     }
 
                     override fun onSessionTerminated() {
+                        val terminated = ownedSession
+                        ownedSession = null
+                        publishStarting.set(false)
+                        if (terminated == null || publishSession !== terminated) return
+                        abortAllFileTransfers("publish session terminated")
                         publishSession = null
                         peerHandles.clear()
                         peerDiscoveredDebounce.clear()
-                        synchronized(sessionRestartLock) {
-                            if (sessionRestartInProgress) return
-                            sessionRestartInProgress = true
-                        }
-                        notifyListeners("sessionTerminated", JSObject())
-                        mainHandler.postDelayed({ sessionRestartInProgress = false }, 3000)
+                        notifySessionRestartNeeded()
+                    }
+
+                    override fun onSessionConfigFailed() {
+                        publishStarting.set(false)
+                        call.reject("WiFi Aware publish config failed")
                     }
                 }, mainHandler)
             },
-            onFail = { call.reject("WiFi Aware attach failed") }
+            onFail = {
+                publishStarting.set(false)
+                call.reject("WiFi Aware attach failed")
+            }
         )
     }
 
@@ -479,6 +792,12 @@ class WifiAwarePlugin : Plugin() {
     @PluginMethod
     fun startSubscribe(call: PluginCall) {
         val myId = call.getString("peerId") ?: run { call.reject("peerId required"); return }
+        if (subscribeSession != null) {
+            call.resolve(JSObject().put("status", "subscribing")); return
+        }
+        if (!subscribeStarting.compareAndSet(false, true)) {
+            call.resolve(JSObject().put("status", "subscribing")); return
+        }
 
         ensureAttached(
             onReady = { session ->
@@ -487,8 +806,12 @@ class WifiAwarePlugin : Plugin() {
                     .build()
 
                 session.subscribe(config, object : DiscoverySessionCallback() {
+                    private var ownedSession: SubscribeDiscoverySession? = null
+
                     override fun onSubscribeStarted(sub: SubscribeDiscoverySession) {
+                        ownedSession = sub
                         subscribeSession = sub
+                        subscribeStarting.set(false)
                         Log.d(TAG, "Subscribe started myId=$myId")
                         call.resolve(JSObject().put("status", "subscribing"))
                     }
@@ -498,9 +821,29 @@ class WifiAwarePlugin : Plugin() {
                         serviceSpecificInfo: ByteArray,
                         matchFilter: List<ByteArray>,
                     ) {
-                        val peerId = String(serviceSpecificInfo, Charsets.UTF_8)
+                        val rawSsi = String(serviceSpecificInfo, Charsets.UTF_8)
+                        var peerId = rawSsi
+                        var peerHandleName = ""
+                        var peerDisplayName = ""
+                        // v2はJSONプロフィール、v1は64hexのpubkey文字列。
+                        if (rawSsi.startsWith("{")) {
+                            try {
+                                val profile = JSONObject(rawSsi)
+                                peerId = profile.optString("p")
+                                peerHandleName = profile.optString("h").take(32)
+                                peerDisplayName = profile.optString("n").take(64)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "invalid profile SSI: ${e.message}")
+                                return
+                            }
+                        }
+                        if (!peerId.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+                            Log.w(TAG, "invalid peerId in SSI: ${peerId.take(24)}")
+                            return
+                        }
+                        peerId = peerId.lowercase()
                         // 再発見されたハンドル=最新 → 先頭に登録(staleハンドル優先問題の修正)
-                        subscribeSession?.let { registerHandleFront(peerId, peerHandle, it) }
+                        ownedSession?.let { registerHandleFront(peerId, peerHandle, it) }
                         // 5秒以内の同一ピアへの重複通知を抑制
                         val now = System.currentTimeMillis()
                         val last = peerDiscoveredDebounce[peerId] ?: 0L
@@ -509,39 +852,49 @@ class WifiAwarePlugin : Plugin() {
                             return
                         }
                         peerDiscoveredDebounce[peerId] = now
-                        Log.d(TAG, "Peer discovered: $peerId (total handles: ${peerHandles[peerId]?.size})")
-                        notifyListeners("peerDiscovered", JSObject().put("peerId", peerId))
+                        Log.d(TAG, "Peer discovered: $peerId (total handles: ${peerHandles[peerId]?.size}, profile=${peerDisplayName.isNotEmpty() || peerHandleName.isNotEmpty()})")
+                        notifyListeners("peerDiscovered", JSObject()
+                            .put("peerId", peerId)
+                            .put("handle", peerHandleName)
+                            .put("displayName", peerDisplayName)
+                            .put("profileVersion", if (rawSsi.startsWith("{")) 2 else 1))
                     }
 
                     override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
-                        handleIncomingMessage(peerHandle, message, subscribeSession)
+                        handleIncomingMessage(peerHandle, message, ownedSession)
                     }
 
                     override fun onMessageSendSucceeded(messageId: Int) {
-                        pendingMsgTokens.remove(messageId)?.let { ps ->
-                            registerHandleFront(ps.peerId, ps.entry.handle, ps.entry.session)
-                        }
+                        takePendingSend(messageId)?.let(::handleNativeSendSuccess)
                     }
 
                     override fun onMessageSendFailed(messageId: Int) {
-                        val ps = pendingMsgTokens.remove(messageId) ?: return
+                        val ps = takePendingSend(messageId) ?: return
                         handleNativeSendFailure("Sub", ps)
                     }
 
                     override fun onSessionTerminated() {
+                        val terminated = ownedSession
+                        ownedSession = null
+                        subscribeStarting.set(false)
+                        if (terminated == null || subscribeSession !== terminated) return
+                        abortAllFileTransfers("subscribe session terminated")
                         subscribeSession = null
                         peerHandles.clear()
                         peerDiscoveredDebounce.clear()
-                        synchronized(sessionRestartLock) {
-                            if (sessionRestartInProgress) return
-                            sessionRestartInProgress = true
-                        }
-                        notifyListeners("sessionTerminated", JSObject())
-                        mainHandler.postDelayed({ sessionRestartInProgress = false }, 3000)
+                        notifySessionRestartNeeded()
+                    }
+
+                    override fun onSessionConfigFailed() {
+                        subscribeStarting.set(false)
+                        call.reject("WiFi Aware subscribe config failed")
                     }
                 }, mainHandler)
             },
-            onFail = { call.reject("WiFi Aware attach failed") }
+            onFail = {
+                subscribeStarting.set(false)
+                call.reject("WiFi Aware attach failed")
+            }
         )
     }
 
@@ -552,8 +905,23 @@ class WifiAwarePlugin : Plugin() {
         val peerId = call.getString("peerId") ?: run { call.reject("peerId required"); return }
         val data   = call.getString("data")   ?: run { call.reject("data required"); return }
         val mid    = call.getString("mid") ?: UUID.randomUUID().toString()
+        val control = call.getBoolean("control", false) ?: false
 
-        val entry = peerHandles[peerId]?.firstOrNull() ?: run {
+        // ファイル握手中はACK/NACKを含む外部follow-upを止める。
+        // 制御扱いを通すと、Native直送のfile_meta/accept/readyと並列になり、
+        // まさに今回観測した制御キュー飽和が再発する。ACKはJSがBLEへ退避する。
+        if (hasFileTransferForPeer(peerId)) {
+            notifyListeners("messageSendFailed", JSObject()
+                .put("mid", mid).put("peerId", peerId).put("reason", "file_transfer_busy")
+                .put("control", control))
+            call.reject("WiFi Aware file transfer active for peer")
+            return
+        }
+
+        val entry = findEntryForRole(peerId, wantPublish = false)
+            ?: peerHandles[peerId]?.let { entries ->
+                synchronized(entries) { entries.firstOrNull() }
+            } ?: run {
             call.reject("Peer not found: $peerId"); return
         }
         // PeerHandleを取得したセッション（subscribe）でのみ送信可能
@@ -575,19 +943,18 @@ class WifiAwarePlugin : Plugin() {
         }
 
         val token = msgTokenCounter.getAndIncrement()
-        pendingMsgTokens[token] = PendingSend(mid, peerId, payload, entry, 1)
+        trackPendingSend(token, PendingSend(mid, peerId, payload, entry, 1, call))
         try {
             session.sendMessage(peerHandle, token, payload)
-            call.resolve(JSObject().put("mid", mid).put("status", "sent"))
         } catch (e: IllegalArgumentException) {
             Log.e(TAG, "sendMessage: IllegalArgumentException: ${e.message}")
-            pendingMsgTokens.remove(token)
+            takePendingSend(token)
             notifyListeners("messageSendFailed",
                 JSObject().put("mid", mid).put("peerId", peerId).put("reason", "device_limit"))
             call.reject("sendMessage failed: ${e.message}")
         } catch (e: Exception) {
             Log.e(TAG, "sendMessage: unexpected error: ${e.message}")
-            pendingMsgTokens.remove(token)
+            takePendingSend(token)
             notifyListeners("messageSendFailed",
                 JSObject().put("mid", mid).put("peerId", peerId).put("reason", "unknown"))
             call.reject("sendMessage error: ${e.message}")
@@ -626,10 +993,21 @@ class WifiAwarePlugin : Plugin() {
         val dataUri  = call.getString("data")     ?: run { call.reject("data required"); return }
         val mimeType = call.getString("mimeType") ?: "application/octet-stream"
         val psk      = call.getString("psk")      ?: run { call.reject("psk required"); return }
+        val gid = call.getString("gid")
+            ?.takeIf { it.matches(Regex("^[A-Za-z0-9_-]{1,48}$")) }
+            ?: UUID.randomUUID().toString().substring(0, 8)
+        val messageId = call.getString("messageId")
+            ?.takeIf { it.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) }
+            ?: "awf_$gid"
 
-        val entry = peerHandles[peerId]?.firstOrNull() ?: run {
-            call.reject("Peer not found: $peerId"); return
+        if (hasFileTransferForPeer(peerId)) {
+            call.reject("file transfer already active for peer")
+            return
         }
+
+        val entry = peerHandles[peerId]?.let { entries ->
+            synchronized(entries) { entries.firstOrNull() }
+        } ?: run { call.reject("Peer not found: $peerId"); return }
 
         val base64Part = if (dataUri.contains(",")) dataUri.substringAfter(",") else dataUri
         val fileBytes = try {
@@ -641,9 +1019,10 @@ class WifiAwarePlugin : Plugin() {
             call.reject("file too large: ${fileBytes.size}B > ${MAX_FILE_BYTES}B"); return
         }
 
-        val gid = UUID.randomUUID().toString().substring(0, 8)
-        val out = OutgoingFile(gid, peerId, fileName, mimeType, fileBytes, psk, call)
-        outgoingFiles[gid] = out
+        val out = OutgoingFile(gid, messageId, peerId, fileName, mimeType, fileBytes, psk, call)
+        if (outgoingFiles.putIfAbsent(gid, out) != null) {
+            call.reject("duplicate file transfer gid"); return
+        }
 
         // file_meta を安全に構築(255B以内保証: fileNameを段階的に切り詰める)
         // 旧実装の meta.copyOf(255) はJSON全体をぶった切りパース不能にしていた。
@@ -680,9 +1059,10 @@ class WifiAwarePlugin : Plugin() {
             metaBytes = JSONObject()
                 .put("_type", "file_meta")
                 .put("g", gid)
+                .put("m", messageId)
                 .apply { if (srcPubkey != null) put("s", srcPubkey) }
                 .put("fileName", shortName)
-                .put("mimeType", mimeType.take(64))
+                .put("mimeType", mimeType.take(32))
                 .put("size", fileBytes.size)
                 .toString().toByteArray(Charsets.UTF_8)
             if (metaBytes.size <= 255 || shortName.isEmpty()) break
@@ -702,85 +1082,162 @@ class WifiAwarePlugin : Plugin() {
         // 送受信の対応関係を固定して、挙動を追えるようにしておく。
         val metaEntry = findEntryForRole(peerId, wantPublish = false) ?: entry
 
-        // ── file_meta 送信を遅らせる (2026-08-09 追加) ──────────────────
-        // 【症状】
-        // 大きいファイルを送ると file_meta(255B) の NAN 送信が
-        // messageSendFailed(code=unknown) になり、受信側に fileOffer が
-        // 一切届かない。
-        //   2026-08-08 03:12  b64=116,640文字 → 失敗
-        //   2026-08-08 03:14  b64=116,640文字 → 失敗
-        //   2026-08-09 01:53  b64=150,312文字 → 失敗(2秒後)
-        //   2026-08-08 15:39  b64=118,353B   → 成功(responder_listeningまで到達)
-        // 完全再現ではなく確率的だが、いずれも「巨大なbase64文字列を
-        // Capacitor Bridge経由でJSから受け取った直後」に集中している。
-        //
-        // 【仮説】
-        // Bridge経由の大量データ受け渡し(JSON化・UTF-8デコード・base64展開)が
-        // メインスレッドとNANの無線処理を圧迫し、その最中の
-        // sendMessage が失敗する。
-        //
-        // 【対処】
-        // データ受け取り直後ではなく、少し間を空けてから file_meta を送る。
-        // これはあくまで対症療法で、本来は
-        //   ①file_metaだけ先に送る → ②file_accept後にデータを渡す
-        // という2段階APIに分けるのが正しい。ただしプラグインAPIと
-        // 呼び出し側の両方を作り直す規模になるため、まず本対処で
-        // 競合が原因かどうかを切り分ける。
-        // これで直らなければ競合以外の要因ということが分かる。
-        // 2026-08-13: 89KB(b64 119,000文字)でも file_meta 自体は届くように
-        // なったが、Bridge受け渡し直後はNANが不安定なままなので、
-        // 実測で成功した54KB(b64 73,000文字)より上は段階的に長く取る。
-        val metaDelayMs = when {
-            fileBytes.size >= 512 * 1024 -> 1_500L
-            fileBytes.size >= 128 * 1024 -> 1_000L
-            fileBytes.size >= 64 * 1024  -> 700L
-            else                         -> 0L
-        }
-        if (metaDelayMs > 0) {
-            Log.i(TAG, "sendFile: file_meta送信を${metaDelayMs}ms遅延 " +
-                "(size=${fileBytes.size}B) gid=$gid")
-            notifyListeners("fileProgress", JSObject()
-                .put("gid", gid).put("peerId", peerId).put("stage", "meta_delay")
-                .put("detail", "${metaDelayMs}ms size=${fileBytes.size}B"))
-        }
-
         // callは転送完了(またはfailOutgoing)まで保持する。
         // ここでresolveすると、JS側の await WifiAware.sendFile() が
         // 転送前に返ってしまい「送信成功」と誤判定される。
         call.setKeepAlive(true)
-        mainHandler.postDelayed({
+        // 固定waitは使わない。Bridge処理の呼び出しスタックだけを抜け、
+        // NANの実送達速度はonMessageSendSucceeded待ちで制御する。
+        mainHandler.post {
             sendFileMeta(gid, peerId, metaBytes, metaEntry, fileBytes.size)
-        }, metaDelayMs)
+        }
     }
 
-    /** file_meta を実際に送る。sendFile から遅延実行される。 */
+    /** file_meta を実際に送る。sendFileのBridge処理完了後に実行される。 */
     private fun sendFileMeta(
         gid: String, peerId: String, metaBytes: ByteArray,
         metaEntry: PeerHandleEntry, fileSize: Int,
     ) {
         val out = outgoingFiles[gid] ?: return   // 途中でキャンセルされた
         val token = msgTokenCounter.getAndIncrement()
-        pendingMsgTokens[token] = PendingSend("filemeta_$gid", peerId, metaBytes, metaEntry, 1)
+        trackPendingSend(token, PendingSend("filemeta_$gid", peerId, metaBytes, metaEntry, 1))
         try {
             metaEntry.session.sendMessage(metaEntry.handle, token, metaBytes)
         } catch (e: Exception) {
+            takePendingSend(token)
             Log.w(TAG, "sendFile: file_meta send threw gid=$gid: ${e.message}")
             failOutgoing(out, "file_meta send failed: ${e.message}")
             return
         }
+        notifyListeners("fileProgress", JSObject()
+            .put("gid", gid).put("peerId", peerId).put("stage", "meta_enqueued")
+            .put("detail", "bytes=${metaBytes.size}"))
         Log.d(TAG, "sendFile: file_meta sent gid=$gid size=${fileSize}B → $peerId " +
             "via=${if (metaEntry.session is SubscribeDiscoverySession) "subscribe" else "publish"}")
 
-        // file_accept待ちタイムアウト
-        val timeout = Runnable {
-            val o = outgoingFiles.remove(gid) ?: return@Runnable
-            cleanupOutgoing(o)
-            notifyListeners("fileError", JSObject()
-                .put("peerId", peerId).put("gid", gid).put("error", "accept_timeout"))
-            o.call.reject("file transfer timed out (no accept)")
+        // accept待ちはonMessageSendSucceeded(meta_send_succeeded)から計測する。
+    }
+
+    /**
+     * 二段階送信の第1段階。ここではサイズとメタデータしか受け取らない。
+     * 相手の file_accept を受けた時点でPromiseをresolveし、その後にだけ
+     * JSが sendPreparedFile で大きいbase64をBridgeへ渡す。
+     */
+    @PluginMethod
+    fun prepareFile(call: PluginCall) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            call.reject("file transfer requires API 29+"); return
         }
-        out.timeoutTask = timeout
-        mainHandler.postDelayed(timeout, HANDSHAKE_TIMEOUT_MS)
+        val peerId = call.getString("peerId") ?: run { call.reject("peerId required"); return }
+        val gid = call.getString("gid")
+            ?.takeIf { it.matches(Regex("^[A-Za-z0-9_-]{1,48}$")) }
+            ?: run { call.reject("valid gid required"); return }
+        val messageId = call.getString("messageId")
+            ?.takeIf { it.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) }
+            ?: run { call.reject("valid messageId required"); return }
+        val fileName = call.getString("fileName") ?: "payload.enc"
+        val mimeType = call.getString("mimeType") ?: "application/octet-stream"
+        val expectedSize = call.getInt("size") ?: run { call.reject("size required"); return }
+        val psk = call.getString("psk") ?: run { call.reject("psk required"); return }
+        val srcPubkey = call.getString("srcPubkey")
+            ?.takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
+            ?: run { call.reject("valid srcPubkey required"); return }
+        if (expectedSize <= 0 || expectedSize > MAX_FILE_BYTES) {
+            call.reject("invalid file size: $expectedSize"); return
+        }
+        if (hasFileTransferForPeer(peerId)) {
+            call.reject("file transfer already active for peer"); return
+        }
+        val entry = findEntryForRole(peerId, wantPublish = false)
+            ?: peerHandles[peerId]?.let { entries ->
+                synchronized(entries) { entries.firstOrNull() }
+            }
+            ?: run { call.reject("Peer not found: $peerId"); return }
+
+        var shortName = fileName.take(40)
+        var metaBytes: ByteArray
+        while (true) {
+            metaBytes = JSONObject()
+                .put("_type", "file_meta")
+                .put("g", gid)
+                .put("m", messageId)
+                .put("s", srcPubkey)
+                .put("fileName", shortName)
+                .put("mimeType", mimeType.take(32))
+                .put("size", expectedSize)
+                .toString().toByteArray(Charsets.UTF_8)
+            if (metaBytes.size <= 255 || shortName.isEmpty()) break
+            shortName = shortName.dropLast(4)
+        }
+        if (metaBytes.size > 255) {
+            call.reject("file_meta too large even after truncation"); return
+        }
+
+        val prepared = PreparedFile(
+            gid, messageId, peerId, fileName, mimeType,
+            expectedSize, psk, call,
+        )
+        if (preparedFiles.putIfAbsent(gid, prepared) != null) {
+            call.reject("duplicate file transfer gid"); return
+        }
+        call.setKeepAlive(true)
+        mainHandler.post {
+            val current = preparedFiles[gid] ?: return@post
+            val token = msgTokenCounter.getAndIncrement()
+            trackPendingSend(token, PendingSend(
+                "filemeta_$gid", peerId, metaBytes, entry, 1))
+            try {
+                entry.session.sendMessage(entry.handle, token, metaBytes)
+                notifyListeners("fileProgress", JSObject()
+                    .put("gid", gid).put("peerId", peerId).put("stage", "meta_enqueued")
+                    .put("detail", "meta=${metaBytes.size}B payload=$expectedSize B bridgeDeferred=true"))
+                Log.i(TAG, "prepareFile: meta enqueued gid=$gid expected=$expectedSize B")
+            } catch (e: Exception) {
+                takePendingSend(token)
+                failPrepared(current, "file_meta send failed: ${e.message}")
+            }
+        }
+    }
+
+    /** 二段階送信の第2段階。accept済みでなければ大きいデータを保持しない。 */
+    @PluginMethod
+    fun sendPreparedFile(call: PluginCall) {
+        val gid = call.getString("gid") ?: run { call.reject("gid required"); return }
+        val prepared = preparedFiles[gid] ?: run {
+            call.reject("prepared file not found or expired: $gid"); return
+        }
+        if (!prepared.accepted) {
+            call.reject("file has not been accepted yet: $gid"); return
+        }
+        val session = prepared.acceptedSession ?: run { call.reject("accepted session missing"); return }
+        val handle = prepared.acceptedHandle ?: run { call.reject("accepted peer handle missing"); return }
+        val dataUri = call.getString("data") ?: run { call.reject("data required"); return }
+        val base64Part = if (dataUri.contains(",")) dataUri.substringAfter(",") else dataUri
+        val bytes = try {
+            Base64.decode(base64Part, Base64.DEFAULT)
+        } catch (e: Exception) {
+            call.reject("Invalid base64: ${e.message}"); return
+        }
+        if (bytes.size != prepared.expectedSize) {
+            call.reject("payload size mismatch: ${bytes.size} != ${prepared.expectedSize}"); return
+        }
+
+        prepared.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+        if (!preparedFiles.remove(gid, prepared)) {
+            call.reject("prepared file state changed: $gid"); return
+        }
+        val out = OutgoingFile(
+            prepared.gid, prepared.messageId, prepared.peerId,
+            prepared.fileName, prepared.mimeType, bytes, prepared.psk, call,
+        )
+        if (outgoingFiles.putIfAbsent(gid, out) != null) {
+            call.reject("duplicate active file transfer gid"); return
+        }
+        call.setKeepAlive(true)
+        notifyListeners("fileProgress", JSObject()
+            .put("gid", gid).put("peerId", prepared.peerId).put("stage", "payload_bridge_received")
+            .put("detail", "${bytes.size}B"))
+        mainHandler.post { onFileAccept(gid, session, handle) }
     }
 
     /** 受信側: file_metaを受けたJSが呼ぶ。DataPathを確立してTCP受信する。 */
@@ -791,15 +1248,33 @@ class WifiAwarePlugin : Plugin() {
         }
         val peerId       = call.getString("peerId") ?: run { call.reject("peerId required"); return }
         val gid          = call.getString("gid")    ?: run { call.reject("gid required"); return }
+        val messageId    = call.getString("messageId")
+            ?.takeIf { it.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) }
+            ?: "awf_$gid"
         val psk          = call.getString("psk")    ?: run { call.reject("psk required"); return }
         val expectedSize = call.getInt("expectedSize") ?: MAX_FILE_BYTES
         if (expectedSize > MAX_FILE_BYTES) { call.reject("file too large"); return }
 
-        val entry = peerHandles[peerId]?.firstOrNull() ?: run {
+        // 送受信どちら向きでも同一peerのDataPathは1本だけにする。
+        // 同時オファーは双方をNANで続行させず、明示的なrejectで送信側を
+        // 即座にフォールバックさせる。これによりout=1/in=1を防ぐ。
+        if (hasFileTransferForPeer(peerId)) {
+            Log.w(TAG, "acceptFile: peer busy — rejecting gid=$gid peer=${peerId.take(16)}")
+            sendFileReject(peerId, gid, "peer_busy")
+            notifyListeners("fileProgress", JSObject()
+                .put("gid", gid).put("peerId", peerId).put("stage", "offer_rejected_busy"))
+            call.reject("another file transfer is active for peer")
+            return
+        }
+
+        val entry = findEntryForRole(peerId, wantPublish = false)
+            ?: peerHandles[peerId]?.let { entries ->
+                synchronized(entries) { entries.firstOrNull() }
+            } ?: run {
             call.reject("Peer not found: $peerId"); return
         }
 
-        val inc = IncomingFile(gid, peerId, expectedSize, psk)
+        val inc = IncomingFile(gid, messageId, peerId, expectedSize, psk)
         incomingFiles[gid] = inc
 
         // ── 握手の計測 (2026-08-07 追加) ──────────────────────────────
@@ -861,7 +1336,7 @@ class WifiAwarePlugin : Plugin() {
                 .put("gid", gid).put("peerId", peerId).put("stage", "accept_no_sub_handle"))
         }
         val token = msgTokenCounter.getAndIncrement()
-        pendingMsgTokens[token] = PendingSend("fileaccept_$gid", peerId, acceptBytes, sendEntry, 1)
+        trackPendingSend(token, PendingSend("fileaccept_$gid", peerId, acceptBytes, sendEntry, 1))
         try {
             sendEntry.session.sendMessage(sendEntry.handle, token, acceptBytes)
             Log.i(TAG, "acceptFile: file_accept sent gid=$gid token=$token " +
@@ -869,6 +1344,7 @@ class WifiAwarePlugin : Plugin() {
             notifyListeners("fileProgress", JSObject()
                 .put("gid", gid).put("peerId", peerId).put("stage", "file_accept_sent"))
         } catch (e: Exception) {
+            takePendingSend(token)
             Log.e(TAG, "acceptFile: file_accept send threw gid=$gid: ${e.message}")
             notifyListeners("fileProgress", JSObject()
                 .put("gid", gid).put("peerId", peerId).put("stage", "file_accept_throw")
@@ -999,6 +1475,7 @@ class WifiAwarePlugin : Plugin() {
                 Log.w(TAG, "acceptFile: network unavailable gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "net_unavailable"))
+                sendFileAbort(peerId, gid, "network_unavailable")
                 val i = incomingFiles.remove(gid) ?: return
                 cleanupIncoming(i)
                 notifyListeners("fileError", JSObject()
@@ -1022,6 +1499,7 @@ class WifiAwarePlugin : Plugin() {
 
         val timeout = Runnable {
             val i = incomingFiles.remove(gid) ?: return@Runnable
+            sendFileAbort(peerId, gid, "receive_timeout")
             cleanupIncoming(i)
             notifyListeners("fileError", JSObject()
                 .put("peerId", peerId).put("gid", gid).put("error", "receive_timeout"))
@@ -1032,6 +1510,31 @@ class WifiAwarePlugin : Plugin() {
 
     /** 送信側: file_accept 受信 → Responder(サーバー側)を立てて送出 */
     private fun onFileAccept(gid: String, session: DiscoverySession, peerHandle: PeerHandle) {
+        preparedFiles[gid]?.let { prepared ->
+            if (prepared.accepted) {
+                Log.d(TAG, "onFileAccept: duplicate accept gid=$gid — ignoring")
+                return
+            }
+            prepared.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+            prepared.accepted = true
+            prepared.acceptedSession = session
+            prepared.acceptedHandle = peerHandle
+            val payloadTimeout = Runnable {
+                preparedFiles[gid]?.let { failPrepared(it, "payload not supplied after accept") }
+            }
+            prepared.timeoutTask = payloadTimeout
+            mainHandler.postDelayed(payloadTimeout, PAYLOAD_BRIDGE_TIMEOUT_MS)
+            Log.i(TAG, "prepareFile: accept received gid=$gid expected=${prepared.expectedSize}B")
+            notifyListeners("fileProgress", JSObject()
+                .put("gid", gid).put("peerId", prepared.peerId)
+                .put("stage", "file_accept_received_payload_deferred")
+                .put("detail", "expected=${prepared.expectedSize}B"))
+            prepared.prepareCall.setKeepAlive(false)
+            prepared.prepareCall.resolve(JSObject()
+                .put("status", "accepted").put("gid", gid)
+                .put("messageId", prepared.messageId))
+            return
+        }
         val out = outgoingFiles[gid] ?: run {
             Log.w(TAG, "onFileAccept: unknown gid=$gid — ignoring"); return
         }
@@ -1131,27 +1634,16 @@ class WifiAwarePlugin : Plugin() {
                 }
             }
             override fun onUnavailable() {
-                // ── 即座に諦めない (2026-08-13 修正) ──────────────────────
-                // NANのrequestNetworkは、相手(Initiator)がまだ要求を出して
-                // いない段階で onUnavailable を返すことがある。
-                // Responderは「相手が来るまで待つ」役なので、これは
-                // 恒久的な失敗ではない。
-                //
-                // 実測(2026-08-13 16:01:36):
-                //   [送信] file_ready_sent → 直後に onUnavailable
-                //   → failOutgoing → 2.3秒でロック解放 → Nostrへ
-                //   [受信] file_ready_received(16:01:37) → initiator_requested(16:01:41)
-                //   受信側はこの5秒後に要求を出しており、待っていれば繋がった。
-                // 同条件の61KBが成功しているのは、たまたま
-                // onUnavailableが飛ばなかっただけ。
-                //
-                // ここでは記録に留め、実際の打ち切りは
-                // ServerSocketのaccept待ち(ACCEPT_TIMEOUT_MS)と
-                // 握手タイムアウトに委ねる。
-                Log.w(TAG, "sendFile: network unavailable (responder) — 待機継続 gid=$gid")
+                // onUnavailable は「相手がまだ来ていない」という途中通知ではない。
+                // Android API上、この時点で対応NetworkRequestは既にrelease済み。
+                // 待ち続けても同じcallbackにonAvailableは来ないため即座に畳む。
+                Log.w(TAG, "sendFile: network unavailable (responder) — request released gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", out.peerId)
                     .put("stage", "responder_net_unavailable"))
+                if (outgoingFiles.containsKey(gid)) {
+                    failOutgoing(out, "responder network unavailable")
+                }
             }
         }
         out.netCb = cb
@@ -1176,14 +1668,15 @@ class WifiAwarePlugin : Plugin() {
         val readyEntry = findEntryForRole(out.peerId, wantPublish = false) ?: respEntry
         if (readyEntry != null) {
             val rToken = msgTokenCounter.getAndIncrement()
-            pendingMsgTokens[rToken] =
-                PendingSend("fileready_$gid", out.peerId, readyBytes, readyEntry, 1)
+            trackPendingSend(rToken,
+                PendingSend("fileready_$gid", out.peerId, readyBytes, readyEntry, 1))
             try {
                 readyEntry.session.sendMessage(readyEntry.handle, rToken, readyBytes)
                 Log.i(TAG, "onFileAccept: file_ready sent gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", out.peerId).put("stage", "file_ready_sent"))
             } catch (e: Exception) {
+                takePendingSend(rToken)
                 Log.e(TAG, "onFileAccept: file_ready send threw gid=$gid: ${e.message}")
                 failOutgoing(out, "file_ready send failed: ${e.message}")
                 return
@@ -1294,12 +1787,14 @@ class WifiAwarePlugin : Plugin() {
                 mainHandler.post {
                     cleanupOutgoing(out)
                     notifyListeners("fileSent", JSObject()
-                        .put("peerId", out.peerId).put("gid", gid).put("size", out.bytes.size))
-                    out.call.resolve(JSObject().put("status", "sent").put("size", out.bytes.size))
+                        .put("peerId", out.peerId).put("gid", gid)
+                        .put("messageId", out.messageId).put("size", out.bytes.size))
+                    out.call.setKeepAlive(false)
+                    out.call.resolve(JSObject().put("status", "sent").put("gid", gid)
+                        .put("messageId", out.messageId).put("size", out.bytes.size))
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "sendFile transfer error gid=$gid: ${e.message}")
-                outgoingFiles.remove(gid)
                 mainHandler.post { failOutgoing(out, e.message ?: "transfer failed") }
             }
         }
@@ -1344,14 +1839,19 @@ class WifiAwarePlugin : Plugin() {
             var sock: java.net.Socket? = null
             var lastErr: Exception? = null
             for (attempt in 1..CONNECT_MAX_ATTEMPTS) {
+                var attemptSocket: java.net.Socket? = null
                 try {
-                    val s0 = network.socketFactory.createSocket()
-                    s0.connect(java.net.InetSocketAddress(addr, port), CONNECT_ATTEMPT_TIMEOUT_MS)
-                    sock = s0
+                    val candidate = network.socketFactory.createSocket()
+                    attemptSocket = candidate
+                    candidate.connect(
+                        java.net.InetSocketAddress(addr, port), CONNECT_ATTEMPT_TIMEOUT_MS)
+                    sock = candidate
+                    attemptSocket = null // 所有権をsockへ移したのでcatch/finallyでは閉じない
                     Log.i(TAG, "receiveFileOverTcp: connected (attempt $attempt) gid=${inc.gid}")
                     stage("tcp_connected", "attempt=$attempt")
                     break
                 } catch (e: Exception) {
+                    try { attemptSocket?.close() } catch (_: Exception) {}
                     lastErr = e
                     Log.w(TAG, "receiveFileOverTcp: connect attempt $attempt/$CONNECT_MAX_ATTEMPTS " +
                         "failed gid=${inc.gid}: ${e.javaClass.simpleName}")
@@ -1405,6 +1905,7 @@ class WifiAwarePlugin : Plugin() {
                         notifyListeners("fileReceived", JSObject()
                             .put("peerId",   inc.peerId)
                             .put("gid",      inc.gid)
+                            .put("messageId", inc.messageId)
                             .put("fileName", fileName)
                             .put("mimeType", mimeType)
                             .put("size",     dataLen)
@@ -1451,10 +1952,13 @@ class WifiAwarePlugin : Plugin() {
     }
 
     private fun failOutgoing(o: OutgoingFile, reason: String) {
-        outgoingFiles.remove(o.gid)
+        // onUnavailable/onLost/ServerSocket.close() がほぼ同時に到来し得る。
+        // 最初の完了者だけが後始末と PluginCall.reject を担当する。
+        if (!outgoingFiles.remove(o.gid, o)) return
         cleanupOutgoing(o)
         notifyListeners("fileError", JSObject()
             .put("peerId", o.peerId).put("gid", o.gid).put("error", reason))
+        o.call.setKeepAlive(false)
         o.call.reject("sendFile failed: $reason")
     }
 
@@ -1501,6 +2005,31 @@ class WifiAwarePlugin : Plugin() {
 
             // ── ファイル転送ハンドシェイク(ネイティブ間プロトコル) ──
             // ハンドル登録の後に処理する(上のコメント参照)
+            if (type == "file_reject") {
+                val g = json.optString("g")
+                val reason = json.optString("reason", "rejected")
+                preparedFiles[g]?.let { p ->
+                    Log.w(TAG, "file_reject received for prepared gid=$g reason=$reason")
+                    notifyListeners("fileProgress", JSObject()
+                        .put("gid", g).put("peerId", p.peerId)
+                        .put("stage", "offer_rejected").put("detail", reason))
+                    failPrepared(p, "peer rejected file: $reason")
+                } ?: outgoingFiles[g]?.let { o ->
+                    Log.w(TAG, "file_reject received gid=$g reason=$reason")
+                    notifyListeners("fileProgress", JSObject()
+                        .put("gid", g).put("peerId", o.peerId)
+                        .put("stage", "offer_rejected").put("detail", reason))
+                    failOutgoing(o, "peer rejected file: $reason")
+                }
+                return
+            }
+            if (type == "file_abort") {
+                val g = json.optString("g")
+                val reason = json.optString("reason", "peer_aborted")
+                preparedFiles[g]?.let { failPrepared(it, "peer aborted: $reason") }
+                    ?: outgoingFiles[g]?.let { failOutgoing(it, "peer aborted: $reason") }
+                return
+            }
             if (type == "file_accept") {
                 val g = json.optString("g")
                 val sess = fromSession ?: publishSession ?: subscribeSession
@@ -1517,11 +2046,28 @@ class WifiAwarePlugin : Plugin() {
             val rawStr = String(raw, Charsets.UTF_8)
             when (type) {
                 "file_meta" -> {
+                    val offerGid = json.optString("g")
+                    val offerMessageId = json.optString("m")
+                        .takeIf { it.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) }
+                        ?: "awf_$offerGid"
+                    if (hasFileTransferForPeer(peerId)) {
+                        Log.w(TAG, "file_meta: peer busy — rejecting gid=$offerGid")
+                        sendFileReject(peerId, offerGid, "peer_busy")
+                        notifyListeners("fileProgress", JSObject()
+                            .put("gid", offerGid).put("peerId", peerId)
+                            .put("stage", "offer_rejected_busy_native"))
+                        return
+                    }
+                    notifyListeners("fileProgress", JSObject()
+                        .put("gid", offerGid).put("peerId", peerId)
+                        .put("stage", "meta_received")
+                        .put("detail", "size=${json.optInt("size")}"))
                     // JSに専用イベントで通知(チャンク経路と混ぜない)。
                     // JS側がacceptFile()を呼ぶとハンドシェイクが進む。
                     notifyListeners("fileOffer", JSObject()
                         .put("peerId",   peerId)
                         .put("gid",      json.optString("g"))
+                        .put("messageId", offerMessageId)
                         .put("fileName", json.optString("fileName"))
                         .put("mimeType", json.optString("mimeType"))
                         .put("size",     json.optInt("size")))
@@ -1576,19 +2122,57 @@ class WifiAwarePlugin : Plugin() {
     private fun releaseAllTransfers() {
         outgoingFiles.values.forEach { cleanupOutgoing(it) }
         outgoingFiles.clear()
+        preparedFiles.values.forEach {
+            it.timeoutTask?.let { task -> mainHandler.removeCallbacks(task) }
+            if (!it.accepted) {
+                it.prepareCall.setKeepAlive(false)
+                it.prepareCall.reject("prepareFile cancelled: session stopped")
+            }
+        }
+        preparedFiles.clear()
         incomingFiles.values.forEach { cleanupIncoming(it) }
         incomingFiles.clear()
+    }
+
+    /** JS/UIからの明示キャンセル。gidを知る呼び出し側がネイティブの
+     * NetworkCallbackとServerSocketまで確実に解放できるようにする。 */
+    @PluginMethod
+    fun cancelFile(call: PluginCall) {
+        val gid = call.getString("gid") ?: run { call.reject("gid required"); return }
+        val reason = call.getString("reason")?.take(80) ?: "cancelled"
+        outgoingFiles[gid]?.let {
+            failOutgoing(it, reason)
+            call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
+            return
+        }
+        preparedFiles[gid]?.let {
+            failPrepared(it, reason)
+            call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
+            return
+        }
+        incomingFiles.remove(gid)?.let {
+            cleanupIncoming(it)
+            notifyListeners("fileError", JSObject()
+                .put("peerId", it.peerId).put("gid", gid).put("error", reason))
+            call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
+            return
+        }
+        call.resolve(JSObject().put("status", "not_found").put("gid", gid))
     }
 
     // ── stopSession ──────────────────────────────────────────────────
     @PluginMethod
     fun stopSession(call: PluginCall) {
         releaseAllTransfers()
+        publishStarting.set(false)
+        subscribeStarting.set(false)
         publishSession?.close()
         subscribeSession?.close()
         publishSession = null
         subscribeSession = null
         peerHandles.clear()
+        pendingMsgTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
+        pendingMsgTimeouts.clear()
         pendingMsgTokens.clear()
         call.resolve(JSObject().put("status", "stopped"))
     }
@@ -1596,6 +2180,11 @@ class WifiAwarePlugin : Plugin() {
     // ── プラグイン破棄時 ──────────────────────────────────────────────
     override fun handleOnDestroy() {
         releaseAllTransfers()
+        publishStarting.set(false)
+        subscribeStarting.set(false)
+        pendingMsgTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
+        pendingMsgTimeouts.clear()
+        pendingMsgTokens.clear()
         publishSession?.close()
         subscribeSession?.close()
         awareSession?.close()

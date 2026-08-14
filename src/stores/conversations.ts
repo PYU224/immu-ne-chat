@@ -395,9 +395,9 @@ export const useConversationsStore = defineStore('conversations', () => {
    * pendingQueue の flush と合わせて使う
    */
   // 再送クールダウン（同じメッセージを1分以内に再送しない）
-  const RETRY_COOLDOWN_MS = 60 * 1000
+  const RETRY_COOLDOWN_MS = 2 * 60 * 1000
   // 1回のpeerFoundで再送する最大件数（GATT輻輳防止）
-  const RETRY_MAX_PER_PEER = 3
+  const RETRY_MAX_PER_PEER = 1
   // 多重実行防止フラグ（同一ピアへの並行実行をブロック）
   const retryInFlight = new Set<string>()
 
@@ -418,22 +418,36 @@ export const useConversationsStore = defineStore('conversations', () => {
     // 1回のpeerFoundで送る上限（GATT輻輳防止）
     const limited = toRetry.slice(0, RETRY_MAX_PER_PEER)
     debugLogger.info('APP', `retryAckWaiting: ${limited.length}/${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
-    for (const [msgId, entry] of limited) {
-      try {
+    try {
+      for (const [msgId, entry] of limited) {
+        try {
+        // 成否にかかわらず試行時刻を先に保存する。失敗時にsentAtが古いままだと、
+        // peerFoundのたびに同じ画像を即再投入して新規メッセージを塞いでしまう。
+        ackWaitingMap.value.set(msgId, { ...entry, sentAt: Date.now() })
+        await _saveAckWaiting()
         // 2026-07-18: 統一送信経路(transportSend)に一本化。
         // 以前はbleMessaging直呼びでBLEアドレス未登録だと即break、
         // WiFi Aware経路も使われなかった。
-        const via = await transportSend(targetPubkey, entry.content, msgId, { allowNostr: false })
+        const via = await transportSend(targetPubkey, entry.content, msgId, {
+          allowNostr: true,
+          preferNostr: true,
+          nostrOnlyOnPreferredFailure:
+            entry.content.startsWith('__IMG__') || entry.content.startsWith('__FILE__'),
+        })
         if (via) {
           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
-          ackWaitingMap.value.set(msgId, { ...entry, sentAt: now })
         }
         // 書き込みキューが詰まらないよう500msインターバル
         await new Promise(r => setTimeout(r, 500))
-      } catch { break }
+        } catch (e) {
+          debugLogger.warn('APP', `ACK-retry failed: ${msgId.slice(0,16)} ${e}`)
+          break
+        }
+      }
+    } finally {
+      retryInFlight.delete(targetPubkey)
+      await _saveAckWaiting()
     }
-    retryInFlight.delete(targetPubkey)
-    await _saveAckWaiting()
   }
 
 
