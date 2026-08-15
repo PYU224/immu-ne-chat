@@ -9,13 +9,13 @@ import {
   ensureDb, dbLoadConversations, dbSaveConversations,
   dbLoadMessages, dbSaveMessages, dbAppendMessage, dbWipeAll,
 } from './db'
-import type { Account, Message, Contact, Conversation, AppSettings } from '@/types'
+import type { Account, Message, Conversation, AppSettings } from '@/types'
 
 // キー定数
 const KEYS = {
   ACCOUNT: 'account',
   SETTINGS: 'settings',
-  CONTACTS: 'contacts',
+  // CONTACTS: 'contacts' — 2026-08-15に到達不能なstores/contacts.tsごと削除
   CONVERSATIONS: 'conversations',
   MESSAGES_PREFIX: 'messages:',
 } as const
@@ -173,15 +173,17 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
 
 // ============================================================
 // コンタクト
+//
+// 2026-08-15: loadContacts/saveContacts を削除。
+// 唯一の呼び出し元だった stores/contacts.ts (relation: friend/following/
+// blocked 方式) はどこからもimportされておらず到達不能だった。
+// 実際に使われているのは stores/conversations.ts の followTimestamps 方式で、
+// そちらは Preferences の 'immunechat_contacts' キーを直接読み書きする。
+// 保存キーが別(こちらは 'contacts')なのでデータ衝突は起きていなかったが、
+// 「コンタクトの持ち方が2系統ある」状態自体が読み手を誤らせるため整理した。
+// 既存端末の 'contacts' キーに残る旧データは参照されないまま残置される
+// (削除すると、万一この版を巻き戻したときに復元できなくなるため)。
 // ============================================================
-
-export async function loadContacts(): Promise<Contact[]> {
-  return (await getJson<Contact[]>(KEYS.CONTACTS)) ?? []
-}
-
-export async function saveContacts(contacts: Contact[]): Promise<void> {
-  return setJson(KEYS.CONTACTS, contacts)
-}
 
 // ============================================================
 // 会話一覧

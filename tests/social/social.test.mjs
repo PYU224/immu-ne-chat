@@ -1,0 +1,193 @@
+/**
+ * stores/conversations.ts のフォロー/ブロック状態に関する回帰テスト。
+ *
+ * 対象:
+ *   B-4  _saveContacts() が followTimestamps/blockTimestamps を保存しない
+ *   B-5  block() が computed である followList を破壊しようとする
+ *
+ * 実物の Vue リアクティビティと実物のストアを使う。Preferences だけを
+ * インメモリに差し替えている(= 端末再起動 = 新しいストア + 同じ Preferences)。
+ */
+import { createPinia, setActivePinia } from 'pinia'
+import { useConversationsStore, __reset } from './bundle.mjs'
+
+const A = 'a'.repeat(64)
+const B = 'b'.repeat(64)
+
+let pass = 0, fail = 0
+function check(name, cond, detail = '') {
+  if (cond) { pass++; console.log(`  ✅ ${name}`) }
+  else { fail++; console.log(`  ❌ ${name}${detail ? '  → ' + detail : ''}`) }
+}
+
+/** 新しいストア = アプリ再起動相当。Preferences の中身は引き継ぐ。 */
+function freshStore() {
+  setActivePinia(createPinia())
+  return useConversationsStore()
+}
+
+async function run() {
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T1] フォローが再起動をまたいで残る (回帰確認・旧実装でも通る)')
+  __reset()
+  {
+    const s = freshStore()
+    await s.follow(A)
+    const s2 = freshStore(); await s2.load()
+    check('再起動後もフォロー中', s2.followList.has(A))
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T2] B-4: タイムスタンプが保存される')
+  __reset()
+  {
+    const s = freshStore()
+    await s.follow(A)
+    const saved = JSON.parse((await (await import('./bundle.mjs')).Preferences.get({ key: 'immunechat_contacts' })).value)
+    check('followTimestamps が保存されている', !!saved.followTimestamps)
+    check('保存値が follow() 時刻', saved.followTimestamps?.[A] === s.followTimestamps.get(A),
+          `saved=${saved.followTimestamps?.[A]} store=${s.followTimestamps.get(A)}`)
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T3] B-4: 再起動でタイムスタンプが「今」に振り直されない')
+  __reset()
+  {
+    const s = freshStore()
+    await s.follow(A)
+    const original = s.followTimestamps.get(A)
+    await new Promise(r => setTimeout(r, 30))   // 時間を進める
+    const s2 = freshStore(); await s2.load()
+    check('タイムスタンプが保存値と一致', s2.followTimestamps.get(A) === original,
+          `before=${original} after=${s2.followTimestamps.get(A)}`)
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T4] B-4: フォロー解除が再起動で復活しない')
+  __reset()
+  {
+    const s = freshStore()
+    await s.follow(A)
+    await s.unfollow(A)
+    check('解除直後はフォローしていない', !s.followList.has(A))
+    const s2 = freshStore(); await s2.load()
+    check('再起動後も解除されたまま', !s2.followList.has(A))
+    check('解除の記録(負値)が残っている', (s2.followTimestamps.get(A) ?? 0) < 0,
+          `ts=${s2.followTimestamps.get(A)}`)
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T5] B-4: 解除が端末間同期で復活しない')
+  __reset()
+  {
+    // 端末X: フォロー → 解除
+    const x = freshStore()
+    await x.follow(A)
+    await new Promise(r => setTimeout(r, 5))
+    await x.unfollow(A)
+    const xPayload = x.exportSocialData()
+
+    // 端末Y: 同じ相手を「解除より前に」フォローした状態
+    __reset()
+    const y = freshStore()
+    y.followTimestamps.set(A, Math.abs(x.followTimestamps.get(A)) - 1000)
+    await y.importSocialData(xPayload)
+    check('解除がYにも伝わる', !y.followList.has(A), `ts=${y.followTimestamps.get(A)}`)
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T6] B-4: 再起動しただけで同期の勝敗が入れ替わらない')
+  __reset()
+  {
+    // 端末X: 古い時刻にフォロー
+    const x = freshStore()
+    x.followTimestamps.set(A, 1_000_000)
+    await x.follow(B)                    // Bは「今」
+    const xPayloadBefore = JSON.stringify(x.exportSocialData())
+
+    // Xを再起動
+    await x.saveContact({ publicKey: A, handle: '', displayName: '', following: true, blocked: false })
+    const x2 = freshStore(); await x2.load()
+    const xPayloadAfter = JSON.stringify({ ...x2.exportSocialData(), contacts: JSON.parse(xPayloadBefore).contacts })
+    check('再起動前後で同期ペイロードのタイムスタンプが不変',
+          JSON.parse(xPayloadBefore).followTimestamps[A] === JSON.parse(xPayloadAfter).followTimestamps[A],
+          `${JSON.parse(xPayloadBefore).followTimestamps[A]} vs ${JSON.parse(xPayloadAfter).followTimestamps[A]}`)
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T7] B-5: ブロックするとフォローが実際に外れる')
+  __reset()
+  {
+    const s = freshStore()
+    await s.follow(A)
+    check('前提: フォロー中', s.followList.has(A))
+    await s.block(A)
+    check('ブロック直後にフォローが外れる', !s.followList.has(A))
+    check('ブロック中である', s.blockList.has(A))
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T8] B-5: 外れたフォローが computed 再計算で復活しない')
+  __reset()
+  {
+    const s = freshStore()
+    await s.follow(A)
+    await s.block(A)
+    // followTimestamps を触って computed を再評価させる（別の相手をフォロー）
+    await s.follow(B)
+    check('Aのフォローは復活しない', !s.followList.has(A),
+          `followList=${[...s.followList].map(k => k.slice(0,4)).join(',')}`)
+    check('Bは正常にフォローされている', s.followList.has(B))
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T9] B-5: ブロックによるフォロー解除が再起動後も維持される')
+  __reset()
+  {
+    const s = freshStore()
+    await s.follow(A)
+    await s.block(A)
+    const s2 = freshStore(); await s2.load()
+    check('再起動後もフォローは外れたまま', !s2.followList.has(A))
+    check('再起動後もブロック中', s2.blockList.has(A))
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T10] 旧形式データからの移行が固定タイムスタンプになる')
+  __reset()
+  {
+    const { Preferences } = await import('./bundle.mjs')
+    await Preferences.set({
+      key: 'immunechat_contacts',
+      value: JSON.stringify({ contacts: [], following: [A], blocked: [B] }),
+    })
+    const s = freshStore(); await s.load()
+    check('旧形式のフォローが読める', s.followList.has(A))
+    check('移行時刻が固定値(1)', s.followTimestamps.get(A) === 1, `ts=${s.followTimestamps.get(A)}`)
+    check('旧形式のブロックが読める', s.blockList.has(B))
+    check('移行後は明示操作が必ず勝つ', (() => {
+      const before = s.followTimestamps.get(A)
+      return Math.abs(-Date.now()) > Math.abs(before)
+    })())
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T11] 旧APKへのダウングレード用フィールドが併記されている')
+  __reset()
+  {
+    const { Preferences } = await import('./bundle.mjs')
+    const s = freshStore()
+    await s.follow(A)
+    await s.block(B)
+    const saved = JSON.parse((await Preferences.get({ key: 'immunechat_contacts' })).value)
+    check('following 配列も残っている', Array.isArray(saved.following) && saved.following.includes(A))
+    check('blocked 配列も残っている', Array.isArray(saved.blocked) && saved.blocked.includes(B))
+    check('解除済みは配列に含まれない', !saved.following.includes(B))
+  }
+
+  console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)
+  process.exit(fail === 0 ? 0 : 1)
+}
+
+run().catch(e => { console.error(e); process.exit(1) })

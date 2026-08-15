@@ -33,6 +33,21 @@ let _pendingRetentionMs = PENDING_TTL_MS
 const ACK_WAITING_KEY = 'immunechat_ack_waiting'
 const ACK_TTL_MS = 3 * 60 * 60 * 1000  // 3時間（BLE配達確認待ち）
 
+/**
+ * 旧形式(`following`/`blocked` の配列)からタイムスタンプ形式へ移行するときに
+ * 使う固定時刻。
+ *
+ * ここを `Date.now()` にしてはいけない。移行は各端末で別々の時刻に走るため、
+ * 「同じ相手を同じようにフォローしている2台」が違うタイムスタンプを持つ
+ * ことになり、importSocialData() のLWW(絶対値が大きい方が勝つ)で
+ * **後に起動した端末が常に勝つ**。同期のたびに勝者が入れ替わる。
+ *
+ * 全端末が同じ固定値を入れれば移行直後は完全に同点になり、以降の実際の
+ * 操作(follow/unfollow)だけが差を作る。値が小さいのは「移行データより
+ * 明示的な操作を常に優先する」ため。
+ */
+const LEGACY_SOCIAL_TS = 1
+
 export const useConversationsStore = defineStore('conversations', () => {
   const conversations = ref<Map<string, Conversation>>(new Map())
   // 未送信メッセージキュー（オフライン時保留、BLE/Nostr接続時自動送信）
@@ -74,13 +89,13 @@ export const useConversationsStore = defineStore('conversations', () => {
       if (data.followTimestamps) {
         Object.entries(data.followTimestamps).forEach(([k, ts]) => followTimestamps.value.set(k, ts as number))
       } else {
-        // 旧形式からの移行: 現在時刻をタイムスタンプとして設定
-        data.following?.forEach((k: string) => followTimestamps.value.set(k, Date.now()))
+        // 旧形式からの移行 — 時刻は LEGACY_SOCIAL_TS 固定(理由は定数の定義箇所)
+        data.following?.forEach((k: string) => followTimestamps.value.set(k, LEGACY_SOCIAL_TS))
       }
       if (data.blockTimestamps) {
         Object.entries(data.blockTimestamps).forEach(([k, ts]) => blockTimestamps.value.set(k, ts as number))
       } else {
-        data.blocked?.forEach((k: string) => blockTimestamps.value.set(k, Date.now()))
+        data.blocked?.forEach((k: string) => blockTimestamps.value.set(k, LEGACY_SOCIAL_TS))
       }
     }
 
@@ -687,9 +702,16 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   async function block(publicKey: string) {
     blockTimestamps.value.set(publicKey, Date.now())
-    // ブロック時はフォローも強制解除
+    // ── ブロック時はフォローも強制解除 ────────────────────────────
+    // 旧実装は `followList.value.delete(publicKey)` としていたが、
+    // followList は computed(() => new Set(...)) の**派生ビュー**である。
+    // 削除できるのはVueがキャッシュしている一時的なSetだけで、正本の
+    // followTimestamps は変わらない。そのため followTimestamps が次に
+    // 変化した瞬間に computed が再計算され、**フォローが復活していた**。
+    // (エラーも警告も出ないため気づきにくい)
+    // 正本に、unfollowと同じ「負値=解除済み」を書き込む。
     if (followList.value.has(publicKey)) {
-      followList.value.delete(publicKey)
+      followTimestamps.value.set(publicKey, -Date.now())
       debugLogger.info('APP', `block() also unfollowed: ${publicKey.slice(0,16)}`)
     }
     const profile = contacts.value.get(publicKey)
@@ -803,11 +825,44 @@ export const useConversationsStore = defineStore('conversations', () => {
     await storageSaveMessages(conversationId, msgs)
   }
 
+  /**
+   * 連絡先とフォロー/ブロック状態を保存する。
+   *
+   * ── followTimestamps/blockTimestamps を保存する (2026-08-15) ─────────
+   * 【これまで何が起きていたか】
+   * 旧実装は派生ビューである `followList`/`blockList`(正値のみのSet)を
+   * `following`/`blocked` 配列として書き出すだけで、**正本である
+   * followTimestamps/blockTimestamps を一切保存していなかった**。
+   * load() は data.followTimestamps を先に見るが、それが保存されて
+   * いないので必ず旧形式フォールバックへ落ち、全フォローに Date.now() を
+   * 振り直していた。結果として:
+   *
+   *   1. 起動のたびに全フォローのタイムスタンプが「今」にリセットされる
+   *   2. importSocialData() のLWW(絶対値の大きい方が勝つ)で
+   *      **後から起動した端末が常に勝つ** → 端末間同期が破壊的になる
+   *   3. 解除は負値で表現されるが、followList(正値のみ)から書き出すため
+   *      **負値が保存されない** → フォロー解除・ブロック解除が
+   *      再起動や同期で復活する
+   *
+   * 正本(タイムスタンプMap)をそのまま保存すればいずれも解消する。
+   *
+   * `following`/`blocked` 配列も併記しているのは、この版より古いAPKへ
+   * ダウングレードした場合に旧形式フォールバックで読めるようにするため。
+   * 読む側(load)は followTimestamps があればそちらを優先するので、
+   * 併記しても新形式の情報が失われることはない。
+   */
   async function _saveContacts() {
+    const followTs: Record<string, number> = {}
+    followTimestamps.value.forEach((ts, k) => { followTs[k] = ts })
+    const blockTs: Record<string, number> = {}
+    blockTimestamps.value.forEach((ts, k) => { blockTs[k] = ts })
     await Preferences.set({
       key: CONTACTS_KEY,
       value: JSON.stringify({
         contacts: Array.from(contacts.value.values()),
+        followTimestamps: followTs,
+        blockTimestamps: blockTs,
+        // 旧APKへのダウングレード用(読み込み時はタイムスタンプを優先)
         following: Array.from(followList.value),
         blocked: Array.from(blockList.value),
       }),

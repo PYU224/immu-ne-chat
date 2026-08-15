@@ -63,12 +63,32 @@ class BleMeshService(private val context: Context) {
      */
     /** BlePayload(Base64 JSON)のtが'msg'(実際のチャットメッセージ)かを判定。
      * パース不能な場合はfalse(=通知しない)。 */
+    /**
+    * BlePayload の t が 'msg'(実際のチャットメッセージ)かを判定する。
+    * パース不能な場合は false(=通知しない)。
+    *
+    * ── payload形式の変更に対応 (2026-08-15) ──────────────────────────
+    * 旧: MeshMessage.payload = Base64(BlePayloadのJSON)
+    * 新: MeshMessage.payload = BlePayloadのJSON そのもの
+    *
+    * 二重base64は1パケットあたり約67B(日本語11文字分)の純粋な無駄で、
+    * BLEの509B制限下では致命的だった(実測: 日本語10文字でチャンク経路に落ち、
+    * チャンク経路は一度も成功していない)。
+    *
+    * base64のアルファベットに '{' は含まれないので、先頭1文字で確実に判別できる。
+    * 旧形式の受理を残すのは、片側だけ更新された端末からの受信を黙って
+    * 落とさないため。
+    */
     private fun isChatMessagePayload(msg: MeshMessage): Boolean {
         return try {
-            val json = String(
-                android.util.Base64.decode(msg.payload, android.util.Base64.NO_WRAP),
-                Charsets.UTF_8
-            )
+            val json = if (msg.payload.startsWith("{")) {
+                msg.payload
+            } else {
+                String(
+                    android.util.Base64.decode(msg.payload, android.util.Base64.NO_WRAP),
+                    Charsets.UTF_8
+                )
+            }
             org.json.JSONObject(json).optString("t") == "msg"
         } catch (e: Exception) { false }
     }
@@ -482,13 +502,20 @@ class BleMeshService(private val context: Context) {
         override fun onCharacteristicWrite(
             gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
         ) {
-            // WRITE_TYPE_DEFAULTでは、ここで初めて相手側ATTスタックからの
-            // 応答結果が分かる(ローカルのwriteCharacteristic()の戻り値は
-            // 「送信キューに受理されたか」でしかなく、相手に届いたかは別)。
+            // WRITE_TYPE_DEFAULT では、ここで初めて相手側ATTスタックからの
+            // 応答結果が分かる。writeCharacteristic() の戻り値は
+            // 「ローカルの送信キューに受理されたか」でしかない。
+            //
+            // 2026-08-15: JS へ通知するようにした。実機ログ(2026-08-14)で
+            // Xiaomi が3回「BLE connect request sent」を成功と記録したのに
+            // Pixel 側に受信ログが一切無い、という状況の切り分けに必要。
+            // enqueue は成功しているので、差分はここにしか現れない。
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 Log.d(TAG, "onCharacteristicWrite: ACKed by ${gatt.device.address}")
+                onBleDebug?.invoke("writeAcked", "addr=${gatt.device.address}")
             } else {
                 Log.w(TAG, "onCharacteristicWrite: FAILED status=$status device=${gatt.device.address}")
+                onBleDebug?.invoke("writeNotAcked", "addr=${gatt.device.address} status=$status")
             }
         }
 
@@ -958,32 +985,65 @@ class BleMeshService(private val context: Context) {
         }
     }
 
+    /** writeCharacteristic() の返却コードを人間が読める名前にする。
+     *  数値のままだとログを見ても何も分からない。 */
+    private fun writeStatusName(code: Int): String = when (code) {
+        BluetoothStatusCodes.SUCCESS -> "SUCCESS"
+        BluetoothStatusCodes.ERROR_BLUETOOTH_NOT_ENABLED -> "BT_NOT_ENABLED"
+        BluetoothStatusCodes.ERROR_BLUETOOTH_NOT_ALLOWED -> "BT_NOT_ALLOWED"
+        BluetoothStatusCodes.ERROR_DEVICE_NOT_BONDED -> "NOT_BONDED"
+        BluetoothStatusCodes.ERROR_GATT_WRITE_NOT_ALLOWED -> "WRITE_NOT_ALLOWED"
+        BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY -> "WRITE_BUSY"
+        BluetoothStatusCodes.ERROR_PROFILE_SERVICE_NOT_BOUND -> "SERVICE_NOT_BOUND"
+        BluetoothStatusCodes.ERROR_UNKNOWN -> "UNKNOWN"
+        else -> "code=$code"
+    }
+
     /** 生バイト列を1パケットとして送信（509バイト上限） */
     private fun writeRawToGatt(gatt: BluetoothGatt, data: ByteArray): Boolean {
-        val service = gatt.getService(BleUuids.SERVICE) ?: return false
-        val char = service.getCharacteristic(BleUuids.CHAR_MESSAGE) ?: return false
-        if (data.size > 509) {
-            Log.e(TAG, "writeRawToGatt: data too large (${data.size} bytes), bug?")
+        val addr = gatt.device.address
+        val service = gatt.getService(BleUuids.SERVICE) ?: run {
+            // 2026-08-15: 従来はここで黙って false を返しており、
+            // 「サービスが見つからない」のか「書き込みが拒否された」のかが
+            // 区別できなかった。実機ログの死点特定に必要。
+            onBleDebug?.invoke("writeFail", "addr=$addr reason=service_missing")
             return false
         }
-        // ★ 修正: WRITE_TYPE_NO_RESPONSEはローカルのBLEスタックが送信キューに
-        // 受理しただけで相手への到達を確認しない。端末・状況次第でキューが
-        // 詰まると相手に届かないまま黙って成功扱いになることがあるため、
-        // ATTレベルで相手からの応答を要求するWRITE_TYPE_DEFAULTに変更する。
+        val char = service.getCharacteristic(BleUuids.CHAR_MESSAGE) ?: run {
+            onBleDebug?.invoke("writeFail", "addr=$addr reason=char_missing")
+            return false
+        }
+        if (data.size > 509) {
+            Log.e(TAG, "writeRawToGatt: data too large (${data.size} bytes), bug?")
+            onBleDebug?.invoke("writeFail", "addr=$addr reason=too_large size=${data.size}")
+            return false
+        }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeCharacteristic(char, data,
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
-                        BluetoothStatusCodes.SUCCESS
+                val rc = gatt.writeCharacteristic(char, data,
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                if (rc != BluetoothStatusCodes.SUCCESS) {
+                    onBleDebug?.invoke("writeFail",
+                        "addr=$addr reason=${writeStatusName(rc)} size=${data.size}")
+                    false
+                } else {
+                    onBleDebug?.invoke("writeEnqueued", "addr=$addr size=${data.size}")
+                    true
+                }
             } else {
                 @Suppress("DEPRECATION")
                 char.value = data
                 char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 @Suppress("DEPRECATION")
-                gatt.writeCharacteristic(char)
+                val ok = gatt.writeCharacteristic(char)
+                onBleDebug?.invoke(
+                    if (ok) "writeEnqueued" else "writeFail",
+                    "addr=$addr legacyApi=true size=${data.size}")
+                ok
             }
         } catch (e: IllegalArgumentException) {
             Log.e(TAG, "writeRawToGatt: IllegalArgumentException: ${e.message}")
+            onBleDebug?.invoke("writeFail", "addr=$addr reason=illegal_arg ${e.message}")
             false
         }
     }
