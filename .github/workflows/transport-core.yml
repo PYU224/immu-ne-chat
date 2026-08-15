@@ -41,7 +41,8 @@ jobs:
 
       - name: Build debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --stacktrace
+        # Repository内のgradlewに実行bitが無い環境でも同じようにビルドする。
+        run: bash ./gradlew assembleDebug --stacktrace
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
