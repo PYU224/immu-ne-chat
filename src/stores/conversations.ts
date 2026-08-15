@@ -50,8 +50,9 @@ const LEGACY_SOCIAL_TS = 1
 
 export const useConversationsStore = defineStore('conversations', () => {
   const conversations = ref<Map<string, Conversation>>(new Map())
-  // 未送信メッセージキュー（オフライン時保留、BLE/Nostr接続時自動送信）
-  // BLE配達確認待ちマップ（msgId → {peerPublicKey, content, attachments, sentAt, expiresAt}）
+  // 配送Outbox（msgId → 送信内容・最終試行時刻・期限）。
+  // 旧pendingQueueとACK待ちを別々に持つと同じmidが二重送信されるため、
+  // ACK_WAITING_KEYを唯一の正本として扱う。
   const ackWaitingMap = ref<Map<string, {
     peerPublicKey: string; content: string; attachments: any[];
     sentAt: number; expiresAt: number;
@@ -120,15 +121,31 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (invalidIds.length > 0) await _saveConversations()
 
     debugLogger.info('APP', `load() followList restored`, `count=${followList.value.size} keys=[${Array.from(followList.value).map((k: string)=>k.slice(0,8)).join(',')}]`)
-    // 保留キューを復元
+    // 配送Outboxを復元
     await _loadAckWaiting()
+    // 旧pendingQueueを一度だけOutboxへ移行する。以後は二重キューを作らない。
     const { value: queueValue } = await Preferences.get({ key: PENDING_QUEUE_KEY })
     if (queueValue) {
       const now = Date.now()
-      const allQueued = JSON.parse(queueValue)
-      // 有効期限切れを除外して復元
-      pendingQueue.value = allQueued.filter((m: any) => m.expiresAt > now)
-      debugLogger.info('APP', `pendingQueue restored: ${pendingQueue.value.length} msgs`)
+      const allQueued = JSON.parse(queueValue) as Array<any>
+      let migrated = 0
+      for (const item of allQueued) {
+        if (!item?.id || !item?.peerPublicKey || item.expiresAt <= now) continue
+        if (!ackWaitingMap.value.has(item.id)) {
+          ackWaitingMap.value.set(item.id, {
+            peerPublicKey: item.peerPublicKey,
+            content: item.content ?? '',
+            attachments: item.attachments ?? [],
+            sentAt: item.createdAt ?? 0,
+            expiresAt: item.expiresAt,
+          })
+          migrated++
+        }
+      }
+      pendingQueue.value = []
+      await _saveAckWaiting()
+      await Preferences.remove({ key: PENDING_QUEUE_KEY })
+      debugLogger.info('APP', `legacy pendingQueue migrated to outbox: ${migrated} msgs`)
     }
     // 各会話のメッセージを復元(SQLite)
     for (const conv of conversations.value.values()) {
@@ -406,10 +423,10 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   /**
-   * ACK待ちメッセージを再送（peerFound時に呼ぶ）
-   * pendingQueue の flush と合わせて使う
+   * Outboxメッセージを再送（peerFound時に呼ぶ）。
+   * 同じmidの再送所有者はこの関数だけにする。
    */
-  // 再送クールダウン（同じメッセージを1分以内に再送しない）
+  // 再送クールダウン（同じメッセージを2分以内に再送しない）
   const RETRY_COOLDOWN_MS = 2 * 60 * 1000
   // 1回のpeerFoundで再送する最大件数（GATT輻輳防止）
   const RETRY_MAX_PER_PEER = 1
@@ -422,7 +439,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       .filter(([, v]) => {
         if (v.peerPublicKey !== targetPubkey) return false
         if (v.expiresAt <= now) return false
-        // クールダウン: 最後の送信から5分未満は再送しない
+        // クールダウン: 最後の送信から2分未満は再送しない
         if (now - v.sentAt < RETRY_COOLDOWN_MS) return false
         return true
       })
@@ -451,6 +468,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         })
         if (via) {
           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
+          await markSent(msgId, targetPubkey)
         }
         // 書き込みキューが詰まらないよう500msインターバル
         await new Promise(r => setTimeout(r, 500))
@@ -575,10 +593,6 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (!msg || (msg.status !== 'sending' && msg.status !== 'pending')) return
     msg.status = 'sent'
     await _saveMessages(conv.id, msgs)
-    if (pendingQueue.value.some(m => m.id === messageId)) {
-      pendingQueue.value = pendingQueue.value.filter(m => m.id !== messageId)
-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
-    }
   }
 
   async function markSendFailed(messageId: string, peerPublicKey: string) {
@@ -591,6 +605,8 @@ export const useConversationsStore = defineStore('conversations', () => {
       // 「なし（保留しない)」設定: 保留せず失敗のまま
       msg.status = 'failed' as any
       await _saveMessages(conv.id, msgs)
+      ackWaitingMap.value.delete(messageId)
+      await _saveAckWaiting()
       debugLogger.warn('APP', `markSendFailed: retention=0, giving up on ${messageId.slice(0,16)}`)
       return
     }
@@ -599,56 +615,26 @@ export const useConversationsStore = defineStore('conversations', () => {
     await _saveMessages(conv.id, msgs)
 
     const now = Date.now()
-    if (!pendingQueue.value.some(m => m.id === messageId)) {
-      pendingQueue.value = [...pendingQueue.value, {
-        id: messageId,
-        peerPublicKey,
-        content: msg.content,
-        attachments: msg.attachments ?? [],
-        createdAt: now,
-        expiresAt: now + _pendingRetentionMs,
-      }]
-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
-    }
-    debugLogger.warn('APP', `markSendFailed: queued ${messageId.slice(0,16)} for retry`, `retentionMs=${_pendingRetentionMs}`)
+    const existing = ackWaitingMap.value.get(messageId)
+    ackWaitingMap.value.set(messageId, {
+      peerPublicKey,
+      content: existing?.content ?? msg.content,
+      attachments: existing?.attachments ?? msg.attachments ?? [],
+      sentAt: existing?.sentAt ?? now,
+      expiresAt: Math.max(existing?.expiresAt ?? 0, now + _pendingRetentionMs),
+    })
+    await _saveAckWaiting()
+    debugLogger.warn('APP', `markSendFailed: kept ${messageId.slice(0,16)} in outbox`, `retentionMs=${_pendingRetentionMs}`)
   }
 
-  const flushInFlight = new Set<string>()
-
+  /** 旧API互換。配送正本はACK_WAITING_KEYだけなので同じ再送関数へ委譲する。 */
   async function flushPendingQueue(targetPubkey?: string) {
-    const now = Date.now()
-    const toSend = pendingQueue.value.filter(m =>
-      m.expiresAt > now && (!targetPubkey || m.peerPublicKey === targetPubkey)
-    )
-    if (toSend.length === 0) return
-    // 多重実行防止(以前はpeerDiscoveredとpeerFoundの両方から呼ばれ全件が二重送信されていた)
-    const flightKey = targetPubkey ?? '__all__'
-    if (flushInFlight.has(flightKey)) return
-    flushInFlight.add(flightKey)
-    try {
-    debugLogger.info('APP', `flushPendingQueue: ${toSend.length} msgs`, targetPubkey?.slice(0,16) ?? 'all')
-    const sentIds: string[] = []
-    for (const item of toSend) {
-      // 2026-07-18: 統一送信経路に一本化。
-      // 以前は生のWifiAware.sendMessageを直接呼んでおり「暗号化なし・
-      // チャンク分割なし」= 255B超で即死 or 平文送信になっていた。
-      const via = await transportSend(item.peerPublicKey, item.content, item.id)
-      const ok = via !== null
-      if (ok) debugLogger.success('APP', `pending → ${via} OK: ${item.id.slice(0,16)}`)
-      if (ok) {
-        sentIds.push(item.id)
-        const conv = getOrCreateConversation(item.peerPublicKey)
-        const msgs = messages.value.get(conv.id) ?? []
-        const m = msgs.find(x => x.id === item.id)
-        if (m) { m.status = 'sent'; await _saveMessages(conv.id, msgs) }
-        debugLogger.success('APP', `pending msg sent to ${item.peerPublicKey.slice(0,16)}`)
-      }
+    if (targetPubkey) {
+      await retryAckWaiting(targetPubkey)
+      return
     }
-    pendingQueue.value = pendingQueue.value.filter(m => !sentIds.includes(m.id))
-    await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
-    } finally {
-      flushInFlight.delete(flightKey)
-    }
+    const peers = new Set([...ackWaitingMap.value.values()].map(v => v.peerPublicKey))
+    for (const peer of peers) await retryAckWaiting(peer)
   }
 
   // ---------- メッセージ取り消し ----------

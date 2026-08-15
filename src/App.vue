@@ -62,7 +62,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware } from '@/plugins/WifiAware'
-import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered } from '@/composables/useTransport'
+import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
 
@@ -91,7 +91,8 @@ async function acceptRequest() {
     const req = incomingRequest.value
     if (req.transport === 'ble' && req.fromDeviceAddress) {
       // BLE経由で承認を返す
-      await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
+      const sent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
+      if (!sent) throw new Error('BLE接続承認を相手へ送信できませんでした')
       // BLEアドレスをpeerCapabilitiesに登録（承認後すぐに送信できるようにする）
       updatePeerBle(req.fromPubkey, req.fromDeviceAddress)
       debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
@@ -139,6 +140,10 @@ async function rejectRequest() {
 
 // ── 接続リクエスト受信ハンドラ（共通） ──
 function handleIncomingRequest(req: IncomingRequestState) {
+  if ((conversationsStore.blockList as Set<string>).has(req.fromPubkey)) {
+    debugLogger.info('APP', `connect request from blocked peer discarded: ${req.fromPubkey.slice(0,16)}`)
+    return
+  }
   if (settingsStore.settings.connectionNotificationsEnabled === false) return
   incomingRequest.value = req
   showConnectDialog.value = true
@@ -147,6 +152,10 @@ function handleIncomingRequest(req: IncomingRequestState) {
 
 // ── 接続応答受信ハンドラ（共通） ──
 async function handleConnectResponse(fromPubkey: string, accepted: boolean) {
+  if ((conversationsStore.blockList as Set<string>).has(fromPubkey)) {
+    debugLogger.info('APP', `connect response from blocked peer discarded: ${fromPubkey.slice(0,16)}`)
+    return
+  }
   const contact = conversationsStore.contacts.get(fromPubkey)
   const name = contact?.displayName ?? fromPubkey.slice(0, 12)
   ;(await toastController.create({
@@ -231,6 +240,12 @@ function resolvePeerProfile(peerId: string): Promise<void> {
 
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
   if (!peer.pubkey) return
+  // ブロックはプロフィールの作成・更新、Capability登録、Outbox再送より先に判定する。
+  // ここを後段に置くと、ブロック済み端末を発見しただけで仮連絡先が復活し得る。
+  if ((conversationsStore.blockList as Set<string>).has(peer.pubkey)) {
+    debugLogger.debug('APP', `blocked peer discovery ignored: ${peer.pubkey.slice(0,16)}`)
+    return
+  }
   // プロフィール保存はACK再送のデバウンスより前に行う。NAN SSIから得た名前を
   // BLEの直前イベントに遮られて捨てないため。
   if (peer.displayName || peer.handle) {
@@ -283,8 +298,7 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   // }
   // Capability マップ更新（BLEアドレスを登録）
   if (peer.deviceAddress) updatePeerBle(peer.pubkey, peer.deviceAddress)
-  // 保留キューにこの相手へのメッセージがあれば送信
-  await conversationsStore.flushPendingQueue(peer.pubkey)
+  // Outboxの再送所有者はretryAckWaitingだけ。二重キューは使わない。
   await conversationsStore.retryAckWaiting(peer.pubkey)
 }
 
@@ -316,11 +330,27 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
     const bleAddr = bleService.getDeviceAddressByPubkey(peerId)
     if (bleAddr) {
       // BLE: t:'ack' パケット(ネイティブ通知の対象外)
-      await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
-      debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
+      const sent = await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
+      if (sent) {
+        debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
+        return
+      }
+      debugLogger.warn('BLE', `ack send failed (ble) — trying Nostr`)
+    }
+    // ローカル経路が無くてもNostrでアプリレベルACKを返す。
+    // transportSend単体はOutboxへ登録しないため、ACK-of-ACKループは発生しない。
+    const ackMid = `ack_${originalMsgId}_${Math.random().toString(36).slice(2, 8)}`
+    const via = await transportSend(
+      peerId,
+      JSON.stringify({ type: 'ack', mid: originalMsgId }),
+      ackMid,
+      { allowNostr: true, preferNostr: true },
+    )
+    if (via) {
+      debugLogger.debug('APP', `ack sent (${via}) for ${originalMsgId.slice(0,16)}`)
       return
     }
-    debugLogger.debug('APP', `ack skipped (no local transport) for ${originalMsgId.slice(0,16)}`)
+    debugLogger.warn('APP', `ack send failed (no route) for ${originalMsgId.slice(0,16)}`)
   } catch (e) {
     debugLogger.warn('APP', `sendDeliveryAck failed: ${e}`)
   }
@@ -328,6 +358,12 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
 
 // ── BLE経由チャットメッセージ受信 ──
 async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
+  // 全トランスポート共通の受信ポリシー境界。保存・ACK・通知より先に判定する。
+  if ((conversationsStore.blockList as Set<string>).has(msg.fromPubkey)) {
+    debugLogger.info('APP', `inbound message from blocked peer discarded`,
+      `peer=${msg.fromPubkey.slice(0,16)} via=${msg.transport ?? 'ble'}`)
+    return
+  }
   debugLogger.info('APP', `inbound message from ${msg.fromPubkey.slice(0,16)}`, `via=${msg.transport ?? 'ble'}`)
   // 復号済みコンテンツの内包JSON型ルーティング(全トランスポート共通)
   if (msg.content.startsWith('{')) {
@@ -666,7 +702,7 @@ async function initializeWithAccount(acc: any) {
             discoveredAt: Date.now(),
             transport: 'wifiaware',  // WiFi Aware経由での発見
           })
-          // 保留メッセージの送出はhandleBlePeerFound内のflushPendingQueueが行う
+          // 保留メッセージの送出はhandleBlePeerFound内のretryAckWaitingが行う
           // (以前はここでも直呼びしており全件が二重送信されていた)
         })
         await WifiAware.addListener('messageReceived', async (data) => {
@@ -951,22 +987,6 @@ async function initializeWithAccount(acc: any) {
     nostrService.subscribeDMs(
       Math.floor((Date.now() - 7 * 24 * 60 * 60 * 1000) / 1000),
       async (event, plaintext) => {
-        const conv = conversationsStore.getOrCreateConversation(event.pubkey)
-        // Nostr経由の取り消し通知
-        if (plaintext.startsWith('{')) {
-          try {
-            const parsed = JSON.parse(plaintext)
-            if (parsed.type === 'immunechat_retract' && parsed.msgId) {
-              const msgs = conversationsStore.getMessages(conv.id)
-              const target = msgs.find((m: any) => m.id === parsed.msgId)
-              if (target) {
-                await conversationsStore.markRetracted(conv.id, parsed.msgId)
-                debugLogger.info('NOSTR', `retract applied: ${parsed.msgId}`)
-              }
-              return
-            }
-          } catch { /* 通常DM */ }
-        }
         // _mid が埋め込まれている場合は展開（BLE同時送信との重複排除）
         let finalContent = plaintext
         let canonicalId = event.id
@@ -982,32 +1002,21 @@ async function initializeWithAccount(acc: any) {
         const isMedia = finalContent.startsWith('__IMG__') || finalContent.startsWith('__FILE__')
         debugLogger.success('NOSTR', `DM received from ${event.pubkey.slice(0,16)}`,
           `size=${finalContent.length}B media=${isMedia}`)
-        const isNewNostr = await conversationsStore.addMessage(conv.id, {
-          id: canonicalId,
-          senderPubkey: event.pubkey,
-          senderPublicKey: event.pubkey,
-          recipientPubkey: '',
-          conversationId: conv.id,
+        // BLE/Awareと同じ入口へ合流させ、ブロック・重複排除・ACK・通知を
+        // 全トランスポートで同じ順序にする。
+        await handleBleMessage({
+          fromPubkey: event.pubkey,
           content: finalContent,
-          attachments: [],
-          read: false,
-          status: 'delivered',
+          mid: canonicalId,
+          ts: event.created_at * 1000,
           transport: 'nostr',
-          createdAt: event.created_at * 1000,
         })
-        // 重複メッセージは通知しない
-        if (!isNewNostr) return
-        // アクティブチャット時: 既読にして通知しない
-        if (activeChatPubkey.value === event.pubkey) {
-          await conversationsStore.markAsRead(conv.id)
-        } else {
-          await sendMessageNotification(event.pubkey, isMedia ? '📎 画像' : plaintext.slice(0, 40))
-        }
       },
     )
 
-    // プロフィール再公開（失敗しても続行）
+    // プロフィールとNIP-17 Inboxリレーを再公開（失敗しても続行）
     nostrService.publishProfile().catch(() => {})
+    nostrService.publishDmRelayList().catch(() => {})
 }
 
 </script>

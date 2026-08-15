@@ -468,11 +468,8 @@ async function sendMessage() {
 
 async function retryMessage(msg: any) {
   if (!msg || msg.status !== 'pending') return
-  await conversationsStore.flushPendingQueue(peerPubkey.value)
-  const msgs = conversationsStore.getMessages(conversation.value.id)
-  const target = msgs.find((m: any) => m.id === msg.id)
-  if (!target || target.status !== 'pending') return
-  // flushPendingQueueで送れなかった場合、同じmessage idのまま再送を試みる
+  const target = msg
+  // 同じmessage idのまま、利用者操作による即時再送を1回だけ試みる。
   // (conversationsStore.sendMessageを再度呼ぶと別IDの新規メッセージが複製されてしまうため使わない)
   const deviceAddress = bleService.getDeviceAddressByPubkey(peerPubkey.value)
   const usedTransport = await transport.sendMessage({

@@ -295,21 +295,15 @@ export class BleService {
 
   /** pubkeyからデバイスアドレスを逆引き（BLE送信に使用） */
   getDeviceAddressByPubkey(pubkey: string): string | undefined {
-    for (const peer of this.peerMap.values()) {
-      if (peer.pubkey === pubkey) return peer.deviceAddress
-    }
-    return undefined
+    return this.getAllDeviceAddressesByPubkey(pubkey)[0]
   }
 
-  /** pubkeyに対応する全デバイスアドレス一覧（同一pubkey複数端末対応） */
+  /** pubkeyに対応する全デバイスアドレス一覧（新しく観測した順）。 */
   getAllDeviceAddressesByPubkey(pubkey: string): string[] {
-    const addresses: string[] = []
-    for (const peer of this.peerMap.values()) {
-      if (peer.pubkey === pubkey && peer.deviceAddress) {
-        addresses.push(peer.deviceAddress)
-      }
-    }
-    return addresses
+    return [...this.peerMap.values()]
+      .filter(peer => peer.pubkey === pubkey && !!peer.deviceAddress)
+      .sort((a, b) => b.discoveredAt - a.discoveredAt)
+      .map(peer => peer.deviceAddress)
   }
 
   // ── WiFi Direct ───────────────────────────────────────────────

@@ -3,7 +3,7 @@
  *
  * 【2026-07-18 v3 全面書き換え】後方互換なし。全端末を同時に更新すること。
  *
- * MeshMessage.payload = Base64(JSON):
+ * MeshMessage.payload = JSON:
  *   { v: 3, t: 'msg'|'ack'|'cr'|'ca'|'cd'|'sync', c: <ENCv2 sealed>, mid?: string }
  *
  * 変更点:
@@ -80,10 +80,16 @@ export class BleMessagingService {
 
     let payload: BlePayload
     try {
-      payload = JSON.parse(this._fromBase64(msg.payload))
+      payload = JSON.parse(msg.payload)
     } catch {
-      debugLogger.warn('BLE', 'BleMessaging: unparsable payload — discarded')
-      return
+      // 移行中に残っているv3 Base64(JSON)だけは受信互換を保つ。
+      try {
+        payload = JSON.parse(this._fromBase64(msg.payload))
+        debugLogger.debug('BLE', 'BleMessaging: accepted legacy outer-base64 payload')
+      } catch {
+        debugLogger.warn('BLE', 'BleMessaging: unparsable payload — discarded')
+        return
+      }
     }
 
     // v3厳格検証: バージョン・暗号化必須
@@ -233,8 +239,9 @@ export class BleMessagingService {
   private async _send(deviceAddress: string, dstPubkey: string, payload: BlePayload): Promise<boolean> {
     if (!deviceAddress) return false
     try {
-      const b64 = this._toBase64(JSON.stringify(payload))
-      await bleService.sendToAddress(deviceAddress, this.myPubkey, dstPubkey, b64, 'message', 3)
+      await bleService.sendToAddress(
+        deviceAddress, this.myPubkey, dstPubkey, JSON.stringify(payload), 'message', 3,
+      )
       debugLogger.success('BLE', `BleMessaging: sent t=${payload.t}`,
         `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
       return true
@@ -245,13 +252,6 @@ export class BleMessagingService {
   }
 
   // ── Unicode対応 Base64 ──
-  private _toBase64(str: string): string {
-    const bytes = new TextEncoder().encode(str)
-    let binary = ''
-    bytes.forEach(b => binary += String.fromCharCode(b))
-    return btoa(binary)
-  }
-
   private _fromBase64(b64: string): string {
     const binary = atob(b64)
     const bytes = new Uint8Array(binary.length)
