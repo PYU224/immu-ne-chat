@@ -1,0 +1,550 @@
+# HANDOFF.md — Immu(ne)Chat 開発引き継ぎ
+
+最終更新: 2026-08-15
+
+---
+
+## 0. このドキュメントの使い方
+
+### 0.1 三つの層に分かれている
+
+| 章 | 内容 | 変更するとき |
+|---|---|---|
+| §2 **不変条件** | 破れたら壊れる約束。テストで守っている | 破る変更をするなら、まずテストを直し、理由を書く |
+| §3 **設計判断** | なぜこの構造なのか。実機での失敗が根拠 | 該当節を読んでから。作者(PYU)に一文で意図を伝える |
+| §4 **数値パラメータ** | 実測由来の定数 | **コードが正**。この表はコードの写し |
+
+### 0.2 数値の正はコードにある
+
+§4 の表は**コードの写し**です。食い違っていたらコードが正しいと考えてください。
+
+過去にこの表は4項目すべてがコードとずれていました（`AWARE_MAX_SEALED_BYTES` が
+24,000 と書かれていたが実際は 256）。その結果、調査する人が
+「長文がTCP経路に落ちるはずがない」と誤読し、実在する不具合を素通りしました。
+**古いドキュメントは、無い状態より危険です。**
+
+値を変えたら、**同じコミットでこの表も直してください。**
+
+### 0.3 記述が無い＝安全、ではない
+
+このドキュメントはトランスポート層の記述が異常に厚くなっています。
+その結果、**検証の注意もトランスポート層に吸われ、記述の無い領域は
+一度も見られない**という偏りが生まれました。
+
+2026-08-14 に見つかったフォロー永続化の不具合（`_saveContacts` が正本を
+保存していない、`block()` が computed を書き換えている）は、
+どちらも10分見れば気づくレベルのものです。**ここに書かれていないだけでした。**
+
+新しい領域に触るときは、まず「この領域の不変条件は何か」を §2 に足してください。
+
+### 0.4 変更前に確認してほしいこと
+
+以下に該当する変更は、内容と影響範囲を一文でよいので作者に提示してください。
+
+- §2 の不変条件を破る
+- §4 の数値を変える
+- セッション管理・リスナー登録の場所を移す（App.vue ↔ composable 間）
+- 「死にコードに見える」ものを削除する
+- 暗号化・重複排除・再送まわりを「整理」する
+
+リファクタリングの善意が、実機でしか再現しない不具合を復活させた前例が
+複数あります（§5）。**動いている理由が分からないコードは、分かるまで触らないでください。**
+
+ただしこれは「動いていない理由も調べない」という意味ではありません。
+過去にこの原則が横滑りして、壊れている箇所まで保護されていました。
+
+---
+
+## 1. 全体構成
+
+| 層 | ファイル | 役割 |
+|---|---|---|
+| UI | `src/pages/chat/ChatPage.vue` | 会話画面。Markdown描画(DOMPurify)・OGP・添付 |
+| UI | `src/pages/discovery/DiscoveryPage.vue` | 近傍探索・接続リクエスト送信 |
+| 送信戦略 | `src/composables/useTransport.ts` | WiFi Aware → BLE → Nostr のフォールバック。**送信の唯一の入口** |
+| WiFi Aware | `src/composables/useWifiAware.ts` | NANチャンク分割/再組立・送信失敗通知 |
+| BLE | `src/services/bleMessaging.ts` | BLEプロトコルv3のペイロード組み立て |
+| BLE | `src/services/bleService.ts` | ネイティブBLEのラッパ・ピア表・アドレス解決 |
+| Nostr | `src/services/nostrService.ts` | NIP-17 DM・geohash探索・プロフィール |
+| E2EE | `src/services/transportCrypto.ts` | 全経路共通のNIP-44層 |
+| 配達保証 | `src/stores/conversations.ts` | 会話・保留キュー・ACK待ち再送・フォロー/ブロック |
+| 永続化 | `src/services/storage.ts` → `src/services/db.ts` | SQLite。Web/失敗時はPreferences |
+| ネイティブ | `ble-mesh-plugin/` | BLEメッシュ(GATT) |
+| ネイティブ | `android/.../WifiAwarePlugin.kt` | NAN・DataPath・ファイル転送 |
+| テスト | `tests/social/` | フォロー/ブロックの永続化・LWW同期 |
+| テスト | `tests/ble/` | BLE 1パケット予算 |
+
+### 1.1 データの流れ（送信）
+
+```
+ChatPage / DiscoveryPage
+   ↓
+transportSend()                          ← ここが唯一の入口
+   ↓ sealForPeer() で1回だけ暗号化
+   ├─ ① WiFi Aware follow-up  (sealed ≤ 256B)
+   ├─ ② WiFi Aware TCP DataPath (sealed > 256B)   ← §2.2 の問題あり
+   ├─ ③ BLE GATT              (アドレス既知)      ← §2.1 の制約あり
+   └─ ④ Nostr                 (リレー)
+```
+
+---
+
+## 2. 不変条件
+
+破れたら壊れる約束です。可能なものはテストで守っています。
+
+### I-1. BLEの1パケット予算 ✅テストあり
+
+> **日常的な長さのメッセージ（日本語20文字程度まで）は、
+> BLEの単発GATT書き込み(509B)に収まらなければならない。**
+
+- 監視: `tests/ble/wire.test.mjs`
+- 現在の上限: **日本語21文字**
+
+**なぜ「収まらなければならない」のか**: チャンク経路は実機(2026-08-14)で
+**一度も成功していません**。収まらない＝送れない、と等価です。
+
+**破ったときの症状**: 送信が約900ms（`150+300+450` のリトライ梯子）かけて失敗します。
+**この約900msという所要時間は、デバッグログにおけるチャンク経路の指紋です。**
+単発経路は4〜16msで完了します。ログで `sendToAddress →` から結果までを測れば
+どちらの経路に入ったか即座に分かります。
+
+### I-2. 通常テキストは重い経路を使わない ⚠️テストなし
+
+> **通常のテキストメッセージは、WiFi Aware の TCP DataPath 経路
+> （`sendFile` / ファイル転送ハンドシェイク）を使ってはならない。**
+
+あの経路はピア単位ロック(TTL 150秒)・3-way handshake・45秒タイムアウトを伴う
+重い経路で、テキスト1通に払うコストではありません。
+
+**現状これは破れています。** `AWARE_MAX_SEALED_BYTES = 256` により、
+**日本語33文字を超える通常テキストがファイル転送経路に落ちています。**
+これが「届くが大きなタイムラグがある」の主因と推定されます（§7-A）。
+
+### I-3. フォロー/ブロック状態の永続化 ✅テストあり
+
+> **`followTimestamps` / `blockTimestamps`（正本）を保存すること。
+> 派生ビューである `followList` / `blockList` から書き出してはならない。**
+
+- 監視: `tests/social/social.test.mjs`
+
+派生ビューは正値のみを含むため、解除を表す負値が保存されません。また再起動の
+たびに時刻が振り直され、LWW同期で「後に起動した端末が常に勝つ」状態になります。
+
+同じ理由で、**`followList` / `blockList` に対して `.delete()` や `.add()` を
+呼んではいけません。** computed が返す一時的な Set を書き換えるだけで、
+次の再計算で元に戻ります。エラーも警告も出ません。
+
+### I-4. fail-closed 暗号化 ⚠️テストなし
+
+> **`transportCrypto.sealForPeer` は鍵未設定・暗号化失敗時に例外を投げる。
+> 呼び出し側は送信を中止すること。「とりあえず平文で送る」フォールバックを
+> 追加してはいけない。**
+
+対になる `openFromPeer` も fail-closed です。新しい受信経路を追加した人が
+`isSealed()` を書き忘れても、平文が素通りせず例外で落ちます。
+
+### I-5. 送信経路は一本 ⚠️テストなし
+
+> **メッセージ送信は `transportSend()` のみ。
+> `WifiAware.sendMessage` や `bleMessaging` を直接呼んではいけない。**
+
+過去に3系統に分裂し、暗号化なしの生送信・失敗の握り潰し（「所有者不明」による
+誤った送信済み表示）が発生しました（§5.2）。
+
+---
+
+## 3. 設計判断（変更前に理由を確認）
+
+### 3.1 WiFi Aware のセッション管理は App.vue、送信戦略は useTransport
+
+`startPublish/startSubscribe` と `messageReceived` 等の**ライブリスナーは
+App.vue が生プラグインを直接操作**しています。`useWifiAware` 側にも同種の
+登録コード(`_attachListeners`)がありますが、**ライブ経路は App.vue です**。
+
+- 理由: セッションはアプリ全体で1つ。ページ遷移で生成/破棄される composable
+  インスタンスに持たせると、画面遷移のたびにセッションが落ちる。
+- そのため、チャンク再組立(`ingestAwarePacket`)・チャンク送信
+  (`sendChunkedAwareMessage`)・失敗通知(`registerAwareSendFailed` /
+  `notifyAwareSendFailed`)を**モジュールレベル**に昇格し、両方から同じ状態を
+  共有しています。
+
+**やってはいけないこと**: 「App.vue のリスナーを useWifiAware に統合して
+すっきりさせる」。過去にこれで再組立とBLEフォールバックが沈黙の死にコードに
+なりました（§5.1）。
+
+**ただし現状は責務が二重化しています**: `ChatPage.onMounted` が毎回
+`transport.initTransport()` を呼び、その中で `wifiAwareReady` を上書きします。
+画面遷移のたびに可用性判定が走るため、Xiaomi の「起動直後だけ NAN が
+unavailable を返す」事象と噛み合うと aware 経路が黙って無効化されえます。
+**未修正の課題です**（§7-C）。
+
+### 3.2 BLEのアドレス解決は必ず lastSeen 最新順
+
+Android の BLE ランダムMACは頻繁にローテートします。同一 pubkey に対して
+**死んだアドレスと生きているアドレスが同時に peerMap に存在します。**
+
+実機ログ(2026-08-14)では Pixel が Xiaomi を3アドレスで保持しており、
+挿入順の先頭（＝最も古い）を選んで7回連続で失敗していました。
+
+`bleService.getDeviceAddressByPubkey()` /
+`getAllDeviceAddressesByPubkey()` は lastSeen 降順を返します。
+**送信先の選択をここ以外に書かないでください。**
+過去に `useTransport._resolveBleAddress` だけが直され、
+接続リクエスト経路(DiscoveryPage)に修正が適用されていませんでした。
+
+### 3.3 BLEプロトコル v3 と MeshMessage の関係
+
+```
+MeshMessage (ネイティブ)  { msgId, ttl, type, srcPubkey, dstPubkey, payload }
+   payload = BlePayload の JSON文字列        ← 2026-08-15にbase64をやめた
+BlePayload  { v:3, t, c, mid? }
+   c = ENCv2/ENCv2L sealed (必須)
+```
+
+- 復号成功 = 会話鍵保持者であることの**認証を兼ねます**。
+  `srcPubkey` の申告値を信用してはいけません。
+- `payload` は以前 base64 でした。**base64のアルファベットに `{` は
+  含まれない**ので、受信側は先頭1文字で新旧を判別できます。旧形式の受理は
+  残してありますが、送信は常に新形式です。
+- ネイティブの `isChatMessagePayload()` も両形式に対応させる必要があります
+  （通知判定に使われるため）。
+
+### 3.4 添付ファイルの経路
+
+添付は `__IMG__` / `__FILE__` プレフィックス + base64 data URI をメッセージ本文
+として送ります。大容量は NIP-44 の 65,535B 制限を超えるため、`transportCrypto`
+がハイブリッド方式(`ENCv2L:`)に自動切替します。
+
+`AWARE_MAX_SEALED_BYTES` 超の seal 結果は、相手が WiFi Aware 発見済みなら
+`WifiAware.sendFile`(TCP DataPath) → 失敗時 BLE/Nostr。
+フォロー外からの fileOffer は受けません（会話成立済みなら受けます）。
+
+### 3.5 WiFi Aware DataPath の役割分担
+
+- 送信側 = **Responder**（ServerSocket + `setPort` 付き specifier）
+- 受信側 = **Initiator**（ポートなし specifier → `onCapabilitiesChanged` の
+  `WifiAwareNetworkInfo` から peerIpv6+port を取得して接続）
+
+3-way handshake で順序を保証しています:
+`file_meta` → `file_accept` → **`file_ready`** → requestNetwork。
+Initiator が先に要求を出すと、Responder が居ないまま無応答でタイムアウトします。
+
+PSK は JS層(`getAwarePsk`)が NIP-44 会話鍵から導出するペア固有値です。
+ServerSocket は全インターフェースにバインドされるため、accept 側で
+リンクローカルIPv6以外を拒否しています。API 29+ 必須。
+
+### 3.6 BLEスキャンは「フィルタ付き + 3分毎の無条件再起動」
+
+- 旧方式「フィルタなし + 90秒無結果で再起動」は、HyperOS(Xiaomi)が
+  フィルタなしスキャン自体を絞め殺し（実測2分で8件）、生存検出の前提が崩壊。
+- フィルタ付きは省電力制限で優遇される代わりに「0件 = 相手不在(正常)」と
+  なり生存判定に使えないため、判定をやめ時間ベースにしました。
+
+**やってはいけないこと**: 「生存検出のためフィルタなしに戻す」（HyperOSで再死）、
+「定期再起動を消してすっきりさせる」（スタック静死からの回復手段が消える）。
+
+### 3.7 後方互換は原則として持たない
+
+テスト段階で利用者が作者のみのため、旧形式の受信互換は基本的に削除しています。
+
+- BLE: `v:3` かつ `c` が sealed(ENCv2) でないパケットは全type破棄
+- WiFi Aware: v2チャンク形式(`m/i/t/s/c`)以外・非sealedは破棄
+
+**含意: 全端末を同時に更新すること。** 新旧混在では通信できません（意図した挙動）。
+
+例外は `MeshMessage.payload` の base64 有無だけで、これは判別が1文字で確実な
+うえ、片側だけ更新された端末からの受信を黙って落とさないためです。
+
+---
+
+## 4. 数値パラメータ（コードの写し・2026-08-15時点）
+
+### 4.1 BLE
+
+| 定数 | 値 | 場所 | 理由 |
+|---|---|---|---|
+| `BLE_SINGLE_PACKET_LIMIT` | 509 | `bleMessaging.ts` | ネイティブ`writeMessageToGatt`の単発上限。超えるとチャンク経路（＝現状届かない） |
+| `BLE_PROTOCOL_VERSION` | 3 | `bleMessaging.ts` | |
+| `CHUNK_DATA_BYTES` | 318 | `BleMeshService.kt` | `floor((509-85)/4)*3`。base64+JSONヘッダ込みで509に収める |
+| チャンク書き込みリトライ | 3回 / `150·attempt` ms | `BleMeshService.kt` | 合計900ms。**この所要時間がチャンク経路の指紋** |
+| チャンク間ウェイト | 100ms | `BleMeshService.kt` | GATTキューの詰まり回避 |
+| ChunkAssembler上限 | 64chunks / 32groups / 512KB | `MeshProtocol.kt` | 不正パケットによるメモリ枯渇防止 |
+| GATT接続リトライ | 最大3回・2回目以降 autoConnect=true | `BleMeshService.kt` | status=133/147 対策 |
+| `BLE_ADDRESS_TTL_MS` | 90,000 | `useTransport.ts` | 能力マップ上のBLEアドレス有効期限 |
+| `MAX_BLE_FANOUT` | 2 | `useTransport.ts` | 同一pubkeyへ同時に送るアドレス数 |
+
+### 4.2 WiFi Aware (NAN)
+
+| 定数 | 値 | 場所 | 理由 |
+|---|---|---|---|
+| `NAN_BUDGET_BYTES` | 240 | `useWifiAware.ts` | NAN実効上限255Bへの安全予算。content量は「240−実測外装」で動的計算 |
+| `MAX_CHUNKS` | 160 | `useWifiAware.ts` | 受信互換用の上限 |
+| `MAX_DATA_FOLLOWUP_CHUNKS` | **2** | `useWifiAware.ts` | follow-upを制御面専用にする。**I-2 が破れている原因のひとつ** |
+| `MAX_CONTROL_FOLLOWUP_CHUNKS` | 4 | `useWifiAware.ts` | |
+| `INTER_CHUNK_DELAY_MS` | **35** | `useWifiAware.ts` | 10msでは7割欠落(2026-08-08実測) |
+| `CHUNK_BURST_SIZE` / `PAUSE` | 8 / 150ms | `useWifiAware.ts` | 一定間隔で送り続けるとキューが徐々に埋まる |
+| `NACK_AFTER_MS` | **15,000** | `useWifiAware.ts` | 欠損チャンクの再要求 |
+| `CHUNK_TIMEOUT_MS` | 60,000 | `useWifiAware.ts` | 受信バッファのタイムアウト |
+| `SENT_CACHE_MAX` / `TTL` | 32 / 60,000 | `useWifiAware.ts` | NACK応答用キャッシュ |
+| `AWARE_MAX_SEALED_BYTES` | **256** | `useTransport.ts` | これ超はTCP DataPathへ。**I-2 が破れている主因** |
+| `AWARE_PENDING_TTL_MS` | **45,000** | `useTransport.ts` | 失敗通知が実測20秒後に届くため |
+| `AWARE_FILE_LOCK_TTL_MS` | 150,000 | `useTransport.ts` | ピア単位のDataPath排他。解放漏れの保険 |
+| `HANDSHAKE_TIMEOUT_MS` | 45,000 | `WifiAwarePlugin.kt` | DataPath確立に実測29秒かかる例あり |
+| `ACCEPT_TIMEOUT_MS` | 90,000 | `WifiAwarePlugin.kt` | ServerSocket.accept の待ち |
+| `CONNECT_ATTEMPT_TIMEOUT_MS` / `MAX_ATTEMPTS` | 1,500 / 4 | `WifiAwarePlugin.kt` | 短く何度も試す。送信側は約20秒でonLost |
+| `IO_TIMEOUT_MS` | 30,000 | `WifiAwarePlugin.kt` | 転送開始後の読み書き |
+| `MAX_FILE_BYTES` | 20MB | `WifiAwarePlugin.kt` | OOM DoS対策 |
+
+### 4.3 配達保証・ソーシャル
+
+| 定数 | 値 | 場所 | 理由 |
+|---|---|---|---|
+| `PENDING_TTL_MS` | 24h(既定) | `conversations.ts` | 保留キューの保持。設定で変更可 |
+| `ACK_TTL_MS` | 3h | `conversations.ts` | ACK待ちの保持 |
+| `ACK_QUEUE_MAX` | 5 | `conversations.ts` | ピアあたりのACK待ち件数 |
+| `RETRY_COOLDOWN_MS` | 120,000 | `conversations.ts` | 再送クールダウン |
+| `RETRY_MAX_PER_PEER` | 1 | `conversations.ts` | 1回の再送で送る件数 |
+| `LEGACY_SOCIAL_TS` | 1 | `conversations.ts` | 旧形式からの移行時刻。**`Date.now()`にしてはいけない**（端末ごとに違う値になりLWWが壊れる） |
+| `SEEN_MAX` | 512 | `useWifiAware.ts` / `useTransport.ts` | ネイティブ`MeshProtocol`と同一上限 |
+| `PEER_FOUND_DEBOUNCE_MS` | 10,000 | `App.vue` | GATT輻輳防止 |
+| `PROFILE_RESOLVE_RETRY_MS` | 300,000 | `App.vue` | Nostrプロフィール問い合わせの間隔 |
+| DM再購読間隔 | 5分 | `nostrService.ts` | `subscribeMany`は自動再接続しない |
+
+---
+
+## 5. 過去に踏んだ地雷
+
+同じ穴に落ちないための記録です。
+
+### 5.1 死にコードが2系統あった（2026-07-18）
+
+`useWifiAware._attachListeners` はライブ経路では一度も呼ばれておらず、
+その中のチャンク再組立・`onSendFailed` 発火が死にコードでした。結果:
+
+- 145B超のメッセージは最初のチャンクだけ保存され残りは破棄
+- WiFi Aware送信失敗→BLEフォールバックが一度も発火していなかった
+
+**教訓: リスナーがどこで登録され、どちらが実際に発火しているかを必ず確認する。**
+コメントは実装と乖離します。
+
+### 5.2 送信経路の分裂と失敗の握り潰し（2026-07-18）
+
+送信が3系統に分裂し、うち2つは暗号化なし・チャンクなしの生送信でした。
+さらに失敗通知の所有権が ChatPage インスタンスに閉じており、
+「not owned by this instance」で握り潰されて誤って送信済み表示になっていました。
+
+**教訓: 入口を一本にする。所有者不明の失敗が発生しえない構造にする。**
+
+### 5.3 Nostrリレー判定の反転（2026-07-19）
+
+`pool.publish()` の Promise は「resolve=受理／reject=拒否」で、
+resolve値の理由文字列は**成功時に空が正常**です。旧コードは空文字列を失敗扱いし、
+届いているのに全滅と誤判定して全メッセージを保留中に落としていました。
+
+**教訓: ライブラリの成否の表現を、想像ではなくドキュメント/実装で確認する。**
+
+### 5.4 stale なハンドル/アドレスを選び続ける（2026-07-19, 2026-08-14）
+
+**2回起きています。**
+
+1回目: WiFi Aware の `PeerHandle` を `firstOrNull()` で選び、古いものが
+先頭に残って片方向送信が全滅。→ 受信/再発見したハンドルを先頭登録、
+失敗時は別ハンドルで自動再送。
+
+2回目: BLE の `getDeviceAddressByPubkey()` が Map の挿入順で最初のものを返し、
+最も古い（死んだ）アドレスへ送り続けて7回連続失敗。
+1回目の修正が `useTransport` にしか入っておらず、
+DiscoveryPage は bleService 側を直接呼んでいた。
+
+**教訓: 同種の修正は「その関数」ではなく「その責務」に対して当てる。
+選択ロジックを1箇所に寄せる。**
+
+### 5.5 「動いている」のが偶然だった（2026-08-14）
+
+接続リクエスト(`cr`)が Xiaomi→Pixel では成功し、Pixel→Xiaomi では
+7回連続で失敗していました。原因は**表示名の長さ**でした。
+
+| | サイズ | 経路 | 結果 |
+|---|---|---|---|
+| Xiaomi「テスト」/`test` | 460B | 単発 | 成功(9〜16ms) |
+| Pixel「野獣先輩」/`yajuu` | 520B | チャンク | 失敗(約1000ms) |
+
+NIP-44 のパディングは32バイト単位なので、平文が数バイト違うだけで暗号文が
+数十バイト増えます。それが base64 で4/3倍され、外装244Bが乗って、
+ちょうど509Bの境界をまたいでいました。
+
+さらに、1パケット508Bのうち**実データは30B = 5.9%**しかありませんでした。
+
+**教訓: 「動いている」ことと「動く設計になっている」ことは別。
+サイズ制約のあるプロトコルでは、上限を実測してテストに焼き込む。**
+
+### 5.6 半分だけ入った修正（2026-08-14 発見・未修正）
+
+`writeRawToGatt` のコメントには「WRITE_TYPE_NO_RESPONSE は到達を確認しないので
+WRITE_TYPE_DEFAULT に変更する」と書かれています。書き込み方式は変更されましたが、
+**到達を確認する処理は実装されていません。**
+`onCharacteristicWrite` の status は `Log.d` に出るだけで誰も読んでいないため、
+JSへ返る成否は依然「ローカルの送信キューが受理したか」でしかありません。
+
+実機ログでは Xiaomi が3回「BLE connect request sent」を**成功として記録**したのに、
+Pixel 側に受信ログが一件も無い、という取りこぼしが起きていました。
+
+**教訓: コメントが宣言している保証が、実際にコードで達成されているか確認する。**
+
+### 5.7 派生ビューを書き換えていた（2026-08-14）
+
+`block()` が `followList.value.delete()` を呼んでいました。`followList` は
+`computed(() => new Set(...))` の派生ビューで、消えるのは Vue がキャッシュした
+一時的な Set だけです。次に再計算されるとフォローが復活していました。
+エラーも警告も出ません。
+
+同時期に `_saveContacts()` が正本(`followTimestamps`)を保存せず、
+派生ビューから書き出していたため、解除が永続化されていませんでした。
+
+**教訓: computed は読み取り専用。正本がどれかを常に意識する。**
+
+### 5.8 libsodium-wrappers の ESM dist は default export のみ
+
+`import * as sodium` や名前空間経由の `sodium.ready` は環境により undefined に
+なり、`await undefined` が沈黙で通過して後段で初めて落ちます。
+`getSodium()` は `mod?.default ?? mod` の防御的interopにしてあります。
+
+---
+
+## 6. テスト
+
+### 6.1 自動テスト
+
+```bash
+# フォロー/ブロックの永続化・LWW同期
+node tests/social/build.mjs
+node tests/social/social.test.mjs      # → PASS 23
+
+# BLE 1パケット予算
+node tests/ble/wire.test.mjs           # → PASS 15
+
+# 型・ビルド
+npm run build                          # vue-tsc --noEmit + vite build
+```
+
+`tests/social/bundle.mjs` は生成物です（`.gitignore` 済み）。
+
+**テストを変更するときは「旧実装で落ちるか」も必ず確認してください。**
+落ちないテストはバグを守っていません。
+社会テストは修正前のコードに対して 23件中8件、
+BLEテストは W1/W2 が落ちることを確認済みです。
+
+### 6.2 実機での受け入れ確認
+
+**両端末を同時に新APKへ更新してから**実施してください（§3.7）。
+
+#### 送受信
+
+1. **BLE単発経路** — 日本語20文字を送り、`BleMessaging: sent t=msg ... wire=NNNB`
+   が **509B以下**であること。`CHUNKED` が出たら届いていない。
+2. **送信所要時間** — `sendToAddress →` から結果まで **20ms以内**。
+   **900ms前後ならチャンク経路**（＝届かない）。
+3. **接続リクエストの往復** — 双方向に送り、どちらでも
+   `Incoming connect request` が出て、承認後に**両方でフォローが成立**すること。
+   片方だけなら承認パケットが落ちている。
+4. **Nostr往復** — 2台ともBLE/Aware圏外にして送信 → 数秒で届き
+   **送信済み→配達済み**になること。ログに `relay OK` / `relay ACK OK`。
+5. **長文** — 日本語200文字超+絵文字が完全な本文で届くこと。
+6. **保留と再送** — 片方を機内モード→解除 → 自動再送され二重表示されないこと。
+7. **添付** — 5MB画像。`fileOffer accepted` / `fileReceived` が出ること。
+
+#### 永続化・ソーシャル
+
+8. **フォロー解除の永続化** — フォロー → 解除 → **アプリ再起動** →
+   復活しないこと。
+9. **ブロック時のフォロー解除** — フォロー中の相手をブロック → 一覧から消え、
+   **別の相手をフォローするなど他の操作をしても戻らないこと**。
+   （旧実装は直後だけ正しく見えたので、必ず他の操作を挟むこと）
+10. **端末間同期** — 2台で同期 → 片方で解除 → 同期 →
+    もう片方でも解除されていること。
+
+#### 死点の切り分け
+
+11. **BLE接続チェーン** — `chain:` イベント
+    (scanResult→connecting→connected→mtu→servicesDiscovered→announceRead)。
+    途中で止まればそこが死点。
+12. **BLE書き込み** — `chain:writeEnqueued` → `chain:writeAcked` が揃うこと。
+    `writeEnqueued` だけなら**送信成功と表示されているのに届いていない**。
+    `chain:writeFail reason=...` が失敗理由。
+    ※ このイベントは `KOTLIN_PATCH.md` P-2 適用後に出ます。
+13. **スキャン生存** — `scanHeartbeat` の total が増え続けること。
+
+---
+
+## 7. 未解決の課題
+
+### A. WiFi Aware: 通常テキストが TCP DataPath に落ちる（I-2違反）
+
+`AWARE_MAX_SEALED_BYTES = 256` と `MAX_DATA_FOLLOWUP_CHUNKS = 2` により、
+**日本語33文字超の通常テキストがファイル転送経路に回されています。**
+ロック(150秒)・3-way handshake・45秒タイムアウトを伴い、失敗すると
+そこから BLE→Nostr へ落ちます。「届くが大きなタイムラグ」の主因と推定。
+
+**判断が必要**: `AWARE_MAX_SEALED_BYTES` を上げるのか、
+`MAX_DATA_FOLLOWUP_CHUNKS` を上げるのか、閾値設計そのものを見直すのか。
+どれも実機挙動に依存するため、作者の判断が要ります。
+
+### B. BLE: チャンク経路が動作しない
+
+実機で一度も成功していません。3回リトライしてすべて失敗します。
+**失敗理由がログに残らない**ため未確定です。
+`KOTLIN_PATCH.md` P-2 の計装を入れて `chain:writeFail reason=` を取得すれば
+確定します（`WRITE_BUSY` なら書き込みの直列化、`DEVICE_NOT_BONDED` なら別の話）。
+
+### C. `wifiAwareReady` が画面遷移で上書きされる
+
+`ChatPage.onMounted` が毎回 `initTransport()` を呼び、`checkAwareAvailability()`
+の結果を代入します。Xiaomi の「起動直後だけ unavailable」事象と噛み合うと
+aware 経路が黙って無効化されえます（§3.1）。
+
+### D. 相互フォローが成立しない
+
+- `DiscoveryPage.sendRequest()` は `follow()` を**呼んでいません**。
+  申請側が相手をフォローするのは、承認パケット(`ca`)が返ってきた時だけです。
+  1回落ちると片思いで固定され、再送も申請中状態の保持もありません。
+- `acceptRequest()` は `sendConnectAccept` の**戻り値を見ずに**
+  「繋がりました！」と表示します。
+- **フォロワー（自分をフォローしている人）を保持する状態がそもそもありません。**
+  `profile.followers` というラベルはあるのに、実装が存在しません。
+  「相互」を判定・表示するには状態設計の追加が要ります。
+
+### E. 送信成功の判定が「キュー受理」止まり
+
+§5.6 参照。`onCharacteristicWrite` の結果を待っていません。
+
+### F. Nostr経由の接続リクエストが届かない事例
+
+実機ログ(2026-08-14)で、Pixel が5回 `relay ACK OK` を得たのに、
+Xiaomi 側に受信の痕跡（`gift wrap` の入口ログすら）がありませんでした。
+BLEとNostrが**同時に**失敗しています。別系統として切り分けが必要です。
+
+### G. 到達不能なコードが残っている
+
+zero-import で確認済み（`stores/contacts.ts` は2026-08-15に削除済み）。
+残り: `stores/nearby.ts`、`services/bleEncryption.ts`、`services/bluetooth.ts`、
+`views/HomePage.vue`、`views/ViewMessagePage.vue`、`components/MessageListItem.vue`、
+`data/messages.ts`、`theme/variables.css`（`assets/theme/variables.css` が本物）。
+
+§5.1 の教訓があるため独断で消していません。
+ただし §5.1 は「実行時に登録されるリスナー」の話で、
+**import がゼロの Pinia ストアや Vue コンポーネントは到達不能が確定**します。
+判断は作者に委ねます。
+
+---
+
+## 8. 環境
+
+- **テスト端末**: Redmi 12 5G (XIG03, Android 15) / Pixel 6a (Android 17)。
+  どちらも WiFi Aware 対応確認済。Headwolf Hpad5 は未確認。
+- **ビルド**: `npm run build` → `npx cap sync android` → Android Studio
+- **Kotlin はCI/自動検証なし**。変更したら必ず実機ビルドで確認してください。
+  AIに依頼した場合、Kotlin部分は**コンパイル検証されていません**。
+- **デバッグログ**: アプリ内のデバッグ画面からエクスポート。
+  `_env` / `_diagnostics` / `logs` を含むJSON。
+  セッションが複数含まれるので `sessionId` で絞ること。

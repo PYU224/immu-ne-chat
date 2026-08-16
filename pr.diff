@@ -1,0 +1,1065 @@
+diff --git a/.github/workflows/transport-core.yml b/.github/workflows/transport-core.yml
+new file mode 100644
+index 0000000..566393b
+--- /dev/null
++++ b/.github/workflows/transport-core.yml
+@@ -0,0 +1,53 @@
++name: Transport core
++
++on:
++  pull_request:
++  push:
++    branches:
++      - agent/transport-delivery-core
++
++permissions:
++  contents: read
++
++jobs:
++  test-and-build:
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    steps:
++      - uses: actions/checkout@v6
++
++      - uses: actions/setup-node@v5
++        with:
++          node-version: 22
++          cache: npm
++
++      # android/gradle/gradle-daemon-jvm.properties が JetBrains JDK 21を指定する。
++      - uses: actions/setup-java@v5
++        with:
++          distribution: jetbrains
++          java-version: '21'
++          cache: gradle
++
++      - name: Install dependencies
++        run: npm ci
++
++      - name: Run regression tests
++        run: npm test
++
++      - name: Type-check and build web app
++        run: npm run build
++
++      - name: Synchronize Capacitor Android project
++        run: npx cap sync android
++
++      - name: Build debug APK
++        working-directory: android
++        # Repository内のgradlewに実行bitが無い環境でも同じようにビルドする。
++        run: bash ./gradlew assembleDebug --stacktrace
++
++      - name: Upload debug APK
++        uses: actions/upload-artifact@v4
++        with:
++          name: immunechat-debug-apk
++          path: android/app/build/outputs/apk/debug/app-debug.apk
++          if-no-files-found: error
+diff --git a/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleMeshService.kt b/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleMeshService.kt
+index 0c5befb..0cfcda4 100644
+--- a/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleMeshService.kt
++++ b/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleMeshService.kt
+@@ -14,6 +14,8 @@ import android.os.ParcelUuid
+ import android.util.Log
+ import java.util.UUID
+ import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
+ 
+ private const val TAG = "BleMeshService"
+ 
+@@ -459,6 +461,17 @@ class BleMeshService(private val context: Context) {
+         }, delayMs)
+     }
+ 
++    private class PendingGattWrite {
++        val completed = CountDownLatch(1)
++        @Volatile var status: Int = BluetoothGatt.GATT_FAILURE
++    }
++
++    /** GATTインスタンスごとにwriteを追跡する。切断済みGATTの遅延callbackが、
++     * 同じアドレスへ再接続した新GATTのwriteを完了扱いしないため。 */
++    private val pendingGattWrites = ConcurrentHashMap<BluetoothGatt, PendingGattWrite>()
++    private val gattWriteLocks = ConcurrentHashMap<String, Any>()
++    private val gattWriteAckTimeoutMs = 5_000L
++
+     private val gattClientCallback = object : BluetoothGattCallback() {
+ 
+         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+@@ -477,6 +490,8 @@ class BleMeshService(private val context: Context) {
+                     Log.d(TAG, "Disconnected from $address (status=$status)")
+                     onBleDebug?.invoke("disconnected", "addr=$address status=$status")
+                     connectedClients.remove(address, gatt)
++                    pendingGattWrites.remove(gatt)?.completed?.countDown()
++                    gattWriteLocks.remove(address)
+                     gatt.close()
+                     val device = gatt.device
+                     val hadPubkey = peerTable[device.address]?.pubkey != null
+@@ -517,6 +532,10 @@ class BleMeshService(private val context: Context) {
+                 Log.w(TAG, "onCharacteristicWrite: FAILED status=$status device=${gatt.device.address}")
+                 onBleDebug?.invoke("writeNotAcked", "addr=${gatt.device.address} status=$status")
+             }
++            pendingGattWrites.remove(gatt)?.let { pending ->
++                pending.status = status
++                pending.completed.countDown()
++            }
+         }
+ 
+         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+@@ -999,7 +1018,11 @@ class BleMeshService(private val context: Context) {
+         else -> "code=$code"
+     }
+ 
+-    /** 生バイト列を1パケットとして送信（509バイト上限） */
++    /**
++     * 生バイト列を1パケットとして送信（509バイト上限）。
++     * writeCharacteristic()の戻り値ではなくonCharacteristicWrite()の
++     * GATT_SUCCESSまで待って初めてtrueを返す。
++     */
+     private fun writeRawToGatt(gatt: BluetoothGatt, data: ByteArray): Boolean {
+         val addr = gatt.device.address
+         val service = gatt.getService(BleUuids.SERVICE) ?: run {
+@@ -1018,33 +1041,53 @@ class BleMeshService(private val context: Context) {
+             onBleDebug?.invoke("writeFail", "addr=$addr reason=too_large size=${data.size}")
+             return false
+         }
+-        return try {
+-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+-                val rc = gatt.writeCharacteristic(char, data,
+-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+-                if (rc != BluetoothStatusCodes.SUCCESS) {
+-                    onBleDebug?.invoke("writeFail",
+-                        "addr=$addr reason=${writeStatusName(rc)} size=${data.size}")
+-                    false
++        val writeLock = gattWriteLocks.computeIfAbsent(addr) { Any() }
++        return synchronized(writeLock) {
++            val pending = PendingGattWrite()
++            pendingGattWrites[gatt] = pending
++            try {
++                val enqueued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                    val rc = gatt.writeCharacteristic(char, data,
++                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
++                    if (rc != BluetoothStatusCodes.SUCCESS) {
++                        onBleDebug?.invoke("writeFail",
++                            "addr=$addr reason=${writeStatusName(rc)} size=${data.size}")
++                        false
++                    } else true
+                 } else {
+-                    onBleDebug?.invoke("writeEnqueued", "addr=$addr size=${data.size}")
+-                    true
++                    @Suppress("DEPRECATION")
++                    char.value = data
++                    char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
++                    @Suppress("DEPRECATION")
++                    gatt.writeCharacteristic(char)
+                 }
+-            } else {
+-                @Suppress("DEPRECATION")
+-                char.value = data
+-                char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+-                @Suppress("DEPRECATION")
+-                val ok = gatt.writeCharacteristic(char)
+-                onBleDebug?.invoke(
+-                    if (ok) "writeEnqueued" else "writeFail",
+-                    "addr=$addr legacyApi=true size=${data.size}")
+-                ok
++                if (!enqueued) {
++                    pendingGattWrites.remove(gatt, pending)
++                    return@synchronized false
++                }
++                onBleDebug?.invoke("writeEnqueued", "addr=$addr size=${data.size}")
++
++                val callbackArrived = pending.completed.await(
++                    gattWriteAckTimeoutMs, TimeUnit.MILLISECONDS)
++                pendingGattWrites.remove(gatt, pending)
++                if (!callbackArrived) {
++                    Log.w(TAG, "writeRawToGatt: ACK timeout for $addr")
++                    onBleDebug?.invoke("writeNotAcked",
++                        "addr=$addr status=timeout size=${data.size}")
++                    return@synchronized false
++                }
++                pending.status == BluetoothGatt.GATT_SUCCESS
++            } catch (e: InterruptedException) {
++                Thread.currentThread().interrupt()
++                pendingGattWrites.remove(gatt, pending)
++                onBleDebug?.invoke("writeFail", "addr=$addr reason=interrupted")
++                false
++            } catch (e: IllegalArgumentException) {
++                pendingGattWrites.remove(gatt, pending)
++                Log.e(TAG, "writeRawToGatt: IllegalArgumentException: ${e.message}")
++                onBleDebug?.invoke("writeFail", "addr=$addr reason=illegal_arg ${e.message}")
++                false
+             }
+-        } catch (e: IllegalArgumentException) {
+-            Log.e(TAG, "writeRawToGatt: IllegalArgumentException: ${e.message}")
+-            onBleDebug?.invoke("writeFail", "addr=$addr reason=illegal_arg ${e.message}")
+-            false
+         }
+     }
+ 
+@@ -1072,21 +1115,14 @@ class BleMeshService(private val context: Context) {
+             )
+             val pktBytes = pkt.toBytes()
+             Log.d(TAG, "  chunk[$idx/$total] = ${pktBytes.size} bytes")
+-            // WRITE_TYPE_DEFAULTは前の書き込みのATT応答が返るまで次の書き込みを
+-            // 受け付けないことがあるため、一定間隔を空けても失敗した場合は
+-            // 短い待機を挟んで数回リトライする(固定のThread.sleepだけに頼らない)。
+-            var ok = false
+-            for (attempt in 1..3) {
+-                if (writeRawToGatt(gatt, pktBytes)) { ok = true; break }
+-                Log.w(TAG, "  chunk[$idx/$total] write busy/failed, retry $attempt/3")
+-                Thread.sleep(150L * attempt)
+-            }
+-            if (!ok) {
+-                Log.e(TAG, "writeMessageToGatt: chunk $idx send failed after retries")
++            // 各writeはonCharacteristicWriteまで待つ。失敗したGATT上で同じ
++            // チャンクを即再投入すると、遅延callbackを次のwriteの成功と誤認し得るため
++            // この転送は中止し、sendToAddress側の再接続へ任せる。
++            if (!writeRawToGatt(gatt, pktBytes)) {
++                Log.e(TAG, "writeMessageToGatt: chunk $idx send failed")
+                 return false
+             }
+-            // 連続書き込みの間にわずかなウェイトを入れてGATTキューを詰まらせない
+-            Thread.sleep(100)
++            // onCharacteristicWriteの完了後にのみ次へ進むため固定sleepは不要。
+         }
+         return true
+     }
+diff --git a/docs/TRANSPORT_DEVICE_TEST.md b/docs/TRANSPORT_DEVICE_TEST.md
+new file mode 100644
+index 0000000..6ce99a8
+--- /dev/null
++++ b/docs/TRANSPORT_DEVICE_TEST.md
+@@ -0,0 +1,45 @@
++# Transport device test
++
++対象は Pixel 6a と Xiaomi XIG03 の2台。1台のPCへ同時接続してよい。
++この変更では古いNIP-17 inbox情報を持たない相手との互換性を確認するため、
++両端末を同じAPKへ更新してから試験する。
++
++## 準備
++
++1. GitHub Actions の `immunechat-debug-apk` から `app-debug.apk` を取得する。
++2. 2台を接続し、`adb devices -l` で各serialを確認する。
++3. 各端末へ `adb -s <serial> install -r app-debug.apk` で導入する。
++4. ログを消去する。
++
++```text
++adb -s <pixel-serial> logcat -c
++adb -s <xiaomi-serial> logcat -c
++```
++
++別々のターミナルで次を開始する。
++
++```text
++adb -s <pixel-serial> logcat -v threadtime > pixel-transport.txt
++adb -s <xiaomi-serial> logcat -v threadtime > xiaomi-transport.txt
++```
++
++## 順序
++
++1. 両端末を起動し、Nostrログに `publishDmRelayList` と `subscribeDMs` が出ること。
++2. 新規アカウント同士で接続申請・承認を行い、両側で同じ表示名になること。
++3. 短文を各方向へ5件送信し、順序・重複・`送信中` の残留を確認する。
++4. 一方を機内モードにして短文2件を送信後、復帰させる。各IDが一度だけ届くこと。
++5. 54KB、89KB、500KB程度の画像を各方向へ1枚ずつ送る。
++6. 画像送信直後に短文を送り、制御メッセージが画像の再送に塞がれないこと。
++7. 受信側で相手をブロックし、再発見・接続応答・メッセージで連絡先が復活しないこと。
++8. 両端末を再起動し、古い未送信項目が二重送信されないこと。
++
++## 注目するログ
++
++- Nostr: `publishDmRelayList`, `gift wrap受信`, `DM復号OK`, `relay ACK OK`
++- Outbox: `retryAckWaiting`, `ACK received`, `markSendFailed`
++- BLE: `writeEnqueued`, `writeAcked`, `writeNotAcked`, `chunk send failed`
++- ブロック: `blocked peer discovery ignored`, `message from blocked peer discarded`
++
++失敗時は、操作時刻、送信側、メッセージまたは画像名、画面表示と、両端末のログを
++同じ組として保存する。
+diff --git a/package-lock.json b/package-lock.json
+index 8e7dce9..dd9166e 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -32,7 +32,7 @@
+         "libsodium-wrappers": "^0.7.15",
+         "marked": "^12.0.0",
+         "ngeohash": "^0.6.3",
+-        "nostr-tools": "^2.7.0",
++        "nostr-tools": "2.23.5",
+         "qrcode": "^1.5.3",
+         "vue-i18n": "^9.13.0",
+         "vue-router": "^4.3.0"
+diff --git a/package.json b/package.json
+index 15524ba..e18b49f 100644
+--- a/package.json
++++ b/package.json
+@@ -6,6 +6,8 @@
+     "dev": "vite",
+     "build": "node node_modules/vue-tsc/bin/vue-tsc.js --noEmit && node node_modules/vite/bin/vite.js build",
+     "preview": "vite preview",
++    "test": "npm run test:social",
++    "test:social": "node tests/social/build.mjs && node tests/social/social.test.mjs",
+     "lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix --ignore-path .gitignore",
+     "cap:sync": "npx cap sync android",
+     "cap:open": "npx cap open android",
+@@ -36,7 +38,7 @@
+     "libsodium-wrappers": "^0.7.15",
+     "marked": "^12.0.0",
+     "ngeohash": "^0.6.3",
+-    "nostr-tools": "^2.7.0",
++    "nostr-tools": "2.23.5",
+     "qrcode": "^1.5.3",
+     "vue-i18n": "^9.13.0",
+     "vue-router": "^4.3.0"
+diff --git a/src/App.vue b/src/App.vue
+index 922cf85..ad1eaf8 100644
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -62,7 +62,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
+ import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
+ import { debugLogger } from '@/services/debugLogger'
+ import { WifiAware } from '@/plugins/WifiAware'
+-import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered } from '@/composables/useTransport'
++import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
+ import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks } from '@/composables/useWifiAware'
+ import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
+ 
+@@ -91,7 +91,8 @@ async function acceptRequest() {
+     const req = incomingRequest.value
+     if (req.transport === 'ble' && req.fromDeviceAddress) {
+       // BLE経由で承認を返す
+-      await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
++      const sent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
++      if (!sent) throw new Error('BLE接続承認を相手へ送信できませんでした')
+       // BLEアドレスをpeerCapabilitiesに登録（承認後すぐに送信できるようにする）
+       updatePeerBle(req.fromPubkey, req.fromDeviceAddress)
+       debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
+@@ -139,6 +140,10 @@ async function rejectRequest() {
+ 
+ // ── 接続リクエスト受信ハンドラ（共通） ──
+ function handleIncomingRequest(req: IncomingRequestState) {
++  if ((conversationsStore.blockList as Set<string>).has(req.fromPubkey)) {
++    debugLogger.info('APP', `connect request from blocked peer discarded: ${req.fromPubkey.slice(0,16)}`)
++    return
++  }
+   if (settingsStore.settings.connectionNotificationsEnabled === false) return
+   incomingRequest.value = req
+   showConnectDialog.value = true
+@@ -147,6 +152,10 @@ function handleIncomingRequest(req: IncomingRequestState) {
+ 
+ // ── 接続応答受信ハンドラ（共通） ──
+ async function handleConnectResponse(fromPubkey: string, accepted: boolean) {
++  if ((conversationsStore.blockList as Set<string>).has(fromPubkey)) {
++    debugLogger.info('APP', `connect response from blocked peer discarded: ${fromPubkey.slice(0,16)}`)
++    return
++  }
+   const contact = conversationsStore.contacts.get(fromPubkey)
+   const name = contact?.displayName ?? fromPubkey.slice(0, 12)
+   ;(await toastController.create({
+@@ -231,6 +240,12 @@ function resolvePeerProfile(peerId: string): Promise<void> {
+ 
+ async function handleBlePeerFound(peer: NearbyBLEPeer) {
+   if (!peer.pubkey) return
++  // ブロックはプロフィールの作成・更新、Capability登録、Outbox再送より先に判定する。
++  // ここを後段に置くと、ブロック済み端末を発見しただけで仮連絡先が復活し得る。
++  if ((conversationsStore.blockList as Set<string>).has(peer.pubkey)) {
++    debugLogger.debug('APP', `blocked peer discovery ignored: ${peer.pubkey.slice(0,16)}`)
++    return
++  }
+   // プロフィール保存はACK再送のデバウンスより前に行う。NAN SSIから得た名前を
+   // BLEの直前イベントに遮られて捨てないため。
+   if (peer.displayName || peer.handle) {
+@@ -283,8 +298,7 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
+   // }
+   // Capability マップ更新（BLEアドレスを登録）
+   if (peer.deviceAddress) updatePeerBle(peer.pubkey, peer.deviceAddress)
+-  // 保留キューにこの相手へのメッセージがあれば送信
+-  await conversationsStore.flushPendingQueue(peer.pubkey)
++  // Outboxの再送所有者はretryAckWaitingだけ。二重キューは使わない。
+   await conversationsStore.retryAckWaiting(peer.pubkey)
+ }
+ 
+@@ -316,11 +330,27 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
+     const bleAddr = bleService.getDeviceAddressByPubkey(peerId)
+     if (bleAddr) {
+       // BLE: t:'ack' パケット(ネイティブ通知の対象外)
+-      await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
+-      debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
++      const sent = await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
++      if (sent) {
++        debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
++        return
++      }
++      debugLogger.warn('BLE', `ack send failed (ble) — trying Nostr`)
++    }
++    // ローカル経路が無くてもNostrでアプリレベルACKを返す。
++    // transportSend単体はOutboxへ登録しないため、ACK-of-ACKループは発生しない。
++    const ackMid = `ack_${originalMsgId}_${Math.random().toString(36).slice(2, 8)}`
++    const via = await transportSend(
++      peerId,
++      JSON.stringify({ type: 'ack', mid: originalMsgId }),
++      ackMid,
++      { allowNostr: true, preferNostr: true },
++    )
++    if (via) {
++      debugLogger.debug('APP', `ack sent (${via}) for ${originalMsgId.slice(0,16)}`)
+       return
+     }
+-    debugLogger.debug('APP', `ack skipped (no local transport) for ${originalMsgId.slice(0,16)}`)
++    debugLogger.warn('APP', `ack send failed (no route) for ${originalMsgId.slice(0,16)}`)
+   } catch (e) {
+     debugLogger.warn('APP', `sendDeliveryAck failed: ${e}`)
+   }
+@@ -328,6 +358,12 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
+ 
+ // ── BLE経由チャットメッセージ受信 ──
+ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
++  // 全トランスポート共通の受信ポリシー境界。保存・ACK・通知より先に判定する。
++  if ((conversationsStore.blockList as Set<string>).has(msg.fromPubkey)) {
++    debugLogger.info('APP', `inbound message from blocked peer discarded`,
++      `peer=${msg.fromPubkey.slice(0,16)} via=${msg.transport ?? 'ble'}`)
++    return
++  }
+   debugLogger.info('APP', `inbound message from ${msg.fromPubkey.slice(0,16)}`, `via=${msg.transport ?? 'ble'}`)
+   // 復号済みコンテンツの内包JSON型ルーティング(全トランスポート共通)
+   if (msg.content.startsWith('{')) {
+@@ -666,7 +702,7 @@ async function initializeWithAccount(acc: any) {
+             discoveredAt: Date.now(),
+             transport: 'wifiaware',  // WiFi Aware経由での発見
+           })
+-          // 保留メッセージの送出はhandleBlePeerFound内のflushPendingQueueが行う
++          // 保留メッセージの送出はhandleBlePeerFound内のretryAckWaitingが行う
+           // (以前はここでも直呼びしており全件が二重送信されていた)
+         })
+         await WifiAware.addListener('messageReceived', async (data) => {
+@@ -951,22 +987,6 @@ async function initializeWithAccount(acc: any) {
+     nostrService.subscribeDMs(
+       Math.floor((Date.now() - 7 * 24 * 60 * 60 * 1000) / 1000),
+       async (event, plaintext) => {
+-        const conv = conversationsStore.getOrCreateConversation(event.pubkey)
+-        // Nostr経由の取り消し通知
+-        if (plaintext.startsWith('{')) {
+-          try {
+-            const parsed = JSON.parse(plaintext)
+-            if (parsed.type === 'immunechat_retract' && parsed.msgId) {
+-              const msgs = conversationsStore.getMessages(conv.id)
+-              const target = msgs.find((m: any) => m.id === parsed.msgId)
+-              if (target) {
+-                await conversationsStore.markRetracted(conv.id, parsed.msgId)
+-                debugLogger.info('NOSTR', `retract applied: ${parsed.msgId}`)
+-              }
+-              return
+-            }
+-          } catch { /* 通常DM */ }
+-        }
+         // _mid が埋め込まれている場合は展開（BLE同時送信との重複排除）
+         let finalContent = plaintext
+         let canonicalId = event.id
+@@ -982,32 +1002,21 @@ async function initializeWithAccount(acc: any) {
+         const isMedia = finalContent.startsWith('__IMG__') || finalContent.startsWith('__FILE__')
+         debugLogger.success('NOSTR', `DM received from ${event.pubkey.slice(0,16)}`,
+           `size=${finalContent.length}B media=${isMedia}`)
+-        const isNewNostr = await conversationsStore.addMessage(conv.id, {
+-          id: canonicalId,
+-          senderPubkey: event.pubkey,
+-          senderPublicKey: event.pubkey,
+-          recipientPubkey: '',
+-          conversationId: conv.id,
++        // BLE/Awareと同じ入口へ合流させ、ブロック・重複排除・ACK・通知を
++        // 全トランスポートで同じ順序にする。
++        await handleBleMessage({
++          fromPubkey: event.pubkey,
+           content: finalContent,
+-          attachments: [],
+-          read: false,
+-          status: 'delivered',
++          mid: canonicalId,
++          ts: event.created_at * 1000,
+           transport: 'nostr',
+-          createdAt: event.created_at * 1000,
+         })
+-        // 重複メッセージは通知しない
+-        if (!isNewNostr) return
+-        // アクティブチャット時: 既読にして通知しない
+-        if (activeChatPubkey.value === event.pubkey) {
+-          await conversationsStore.markAsRead(conv.id)
+-        } else {
+-          await sendMessageNotification(event.pubkey, isMedia ? '📎 画像' : plaintext.slice(0, 40))
+-        }
+       },
+     )
+ 
+-    // プロフィール再公開（失敗しても続行）
++    // プロフィールとNIP-17 Inboxリレーを再公開（失敗しても続行）
+     nostrService.publishProfile().catch(() => {})
++    nostrService.publishDmRelayList().catch(() => {})
+ }
+ 
+ </script>
+diff --git a/src/pages/chat/ChatPage.vue b/src/pages/chat/ChatPage.vue
+index d382d91..ce7878f 100644
+--- a/src/pages/chat/ChatPage.vue
++++ b/src/pages/chat/ChatPage.vue
+@@ -468,11 +468,8 @@ async function sendMessage() {
+ 
+ async function retryMessage(msg: any) {
+   if (!msg || msg.status !== 'pending') return
+-  await conversationsStore.flushPendingQueue(peerPubkey.value)
+-  const msgs = conversationsStore.getMessages(conversation.value.id)
+-  const target = msgs.find((m: any) => m.id === msg.id)
+-  if (!target || target.status !== 'pending') return
+-  // flushPendingQueueで送れなかった場合、同じmessage idのまま再送を試みる
++  const target = msg
++  // 同じmessage idのまま、利用者操作による即時再送を1回だけ試みる。
+   // (conversationsStore.sendMessageを再度呼ぶと別IDの新規メッセージが複製されてしまうため使わない)
+   const deviceAddress = bleService.getDeviceAddressByPubkey(peerPubkey.value)
+   const usedTransport = await transport.sendMessage({
+diff --git a/src/services/bleMessaging.ts b/src/services/bleMessaging.ts
+index a0247de..2231522 100644
+--- a/src/services/bleMessaging.ts
++++ b/src/services/bleMessaging.ts
+@@ -3,7 +3,7 @@
+  *
+  * 【2026-07-18 v3 全面書き換え】後方互換なし。全端末を同時に更新すること。
+  *
+- * MeshMessage.payload = Base64(JSON):
++ * MeshMessage.payload = JSON:
+  *   { v: 3, t: 'msg'|'ack'|'cr'|'ca'|'cd'|'sync', c: <ENCv2 sealed>, mid?: string }
+  *
+  * 変更点:
+@@ -80,10 +80,16 @@ export class BleMessagingService {
+ 
+     let payload: BlePayload
+     try {
+-      payload = JSON.parse(this._fromBase64(msg.payload))
++      payload = JSON.parse(msg.payload)
+     } catch {
+-      debugLogger.warn('BLE', 'BleMessaging: unparsable payload — discarded')
+-      return
++      // 移行中に残っているv3 Base64(JSON)だけは受信互換を保つ。
++      try {
++        payload = JSON.parse(this._fromBase64(msg.payload))
++        debugLogger.debug('BLE', 'BleMessaging: accepted legacy outer-base64 payload')
++      } catch {
++        debugLogger.warn('BLE', 'BleMessaging: unparsable payload — discarded')
++        return
++      }
+     }
+ 
+     // v3厳格検証: バージョン・暗号化必須
+@@ -233,8 +239,9 @@ export class BleMessagingService {
+   private async _send(deviceAddress: string, dstPubkey: string, payload: BlePayload): Promise<boolean> {
+     if (!deviceAddress) return false
+     try {
+-      const b64 = this._toBase64(JSON.stringify(payload))
+-      await bleService.sendToAddress(deviceAddress, this.myPubkey, dstPubkey, b64, 'message', 3)
++      await bleService.sendToAddress(
++        deviceAddress, this.myPubkey, dstPubkey, JSON.stringify(payload), 'message', 3,
++      )
+       debugLogger.success('BLE', `BleMessaging: sent t=${payload.t}`,
+         `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
+       return true
+@@ -245,13 +252,6 @@ export class BleMessagingService {
+   }
+ 
+   // ── Unicode対応 Base64 ──
+-  private _toBase64(str: string): string {
+-    const bytes = new TextEncoder().encode(str)
+-    let binary = ''
+-    bytes.forEach(b => binary += String.fromCharCode(b))
+-    return btoa(binary)
+-  }
+-
+   private _fromBase64(b64: string): string {
+     const binary = atob(b64)
+     const bytes = new Uint8Array(binary.length)
+diff --git a/src/services/bleService.ts b/src/services/bleService.ts
+index eef2a57..15cf113 100644
+--- a/src/services/bleService.ts
++++ b/src/services/bleService.ts
+@@ -295,21 +295,15 @@ export class BleService {
+ 
+   /** pubkeyからデバイスアドレスを逆引き（BLE送信に使用） */
+   getDeviceAddressByPubkey(pubkey: string): string | undefined {
+-    for (const peer of this.peerMap.values()) {
+-      if (peer.pubkey === pubkey) return peer.deviceAddress
+-    }
+-    return undefined
++    return this.getAllDeviceAddressesByPubkey(pubkey)[0]
+   }
+ 
+-  /** pubkeyに対応する全デバイスアドレス一覧（同一pubkey複数端末対応） */
++  /** pubkeyに対応する全デバイスアドレス一覧（新しく観測した順）。 */
+   getAllDeviceAddressesByPubkey(pubkey: string): string[] {
+-    const addresses: string[] = []
+-    for (const peer of this.peerMap.values()) {
+-      if (peer.pubkey === pubkey && peer.deviceAddress) {
+-        addresses.push(peer.deviceAddress)
+-      }
+-    }
+-    return addresses
++    return [...this.peerMap.values()]
++      .filter(peer => peer.pubkey === pubkey && !!peer.deviceAddress)
++      .sort((a, b) => b.discoveredAt - a.discoveredAt)
++      .map(peer => peer.deviceAddress)
+   }
+ 
+   // ── WiFi Direct ───────────────────────────────────────────────
+diff --git a/src/services/nostrService.ts b/src/services/nostrService.ts
+index cb90b70..3348f4d 100644
+--- a/src/services/nostrService.ts
++++ b/src/services/nostrService.ts
+@@ -126,6 +126,8 @@ export class NostrService {
+   private _lastProfilePublishAt = 0
+   private _profilePublishInFlight: Promise<void> | null = null
+   private readonly _profileRepublishIntervalMs = 6 * 60 * 60_000
++  private _dmRelayCache = new Map<string, { relays: string[]; expiresAt: number }>()
++  private readonly _dmRelayCacheMs = 10 * 60_000
+ 
+   onConnectRequest?: (fromPubkey: string, payload: ConnectRequestPayload) => void
+   onConnectResponse?: (fromPubkey: string, accepted: boolean) => void
+@@ -144,6 +146,27 @@ export class NostrService {
+   }
+   setRelays(relays: string[]) { this.relays = relays.length > 0 ? relays : DEFAULT_RELAYS }
+ 
++  /** NIP-17 Inboxとして公開・購読するリレー。仕様推奨の1〜3件に制限する。 */
++  private get dmInboxRelays(): string[] {
++    return [...new Set(this.relays)].slice(0, 3)
++  }
++
++  /** pool.publish()が返すPromise配列のうち、少なくとも1リレーのOKを待つ。 */
++  private async publishAtLeastOne(relays: string[], event: Event, label: string): Promise<string> {
++    if (relays.length === 0) throw new Error(`${label}: no relay configured`)
++    const attempts = this.pool.publish(relays, event, {
++      onauth: async template => finalizeEvent(template, this.privateKeyBytes),
++    }).map(p => p.then(reason => {
++      // nostr-tools 2.23.5 は初回接続失敗を reject ではなく
++      // "connection failure: ..." という解決値で返すため、受理成功と区別する。
++      if (reason.startsWith('connection failure:')) throw new Error(reason)
++      return reason
++    }))
++    const result = await Promise.any(attempts)
++    debugLogger.success('NOSTR', `${label}: relay accepted`, String(result ?? ''))
++    return String(result ?? '')
++  }
++
+   private get privateKeyBytes(): Uint8Array {
+     if (!this.account) throw new Error('No account set')
+     return hexToBytes(this.account.privateKey)
+@@ -215,7 +238,7 @@ export class NostrService {
+     debugLogger.info('NOSTR', 'publishProfile()', `handle=${this.account.handle} lat=${lat?.toFixed(4)} to ${allRelays.length} relays`)
+     this._profilePublishInFlight = (async () => {
+       try {
+-        await this.pool.publish(allRelays, signed)
++        await this.publishAtLeastOne(allRelays, signed, 'publishProfile')
+         this._lastProfilePublishKey = publishKey
+         this._lastProfilePublishAt = Date.now()
+         debugLogger.success('NOSTR', 'publishProfile OK')
+@@ -230,6 +253,71 @@ export class NostrService {
+     }
+   }
+ 
++  /**
++   * NIP-17 kind:10050 Inboxリレー一覧を公開する。
++   * DM本体はこの一覧へだけ送り、一覧イベント自体は探索可能な広いリレー群へ複製する。
++   */
++  async publishDmRelayList(): Promise<void> {
++    if (!this.account) return
++    const inboxRelays = this.dmInboxRelays
++    if (inboxRelays.length === 0) throw new Error('No DM inbox relay configured')
++    const event = finalizeEvent({
++      kind: 10050,
++      created_at: Math.floor(Date.now() / 1000),
++      tags: inboxRelays.map(url => ['relay', url]),
++      content: '',
++    }, this.privateKeyBytes)
++    const indexRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
++    await this.publishAtLeastOne(indexRelays, event, 'publishDmRelayList')
++    this._dmRelayCache.set(this.account.publicKey, {
++      relays: inboxRelays,
++      expiresAt: Date.now() + this._dmRelayCacheMs,
++    })
++  }
++
++  /** 受信者の最新kind:10050を検証して取得する。見つからなければ送信しない。 */
++  private async fetchDmInboxRelays(publicKey: string): Promise<string[]> {
++    const cached = this._dmRelayCache.get(publicKey)
++    if (cached && cached.expiresAt > Date.now()) return cached.relays
++    const lookupRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
++    return new Promise((resolve) => {
++      let latest: Event | null = null
++      let settled = false
++      let sub: { close: () => void } | null = null
++      let timer: ReturnType<typeof setTimeout> | null = null
++      const finish = () => {
++        if (settled) return
++        settled = true
++        if (timer) clearTimeout(timer)
++        try { sub?.close() } catch { /* ignore */ }
++        const relays = latest
++          ? latest.tags
++              .filter(tag => tag[0] === 'relay' && typeof tag[1] === 'string')
++              .map(tag => tag[1])
++              .filter(url => /^wss:\/\//i.test(url))
++              .slice(0, 3)
++          : []
++        if (relays.length > 0) {
++          this._dmRelayCache.set(publicKey, {
++            relays,
++            expiresAt: Date.now() + this._dmRelayCacheMs,
++          })
++        }
++        resolve(relays)
++      }
++      sub = this.pool.subscribeMany(lookupRelays, {
++        kinds: [10050], authors: [publicKey], limit: 5,
++      }, {
++        onevent: (event) => {
++          if (event.pubkey !== publicKey || !verifyEvent(event)) return
++          if (!latest || event.created_at > latest.created_at) latest = event
++        },
++        oneose: finish,
++      })
++      timer = setTimeout(finish, 5000)
++    })
++  }
++
+   /**
+    * NIP-17 gift wrap でDMを送信する
+    * rumor(kind:14, 平文, 未署名) → seal(kind:13, 本鍵で署名しNIP-44暗号化)
+@@ -276,12 +364,19 @@ export class NostrService {
+     // していたため、実際にはリレーに届いているのに全滅と誤判定して例外を投げ、
+     // 全メッセージが保留中に落ちていた(実機ログの「relay response: (empty)」×N
+     // →「all relays failed」はすべてこの誤判定)。
+-    const allSendRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
+-    const pubResults = this.pool.publish(allSendRelays, wrap)
++    const allSendRelays = await this.fetchDmInboxRelays(recipientPublicKey)
++    if (allSendRelays.length === 0) {
++      debugLogger.warn('NOSTR', `recipient has no NIP-17 inbox relay: ${recipientPublicKey.slice(0,16)}`)
++      throw new Error('Recipient has not published a NIP-17 inbox relay list (kind 10050)')
++    }
++    const pubResults = this.pool.publish(allSendRelays, wrap, {
++      onauth: async template => finalizeEvent(template, this.privateKeyBytes),
++    })
+     let ackOk = false
+     const ackPromise = Promise.any(
+       pubResults.map((p: Promise<string>, i: number) =>
+         p.then((reason: string) => {
++          if (reason.startsWith('connection failure:')) throw new Error(reason)
+           // resolve = 受理。理由は空でも成功。
+           debugLogger.success('NOSTR', `relay OK: ${allSendRelays[i]}`, reason || '')
+           return allSendRelays[i]
+@@ -361,11 +456,11 @@ export class NostrService {
+     if (!this.account) return
+     try { this._dmSub?.close() } catch { /* ignore */ }
+     const since = Math.floor(Date.now() / 1000) - 7 * 86400
+-    const allSubRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
++    const allSubRelays = this.dmInboxRelays
+     debugLogger.info('NOSTR', `subscribeDMs(NIP-17): listening on ${allSubRelays.length} relays`, `pubkey=${this.account.publicKey.slice(0,16)}`)
+     const myPrivHex = this.account.privateKey
+     const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
+-    const sub = this.pool.subscribeMany(allSubRelays, [filter] as any, {
++    const sub = this.pool.subscribeMany(allSubRelays, filter, {
+       onevent: async (wrap) => {
+         // ── 入口ログ (2026-08-07 追加) ──────────────────────────────
+         // 従来は wrap が届いたかどうかを示すログが一切なく、
+@@ -392,7 +487,10 @@ export class NostrService {
+           // 2. seal復号: seal.pubkeyが本物の送信者
+           const rumorJson = decryptNip44(seal.content, myPrivHex, seal.pubkey)
+           const rumor = JSON.parse(rumorJson) as UnsignedEvent
+-          if (rumor.kind !== 14) return
++          if (rumor.kind !== 14 || rumor.pubkey !== seal.pubkey) {
++            debugLogger.warn('NOSTR', 'rumor sender does not match signed seal — discarding')
++            return
++          }
+           const plaintext = rumor.content
+ 
+           try {
+@@ -418,6 +516,7 @@ export class NostrService {
+           debugLogger.warn('NOSTR', 'gift wrap decode skipped', e?.message)
+         }
+       },
++      onauth: async eventTemplate => finalizeEvent(eventTemplate, this.privateKeyBytes),
+     })
+     this._dmSub = sub
+     return sub
+@@ -431,7 +530,7 @@ export class NostrService {
+     const geohash = ngeohash.encode(lat, lng, precision)
+     const filter: Filter = { kinds: [0], '#g': [geohash], since: Math.floor(Date.now() / 1000) - 86400 }
+     debugLogger.debug('NOSTR', `discovery filter g=${geohash} (precision=${precision})`)
+-    const sub = this.pool.subscribeMany(this.relays, [filter] as any, {
++    const sub = this.pool.subscribeMany(this.relays, filter, {
+       onevent: (event) => {
+         if (!verifyEvent(event)) return
+         if (event.pubkey === this.account?.publicKey) return
+@@ -458,7 +557,7 @@ export class NostrService {
+     return new Promise((resolve) => {
+       const filter: Filter = { kinds: [0], authors: [publicKey], limit: 1 }
+       let resolved = false
+-      const sub = this.pool.subscribeMany(this.relays, [filter] as any, {
++      const sub = this.pool.subscribeMany(this.relays, filter, {
+         onevent: (event) => {
+           if (resolved) return
+           // authorsフィルタはリレーを信用した場合の条件に過ぎない。
+@@ -485,10 +584,11 @@ export class NostrService {
+       let resolved = false
+       const sub = this.pool.subscribeMany(
+         allRelays,
+-        [{ kinds: [0], search: handle, limit: 10 }] as any,
++        { kinds: [0], search: handle, limit: 10 } as Filter,
+         {
+           onevent: (event) => {
+             if (resolved) return
++            if (!verifyEvent(event)) return
+             try {
+               const metadata = JSON.parse(event.content)
+               const eventHandle = (metadata.name ?? metadata.username ?? '').toLowerCase()
+@@ -531,7 +631,7 @@ export class NostrService {
+ 
+     const nip50Sub = this.pool.subscribeMany(
+       NIP50_RELAYS,
+-      [{ kinds: [0], search: trimmed, limit: 30 }] as any,
++      { kinds: [0], search: trimmed, limit: 30 } as Filter,
+       {
+         onevent: (event) => {
+           if (!verifyEvent(event)) return
+@@ -544,7 +644,7 @@ export class NostrService {
+ 
+     const localSub = this.pool.subscribeMany(
+       this.relays,
+-      [{ kinds: [0], search: trimmed, limit: 20 }] as any,
++      { kinds: [0], search: trimmed, limit: 20 } as Filter,
+       {
+         onevent: (event) => {
+           if (!verifyEvent(event)) return
+diff --git a/src/stores/conversations.ts b/src/stores/conversations.ts
+index d66bdc9..9dd9d06 100644
+--- a/src/stores/conversations.ts
++++ b/src/stores/conversations.ts
+@@ -50,8 +50,9 @@ const LEGACY_SOCIAL_TS = 1
+ 
+ export const useConversationsStore = defineStore('conversations', () => {
+   const conversations = ref<Map<string, Conversation>>(new Map())
+-  // 未送信メッセージキュー（オフライン時保留、BLE/Nostr接続時自動送信）
+-  // BLE配達確認待ちマップ（msgId → {peerPublicKey, content, attachments, sentAt, expiresAt}）
++  // 配送Outbox（msgId → 送信内容・最終試行時刻・期限）。
++  // 旧pendingQueueとACK待ちを別々に持つと同じmidが二重送信されるため、
++  // ACK_WAITING_KEYを唯一の正本として扱う。
+   const ackWaitingMap = ref<Map<string, {
+     peerPublicKey: string; content: string; attachments: any[];
+     sentAt: number; expiresAt: number;
+@@ -120,15 +121,31 @@ export const useConversationsStore = defineStore('conversations', () => {
+     if (invalidIds.length > 0) await _saveConversations()
+ 
+     debugLogger.info('APP', `load() followList restored`, `count=${followList.value.size} keys=[${Array.from(followList.value).map((k: string)=>k.slice(0,8)).join(',')}]`)
+-    // 保留キューを復元
++    // 配送Outboxを復元
+     await _loadAckWaiting()
++    // 旧pendingQueueを一度だけOutboxへ移行する。以後は二重キューを作らない。
+     const { value: queueValue } = await Preferences.get({ key: PENDING_QUEUE_KEY })
+     if (queueValue) {
+       const now = Date.now()
+-      const allQueued = JSON.parse(queueValue)
+-      // 有効期限切れを除外して復元
+-      pendingQueue.value = allQueued.filter((m: any) => m.expiresAt > now)
+-      debugLogger.info('APP', `pendingQueue restored: ${pendingQueue.value.length} msgs`)
++      const allQueued = JSON.parse(queueValue) as Array<any>
++      let migrated = 0
++      for (const item of allQueued) {
++        if (!item?.id || !item?.peerPublicKey || item.expiresAt <= now) continue
++        if (!ackWaitingMap.value.has(item.id)) {
++          ackWaitingMap.value.set(item.id, {
++            peerPublicKey: item.peerPublicKey,
++            content: item.content ?? '',
++            attachments: item.attachments ?? [],
++            sentAt: item.createdAt ?? 0,
++            expiresAt: item.expiresAt,
++          })
++          migrated++
++        }
++      }
++      pendingQueue.value = []
++      await _saveAckWaiting()
++      await Preferences.remove({ key: PENDING_QUEUE_KEY })
++      debugLogger.info('APP', `legacy pendingQueue migrated to outbox: ${migrated} msgs`)
+     }
+     // 各会話のメッセージを復元(SQLite)
+     for (const conv of conversations.value.values()) {
+@@ -406,10 +423,10 @@ export const useConversationsStore = defineStore('conversations', () => {
+   }
+ 
+   /**
+-   * ACK待ちメッセージを再送（peerFound時に呼ぶ）
+-   * pendingQueue の flush と合わせて使う
++   * Outboxメッセージを再送（peerFound時に呼ぶ）。
++   * 同じmidの再送所有者はこの関数だけにする。
+    */
+-  // 再送クールダウン（同じメッセージを1分以内に再送しない）
++  // 再送クールダウン（同じメッセージを2分以内に再送しない）
+   const RETRY_COOLDOWN_MS = 2 * 60 * 1000
+   // 1回のpeerFoundで再送する最大件数（GATT輻輳防止）
+   const RETRY_MAX_PER_PEER = 1
+@@ -422,7 +439,7 @@ export const useConversationsStore = defineStore('conversations', () => {
+       .filter(([, v]) => {
+         if (v.peerPublicKey !== targetPubkey) return false
+         if (v.expiresAt <= now) return false
+-        // クールダウン: 最後の送信から5分未満は再送しない
++        // クールダウン: 最後の送信から2分未満は再送しない
+         if (now - v.sentAt < RETRY_COOLDOWN_MS) return false
+         return true
+       })
+@@ -451,6 +468,7 @@ export const useConversationsStore = defineStore('conversations', () => {
+         })
+         if (via) {
+           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
++          await markSent(msgId, targetPubkey)
+         }
+         // 書き込みキューが詰まらないよう500msインターバル
+         await new Promise(r => setTimeout(r, 500))
+@@ -575,10 +593,6 @@ export const useConversationsStore = defineStore('conversations', () => {
+     if (!msg || (msg.status !== 'sending' && msg.status !== 'pending')) return
+     msg.status = 'sent'
+     await _saveMessages(conv.id, msgs)
+-    if (pendingQueue.value.some(m => m.id === messageId)) {
+-      pendingQueue.value = pendingQueue.value.filter(m => m.id !== messageId)
+-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
+-    }
+   }
+ 
+   async function markSendFailed(messageId: string, peerPublicKey: string) {
+@@ -591,6 +605,8 @@ export const useConversationsStore = defineStore('conversations', () => {
+       // 「なし（保留しない)」設定: 保留せず失敗のまま
+       msg.status = 'failed' as any
+       await _saveMessages(conv.id, msgs)
++      ackWaitingMap.value.delete(messageId)
++      await _saveAckWaiting()
+       debugLogger.warn('APP', `markSendFailed: retention=0, giving up on ${messageId.slice(0,16)}`)
+       return
+     }
+@@ -599,56 +615,26 @@ export const useConversationsStore = defineStore('conversations', () => {
+     await _saveMessages(conv.id, msgs)
+ 
+     const now = Date.now()
+-    if (!pendingQueue.value.some(m => m.id === messageId)) {
+-      pendingQueue.value = [...pendingQueue.value, {
+-        id: messageId,
+-        peerPublicKey,
+-        content: msg.content,
+-        attachments: msg.attachments ?? [],
+-        createdAt: now,
+-        expiresAt: now + _pendingRetentionMs,
+-      }]
+-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
+-    }
+-    debugLogger.warn('APP', `markSendFailed: queued ${messageId.slice(0,16)} for retry`, `retentionMs=${_pendingRetentionMs}`)
++    const existing = ackWaitingMap.value.get(messageId)
++    ackWaitingMap.value.set(messageId, {
++      peerPublicKey,
++      content: existing?.content ?? msg.content,
++      attachments: existing?.attachments ?? msg.attachments ?? [],
++      sentAt: existing?.sentAt ?? now,
++      expiresAt: Math.max(existing?.expiresAt ?? 0, now + _pendingRetentionMs),
++    })
++    await _saveAckWaiting()
++    debugLogger.warn('APP', `markSendFailed: kept ${messageId.slice(0,16)} in outbox`, `retentionMs=${_pendingRetentionMs}`)
+   }
+ 
+-  const flushInFlight = new Set<string>()
+-
++  /** 旧API互換。配送正本はACK_WAITING_KEYだけなので同じ再送関数へ委譲する。 */
+   async function flushPendingQueue(targetPubkey?: string) {
+-    const now = Date.now()
+-    const toSend = pendingQueue.value.filter(m =>
+-      m.expiresAt > now && (!targetPubkey || m.peerPublicKey === targetPubkey)
+-    )
+-    if (toSend.length === 0) return
+-    // 多重実行防止(以前はpeerDiscoveredとpeerFoundの両方から呼ばれ全件が二重送信されていた)
+-    const flightKey = targetPubkey ?? '__all__'
+-    if (flushInFlight.has(flightKey)) return
+-    flushInFlight.add(flightKey)
+-    try {
+-    debugLogger.info('APP', `flushPendingQueue: ${toSend.length} msgs`, targetPubkey?.slice(0,16) ?? 'all')
+-    const sentIds: string[] = []
+-    for (const item of toSend) {
+-      // 2026-07-18: 統一送信経路に一本化。
+-      // 以前は生のWifiAware.sendMessageを直接呼んでおり「暗号化なし・
+-      // チャンク分割なし」= 255B超で即死 or 平文送信になっていた。
+-      const via = await transportSend(item.peerPublicKey, item.content, item.id)
+-      const ok = via !== null
+-      if (ok) debugLogger.success('APP', `pending → ${via} OK: ${item.id.slice(0,16)}`)
+-      if (ok) {
+-        sentIds.push(item.id)
+-        const conv = getOrCreateConversation(item.peerPublicKey)
+-        const msgs = messages.value.get(conv.id) ?? []
+-        const m = msgs.find(x => x.id === item.id)
+-        if (m) { m.status = 'sent'; await _saveMessages(conv.id, msgs) }
+-        debugLogger.success('APP', `pending msg sent to ${item.peerPublicKey.slice(0,16)}`)
+-      }
+-    }
+-    pendingQueue.value = pendingQueue.value.filter(m => !sentIds.includes(m.id))
+-    await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) })
+-    } finally {
+-      flushInFlight.delete(flightKey)
++    if (targetPubkey) {
++      await retryAckWaiting(targetPubkey)
++      return
+     }
++    const peers = new Set([...ackWaitingMap.value.values()].map(v => v.peerPublicKey))
++    for (const peer of peers) await retryAckWaiting(peer)
+   }
+ 
+   // ---------- メッセージ取り消し ----------
+diff --git a/tests/social/social.test.mjs b/tests/social/social.test.mjs
+index ba1211b..7e61e21 100644
+--- a/tests/social/social.test.mjs
++++ b/tests/social/social.test.mjs
+@@ -186,6 +186,47 @@ async function run() {
+     check('解除済みは配列に含まれない', !saved.following.includes(B))
+   }
+ 
++  // ────────────────────────────────────────────────────────────
++  console.log('\n[T12] 旧pendingQueueは単一Outboxへ一度だけ移行される')
++  __reset()
++  {
++    const { Preferences } = await import('./bundle.mjs')
++    const expiresAt = Date.now() + 60_000
++    await Preferences.set({
++      key: 'immunechat_pending_queue',
++      value: JSON.stringify([{
++        id: 'legacy-mid', peerPublicKey: A, content: 'legacy', attachments: [],
++        createdAt: 123, expiresAt,
++      }]),
++    })
++    const s = freshStore(); await s.load()
++    check('旧pendingがOutboxへ移行', s.ackWaitingMap.has('legacy-mid'))
++    check('二重pendingQueueは空', s.pendingQueue.length === 0)
++    check('旧Preferencesキーを削除', (await Preferences.get({ key: 'immunechat_pending_queue' })).value === null)
++  }
++
++  // ────────────────────────────────────────────────────────────
++  console.log('\n[T13] 送信失敗でも同じmidを二重キューへ登録しない')
++  __reset()
++  {
++    const s = freshStore()
++    const mid = await s.sendMessage(A, 'hello')
++    await s.markSendFailed(mid, A)
++    check('Outboxに1件だけ残る', s.ackWaitingMap.size === 1 && s.ackWaitingMap.has(mid))
++    check('pendingQueueには追加されない', s.pendingQueue.length === 0)
++  }
++
++  // ────────────────────────────────────────────────────────────
++  console.log('\n[T14] 保留なし設定ではOutboxも終了する')
++  __reset()
++  {
++    const s = freshStore()
++    s.setPendingRetention(0)
++    const mid = await s.sendMessage(A, 'no retry')
++    await s.markSendFailed(mid, A)
++    check('失敗後にOutboxから削除', !s.ackWaitingMap.has(mid))
++  }
++
+   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)
+   process.exit(fail === 0 ? 0 : 1)
+ }
