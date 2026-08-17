@@ -14,7 +14,7 @@
  *   これは別途「会話ごとの受信用ローテーション鍵」で対応する(次のステップ)。
  */
 import {
-  generateSecretKey, getPublicKey, finalizeEvent, verifyEvent,
+  generateSecretKey, getPublicKey, getEventHash, finalizeEvent, verifyEvent,
   SimplePool,
   type Filter, type Event, type UnsignedEvent,
 } from 'nostr-tools'
@@ -22,6 +22,7 @@ import ngeohash from 'ngeohash'
 import type { Account, PeerProfile } from '@/types'
 import { debugLogger } from './debugLogger'
 import { encryptNip44, decryptNip44, generateKeyPair } from './crypto'
+import { Preferences } from '@capacitor/preferences'
 
 export const CONNECT_REQUEST_TYPE = 'immunechat_connect_request'
 export const CONNECT_ACCEPT_TYPE  = 'immunechat_connect_accept'
@@ -32,7 +33,25 @@ export interface ConnectRequestPayload {
   displayName: string
   handle: string
   avatarUri?: string
+  /** v2: retries and responses for one logical request share this id. */
+  requestId?: string
+  createdAt?: number
+  expiresAt?: number
 }
+
+export interface ConnectResponsePayload {
+  type: typeof CONNECT_ACCEPT_TYPE | typeof CONNECT_REJECT_TYPE
+  requestId?: string
+  createdAt?: number
+  expiresAt?: number
+}
+
+type RumorEvent = UnsignedEvent & { id?: string }
+
+const CONNECT_CONTROL_TTL_MS = 24 * 60 * 60_000
+const SEEN_WRAP_LIMIT = 4096
+const SEEN_WRAP_KEY_PREFIX = 'immunechat_nostr_seen_wraps_v1:'
+const PENDING_CONNECT_KEY_PREFIX = 'immunechat_pending_connect_v1:'
 
 function hexToBytes(hex: string): Uint8Array {
   const arr = new Uint8Array(hex.length / 2)
@@ -129,8 +148,8 @@ export class NostrService {
   private _dmRelayCache = new Map<string, { relays: string[]; expiresAt: number }>()
   private readonly _dmRelayCacheMs = 10 * 60_000
 
-  onConnectRequest?: (fromPubkey: string, payload: ConnectRequestPayload) => void
-  onConnectResponse?: (fromPubkey: string, accepted: boolean) => void
+  onConnectRequest?: (fromPubkey: string, payload: ConnectRequestPayload) => void | Promise<void>
+  onConnectResponse?: (fromPubkey: string, accepted: boolean, payload?: ConnectResponsePayload) => void | Promise<void>
 
   constructor(relays: string[] = DEFAULT_RELAYS) {
     this.pool = new SimplePool()
@@ -141,6 +160,9 @@ export class NostrService {
     if (this.account?.publicKey !== account.publicKey) {
       this._lastProfilePublishKey = ''
       this._lastProfilePublishAt = 0
+      this._resetInboundLedger()
+      this._pendingConnectLoadedFor = ''
+      this._pendingConnect.clear()
     }
     this.account = account
   }
@@ -334,13 +356,16 @@ export class NostrService {
       `relays=${this.relays.length}`)
 
     // 1. rumor: 実際のメッセージ本体。平文のまま・署名なし（seal/wrapの暗号化で保護される）
-    const rumor: UnsignedEvent = {
+    const rumorTemplate: UnsignedEvent = {
       kind: 14,
       created_at: Math.floor(Date.now() / 1000), // 表示順のため実時刻を保持
       tags: [['p', recipientPublicKey]],
       content: plaintext,
       pubkey: senderPubkey,
     }
+    // NIP-17 kind:14 is unsigned, but its canonical id is still required and is
+    // the stable logical identity beneath independently generated gift wraps.
+    const rumor = { ...rumorTemplate, id: getEventHash(rumorTemplate) }
 
     // 2. seal: rumorをNIP-44で暗号化し、送信者の本鍵で署名する
     const sealContent = encryptNip44(JSON.stringify(rumor), senderPrivHex, recipientPublicKey)
@@ -396,19 +421,34 @@ export class NostrService {
     return wrap
   }
 
-  async sendConnectionRequest(recipientPublicKey: string): Promise<void> {
+  async sendConnectionRequest(recipientPublicKey: string): Promise<string> {
     if (!this.account) throw new Error('No account set')
+    await this._ensurePendingConnectLoaded()
+    const now = Date.now()
+    const requestId = `cr_${Buffer.from(generateSecretKey()).toString('hex').slice(0, 24)}`
     const payload: ConnectRequestPayload = {
       type: CONNECT_REQUEST_TYPE,
       displayName: this.account.displayName,
       handle: this.account.handle,
       avatarUri: this.account.avatarUri,
+      requestId,
+      createdAt: now,
+      expiresAt: now + CONNECT_CONTROL_TTL_MS,
     }
+    this._pendingConnect.set(recipientPublicKey, { requestId, expiresAt: payload.expiresAt! })
+    await this._savePendingConnect()
     await this.sendEncryptedDM(recipientPublicKey, JSON.stringify(payload))
+    return requestId
   }
 
-  async sendConnectionResponse(recipientPublicKey: string, accepted: boolean): Promise<void> {
-    const payload = { type: accepted ? CONNECT_ACCEPT_TYPE : CONNECT_REJECT_TYPE }
+  async sendConnectionResponse(recipientPublicKey: string, accepted: boolean, requestId?: string): Promise<void> {
+    const now = Date.now()
+    const payload: ConnectResponsePayload = {
+      type: accepted ? CONNECT_ACCEPT_TYPE : CONNECT_REJECT_TYPE,
+      requestId,
+      createdAt: now,
+      expiresAt: now + CONNECT_CONTROL_TTL_MS,
+    }
     await this.sendEncryptedDM(recipientPublicKey, JSON.stringify(payload))
   }
 
@@ -436,19 +476,111 @@ export class NostrService {
     if (this._dmResubTimer) clearInterval(this._dmResubTimer)
     this._dmResubTimer = setInterval(() => {
       debugLogger.debug('NOSTR', 'DM subscription refresh (5min)')
-      this._openDmSub(onMessage)
+      void this._ensureInboundLedgerLoaded().then(() => this._openDmSub(onMessage))
     }, 5 * 60_000)
-    this._openDmSub(onMessage)
+    void this._ensureInboundLedgerLoaded().then(() => this._openDmSub(onMessage))
   }
 
   private _seenWraps = new Set<string>()
+  private _seenWrapOrder: string[] = []
+  private _seenWrapsLoadedFor = ''
+  private _seenWrapLoad: Promise<void> | null = null
+  private _seenWrapSaveTimer: ReturnType<typeof setTimeout> | null = null
+  private _duplicateWrapCount = 0
+
+  private _resetInboundLedger() {
+    if (this._seenWrapSaveTimer) clearTimeout(this._seenWrapSaveTimer)
+    this._seenWrapSaveTimer = null
+    this._seenWrapLoad = null
+    this._seenWrapsLoadedFor = ''
+    this._seenWraps.clear()
+    this._seenWrapOrder = []
+    this._duplicateWrapCount = 0
+  }
+
+  private async _ensureInboundLedgerLoaded(): Promise<void> {
+    if (!this.account) return
+    const pubkey = this.account.publicKey
+    if (this._seenWrapsLoadedFor === pubkey) return
+    if (this._seenWrapLoad) return this._seenWrapLoad
+    this._seenWrapLoad = (async () => {
+      try {
+        const { value } = await Preferences.get({ key: SEEN_WRAP_KEY_PREFIX + pubkey })
+        const parsed = value ? JSON.parse(value) : []
+        const ids = Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string').slice(-SEEN_WRAP_LIMIT) : []
+        this._seenWrapOrder = ids
+        this._seenWraps = new Set(ids)
+        debugLogger.info('NOSTR', `inbound ledger restored: ${ids.length} wrap ids`)
+      } catch (e: any) {
+        this._seenWrapOrder = []
+        this._seenWraps.clear()
+        debugLogger.warn('NOSTR', 'inbound ledger restore failed; starting empty', e?.message)
+      }
+      this._seenWrapsLoadedFor = pubkey
+    })().finally(() => { this._seenWrapLoad = null })
+    return this._seenWrapLoad
+  }
+
+  private _scheduleInboundLedgerSave() {
+    if (this._seenWrapSaveTimer || !this.account) return
+    this._seenWrapSaveTimer = setTimeout(() => {
+      this._seenWrapSaveTimer = null
+      const pubkey = this.account?.publicKey
+      if (!pubkey || pubkey !== this._seenWrapsLoadedFor) return
+      void Preferences.set({
+        key: SEEN_WRAP_KEY_PREFIX + pubkey,
+        value: JSON.stringify(this._seenWrapOrder),
+      }).catch((e: any) => debugLogger.warn('NOSTR', 'inbound ledger save failed', e?.message))
+    }, 250)
+  }
+
   private _markWrapSeen(id: string): boolean {
     if (this._seenWraps.has(id)) return false
     this._seenWraps.add(id)
-    if (this._seenWraps.size > 1024) {
-      const oldest = this._seenWraps.values().next().value
+    this._seenWrapOrder.push(id)
+    if (this._seenWrapOrder.length > SEEN_WRAP_LIMIT) {
+      const oldest = this._seenWrapOrder.shift()
       if (oldest !== undefined) this._seenWraps.delete(oldest)
     }
+    this._scheduleInboundLedgerSave()
+    return true
+  }
+
+  private _pendingConnect = new Map<string, { requestId: string; expiresAt: number }>()
+  private _pendingConnectLoadedFor = ''
+
+  private async _ensurePendingConnectLoaded() {
+    if (!this.account || this._pendingConnectLoadedFor === this.account.publicKey) return
+    const { value } = await Preferences.get({ key: PENDING_CONNECT_KEY_PREFIX + this.account.publicKey })
+    const now = Date.now()
+    this._pendingConnect.clear()
+    try {
+      const parsed = value ? JSON.parse(value) as Record<string, { requestId: string; expiresAt: number }> : {}
+      for (const [peer, item] of Object.entries(parsed)) {
+        if (item?.requestId && item.expiresAt > now) this._pendingConnect.set(peer, item)
+      }
+    } catch { /* corrupted state is safely replaced on next save */ }
+    this._pendingConnectLoadedFor = this.account.publicKey
+  }
+
+  private async _savePendingConnect() {
+    if (!this.account) return
+    await Preferences.set({
+      key: PENDING_CONNECT_KEY_PREFIX + this.account.publicKey,
+      value: JSON.stringify(Object.fromEntries(this._pendingConnect)),
+    })
+  }
+
+  private async _acceptsConnectionResponse(fromPubkey: string, payload: ConnectResponsePayload): Promise<boolean> {
+    const createdAt = typeof payload.createdAt === 'number' ? payload.createdAt : Date.now()
+    const expiresAt = typeof payload.expiresAt === 'number' ? payload.expiresAt : createdAt + CONNECT_CONTROL_TTL_MS
+    if (expiresAt < Date.now()) return false
+    if (!payload.requestId) return true // legacy peer; App.vue still gates on a real state transition
+    await this._ensurePendingConnectLoaded()
+    const pending = this._pendingConnect.get(fromPubkey)
+    if (!pending || pending.requestId !== payload.requestId) return false
+    this._pendingConnect.delete(fromPubkey)
+    await this._savePendingConnect()
     return true
   }
 
@@ -467,13 +599,16 @@ export class NostrService {
         // 「リレーはACKを返すのに相手に届かない」現象(2026-08-07実測)が
         // 「そもそも配信されていない」のか「復号に失敗している」のか
         // 判別できなかった。まず到達を可視化する。
-        debugLogger.debug('NOSTR', `gift wrap受信 id=${wrap.id.slice(0, 12)}`,
-          `kind=${wrap.kind} created_at=${wrap.created_at} tags=${wrap.tags.length}`)
         // 再購読で7日窓を再取得するため、同じwrapが繰り返し届く → idで排除
         if (!this._markWrapSeen(wrap.id)) {
-          debugLogger.debug('NOSTR', `gift wrap重複 id=${wrap.id.slice(0, 12)} — スキップ`)
+          this._duplicateWrapCount++
+          if (this._duplicateWrapCount % 100 === 0) {
+            debugLogger.debug('NOSTR', `historical gift wraps skipped: ${this._duplicateWrapCount}`)
+          }
           return
         }
+        debugLogger.debug('NOSTR', `gift wrap受信 id=${wrap.id.slice(0, 12)}`,
+          `kind=${wrap.kind} created_at=${wrap.created_at} tags=${wrap.tags.length}`)
         try {
           // 1. wrap復号: wrap.pubkeyは使い捨て鍵なので中身(seal)を取り出すためだけに使う
           const sealJson = decryptNip44(wrap.content, myPrivHex, wrap.pubkey)
@@ -486,7 +621,7 @@ export class NostrService {
           }
           // 2. seal復号: seal.pubkeyが本物の送信者
           const rumorJson = decryptNip44(seal.content, myPrivHex, seal.pubkey)
-          const rumor = JSON.parse(rumorJson) as UnsignedEvent
+          const rumor = JSON.parse(rumorJson) as RumorEvent
           if (rumor.kind !== 14 || rumor.pubkey !== seal.pubkey) {
             debugLogger.warn('NOSTR', 'rumor sender does not match signed seal — discarding')
             return
@@ -496,18 +631,42 @@ export class NostrService {
           try {
             const parsed = JSON.parse(plaintext)
             if (parsed.type === CONNECT_REQUEST_TYPE) {
-              this.onConnectRequest?.(rumor.pubkey, parsed as ConnectRequestPayload)
+              const createdAt = typeof parsed.createdAt === 'number' ? parsed.createdAt : rumor.created_at * 1000
+              const expiresAt = typeof parsed.expiresAt === 'number' ? parsed.expiresAt : createdAt + CONNECT_CONTROL_TTL_MS
+              if (expiresAt < Date.now()) {
+                debugLogger.debug('NOSTR', `expired connect request skipped from ${rumor.pubkey.slice(0, 16)}`)
+                return
+              }
+              await this.onConnectRequest?.(rumor.pubkey, {
+                ...parsed,
+                requestId: parsed.requestId ?? rumor.id ?? wrap.id,
+                createdAt,
+                expiresAt,
+              } as ConnectRequestPayload)
               return
             }
             if (parsed.type === CONNECT_ACCEPT_TYPE || parsed.type === CONNECT_REJECT_TYPE) {
-              this.onConnectResponse?.(rumor.pubkey, parsed.type === CONNECT_ACCEPT_TYPE)
+              const response: ConnectResponsePayload = {
+                ...parsed,
+                createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : rumor.created_at * 1000,
+              }
+              if (!await this._acceptsConnectionResponse(rumor.pubkey, response)) {
+                debugLogger.debug('NOSTR', `stale/unsolicited connect response skipped from ${rumor.pubkey.slice(0, 16)}`)
+                return
+              }
+              await this.onConnectResponse?.(rumor.pubkey, parsed.type === CONNECT_ACCEPT_TYPE, response)
               return
             }
           } catch { /* 通常DM */ }
 
           // 呼び出し元(App.vue等)には実送信者・実時刻を持つ論理イベントを渡す
           // (wrap自体のpubkey/created_atは使い捨て鍵・ジッター済み時刻なので会話の紐付けに使えない)
-          const logicalEvent: Event = { ...wrap, pubkey: rumor.pubkey, created_at: rumor.created_at }
+          const logicalEvent: Event = {
+            ...wrap,
+            id: typeof rumor.id === 'string' ? rumor.id : wrap.id,
+            pubkey: rumor.pubkey,
+            created_at: rumor.created_at,
+          }
           debugLogger.success('NOSTR', `DM復号OK from ${rumor.pubkey.slice(0, 16)}`,
             `${plaintext.length}chars`)
           onMessage(logicalEvent, plaintext)
