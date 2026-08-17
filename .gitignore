@@ -104,4 +104,7 @@ ble-mesh-plugin/android/build/
 ble-mesh-plugin/android/.gradle/
 
 # テスト用
+tests/social/bundle.mjs
+tests/kotlin/.work/
+tests/social/bundle.mjs
 tests/kotlin/.work/
