@@ -424,6 +424,8 @@ export class NostrService {
     // 全メッセージが保留中に落ちていた(実機ログの「relay response: (empty)」×N
     // →「all relays failed」はすべてこの誤判定)。
     const allSendRelays = await this.fetchDmInboxRelays(recipientPublicKey)
+    // 設定変更中に非同期lookupが完了しても、無効化後の新しいpoolへ送らない。
+    this.requireEnabled('sendEncryptedDM:publish')
     if (allSendRelays.length === 0) {
       debugLogger.warn('NOSTR', `recipient has no NIP-17 inbox relay: ${recipientPublicKey.slice(0,16)}`)
       throw new Error('Recipient has not published a NIP-17 inbox relay list (kind 10050)')

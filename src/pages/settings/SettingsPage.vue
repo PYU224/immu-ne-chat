@@ -316,6 +316,7 @@ async function save() {
 async function onTransportModeChange() {
   await save()
   const snapshot = transportPolicy.configure(settings.value.transportMode, 'settings')
+  nostrService.setEnabled(snapshot.enabled.nostr, `settings:${snapshot.mode}`)
   debugLogger.info('POLICY', '通信モード変更を適用', JSON.stringify(snapshot))
   window.setTimeout(() => window.location.reload(), 250)
 }
