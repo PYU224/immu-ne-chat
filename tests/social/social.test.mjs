@@ -227,6 +227,20 @@ async function run() {
     check('失敗後にOutboxから削除', !s.ackWaitingMap.has(mid))
   }
 
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T15] 同じ承認の再配達はフォロー時刻を更新しない')
+  __reset()
+  {
+    const s = freshStore()
+    const firstChanged = await s.follow(A)
+    const original = s.followTimestamps.get(A)
+    await new Promise(r => setTimeout(r, 5))
+    const replayChanged = await s.follow(A)
+    check('最初の遷移だけtrue', firstChanged === true)
+    check('再配達はfalse', replayChanged === false)
+    check('LWWタイムスタンプが不変', s.followTimestamps.get(A) === original)
+  }
+
   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)
   process.exit(fail === 0 ? 0 : 1)
 }
