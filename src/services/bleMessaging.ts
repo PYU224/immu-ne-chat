@@ -24,6 +24,27 @@ import { transportPolicy } from './transportPolicy'
 
 export const BLE_PROTOCOL_VERSION = 3
 
+/**
+ * ネイティブが単発GATT書き込みで送れる上限(BleMeshService.writeMessageToGatt)。
+ * これを1バイトでも超えるとチャンク経路に入る。
+ *
+ * 実測(2026-08-14): チャンク経路は一度も成功していない。
+ * 単発に収まらない = 送れない、と等価。
+ * 判定の目安 — 単発は4〜20msで完了する。900ms前後ならチャンク経路。
+ */
+export const BLE_SINGLE_PACKET_LIMIT = 509
+
+/** MeshMessageとしてGATTに載る実バイト数を見積もる。
+ *  ネイティブの MeshMessage.toJson() と同じ構造で計算する。 */
+export function estimateWireBytes(payloadField: string, srcPubkey: string, dstPubkey: string): number {
+  const envelope = JSON.stringify({
+    msgId: '00000000-0000-0000-0000-000000000000',
+    ttl: 3, type: 'message', srcPubkey, dstPubkey, payload: '',
+  })
+  return new TextEncoder().encode(envelope).length
+    + new TextEncoder().encode(payloadField).length
+}
+
 export type BlePayloadType = 'msg' | 'ack' | 'cr' | 'ca' | 'cd' | 'sync'
 
 export interface BlePayload {
@@ -252,11 +273,21 @@ export class BleMessagingService {
   private async _send(deviceAddress: string, dstPubkey: string, payload: BlePayload): Promise<boolean> {
     if (!deviceAddress) return false
     try {
+      const field = JSON.stringify(payload)
+      // 送信サイズを必ず残す。単発経路とチャンク経路のどちらに入ったかは
+      // ログからしか判別できず、実機の受け入れ確認(HANDOFF §6.2)で使う。
+      const wire = estimateWireBytes(field, this.myPubkey, dstPubkey)
+      const oversize = wire > BLE_SINGLE_PACKET_LIMIT
+      if (oversize) {
+        debugLogger.warn('BLE',
+          `BleMessaging: ${wire}B > ${BLE_SINGLE_PACKET_LIMIT}B — チャンク経路 (t=${payload.t})`,
+          `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
+      }
       await bleService.sendToAddress(
-        deviceAddress, this.myPubkey, dstPubkey, JSON.stringify(payload), 'message', 3,
+        deviceAddress, this.myPubkey, dstPubkey, field, 'message', 3,
       )
       debugLogger.success('BLE', `BleMessaging: sent t=${payload.t}`,
-        `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
+        `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)} wire=${wire}B${oversize ? ' CHUNKED' : ''}`)
       debugLogger.trace('SUCCESS', {
         traceId: `msg:${payload.mid}`,
         operation: payload.t === 'cr' || payload.t === 'ca' || payload.t === 'cd'
