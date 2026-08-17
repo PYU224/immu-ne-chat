@@ -670,20 +670,27 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   // ---------- フォロー/ブロック ----------
 
-  async function follow(publicKey: string) {
+  async function follow(publicKey: string): Promise<boolean> {
+    if ((followTimestamps.value.get(publicKey) ?? 0) > 0) {
+      debugLogger.debug('APP', `follow() ignored (already following): ${publicKey.slice(0,16)}`)
+      return false
+    }
     followTimestamps.value.set(publicKey, Date.now())
     debugLogger.success('APP', `follow() added: ${publicKey.slice(0,16)}`, `total=${followList.value.size}`)
     const profile = contacts.value.get(publicKey)
     if (profile) profile.following = true
     await _saveContacts()
+    return true
   }
 
-  async function unfollow(publicKey: string) {
+  async function unfollow(publicKey: string): Promise<boolean> {
+    if ((followTimestamps.value.get(publicKey) ?? 0) <= 0) return false
     followTimestamps.value.set(publicKey, -Date.now())  // 負値=解除済み
     debugLogger.info('APP', `unfollow() removed: ${publicKey.slice(0,16)}`, `total=${followList.value.size}`)
     const profile = contacts.value.get(publicKey)
     if (profile) profile.following = false
     await _saveContacts()
+    return true
   }
 
   async function block(publicKey: string) {
