@@ -42,6 +42,7 @@
       <!-- ステータスサマリー -->
       <ion-toolbar class="summary-bar">
         <div class="summary-row">
+          <span class="summary-item policy">経路: {{ policy.mode }}</span>
           <span class="summary-item error">❌ {{ counts.ERROR }}</span>
           <span class="summary-item warn">⚠️ {{ counts.WARN }}</span>
           <span class="summary-item success">✅ {{ counts.SUCCESS }}</span>
@@ -69,8 +70,9 @@
             <span class="log-msg">{{ entry.msg }}</span>
           </div>
           <!-- 詳細展開 -->
-          <div v-if="selectedEntry?.id === entry.id && entry.detail" class="log-detail">
-            {{ entry.detail }}
+          <div v-if="selectedEntry?.id === entry.id && (entry.detail || entry.trace)" class="log-detail">
+            <div v-if="entry.trace">{{ JSON.stringify(entry.trace, null, 2) }}</div>
+            <div v-if="entry.detail">{{ entry.detail }}</div>
           </div>
         </div>
         <div v-if="filteredEntries.length === 0" class="empty-log">
@@ -121,9 +123,10 @@ import { Clipboard } from '@capacitor/clipboard'
 import { Share } from '@capacitor/share'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { WifiAware } from '@/plugins/WifiAware'
+import { transportPolicy } from '@/services/transportPolicy'
 
 const TAGS: LogTag[] = [
-  'BLE', 'GATT', 'NOSTR', 'WIFI', 'WIFI_AWARE', 'TRANSPORT', 'DB', 'E2EE', 'DIAG', 'APP', 'PERM',
+  'BLE', 'GATT', 'NOSTR', 'WIFI', 'WIFI_AWARE', 'TRANSPORT', 'POLICY', 'DB', 'E2EE', 'DIAG', 'APP', 'PERM',
 ]
 const LEVELS: LogLevel[] = ['ERROR', 'WARN', 'SUCCESS', 'INFO', 'DEBUG']
 
@@ -135,6 +138,7 @@ const showExport = ref(false)
 const autoScroll = ref(true)
 const contentRef = ref<any>(null)
 const logListRef = ref<HTMLElement | null>(null)
+const policy = computed(() => transportPolicy.snapshot())
 
 const filteredEntries = computed(() => {
   return allEntries.value.filter(e =>
@@ -228,6 +232,7 @@ async function shareFile() {
     }
     const json = await debugLogger.exportFullJSON({
       nativeAware,
+      transportPolicy: transportPolicy.snapshot(),
       visibleEntries: debugLogger.getAll().length,
       pageCapturedAt: new Date().toISOString(),
     })
@@ -293,6 +298,7 @@ async function shareFile() {
 .summary-item.success{ color: var(--ion-color-success); }
 .summary-item.info   { color: var(--ion-color-primary); }
 .summary-item.total  { color: var(--ion-color-medium); margin-left: auto; }
+.summary-item.policy { color: var(--ion-color-secondary); }
 .autoscroll-toggle { margin-left: 8px; --handle-height: 16px; --handle-width: 16px; height: 20px; }
 
 /* ログコンテナ */

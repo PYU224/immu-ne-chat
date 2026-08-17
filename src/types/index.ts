@@ -116,6 +116,16 @@ export type ExportFormat = 'markdown' | 'html'
 export type Language = 'ja' | 'en'
 export type Theme = 'dark' | 'light' | 'system'
 export type NostrDiscoveryRadius = 5 | 10 | 20 | 40
+/**
+ * 通信経路ポリシー。
+ * auto/local-only は利用者向け、単一経路モードは問題切り分け用。
+ */
+export type TransportMode =
+  | 'auto'
+  | 'local-only'
+  | 'ble-only'
+  | 'wifi-aware-only'
+  | 'nostr-only'
 
 export interface AppSettings {
   language: Language
@@ -138,4 +148,5 @@ export interface AppSettings {
   deviceSyncInterval?: 'off' | '1h' | '6h' | '1d'  // 同一アカウント端末間の自動同期間隔
   ogpAutoPreview?: boolean                   // リンクプレビュー自動表示（デフォルトtrue）
   messagePendingHours?: number | null        // 保留メッセージ保持時間(null=無期限, 0=保留なし)
+  transportMode?: TransportMode              // 通信経路。既定はauto
 }

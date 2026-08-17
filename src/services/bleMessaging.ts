@@ -20,29 +20,9 @@ import { bleService } from './bleService'
 import { debugLogger } from './debugLogger'
 import { sealForPeer, openFromPeer, isSealed } from './transportCrypto'
 import type { MeshMessage } from '../../ble-mesh-plugin/src/definitions'
+import { transportPolicy } from './transportPolicy'
 
 export const BLE_PROTOCOL_VERSION = 3
-
-/**
- * ネイティブが単発GATT書き込みで送れる上限(BleMeshService.writeMessageToGatt)。
- * これを1バイトでも超えるとチャンク経路に入る。
- *
- * 実測(2026-08-14): チャンク経路は一度も成功していない。
- * 単発に収まらない = 送れない、と等価。
- * 判定の目安 — 単発は4〜20msで完了する。900ms前後ならチャンク経路。
- */
-export const BLE_SINGLE_PACKET_LIMIT = 509
-
-/** MeshMessageとしてGATTに載る実バイト数を見積もる。
- *  ネイティブの MeshMessage.toJson() と同じ構造で計算する。 */
-export function estimateWireBytes(payloadField: string, srcPubkey: string, dstPubkey: string): number {
-  const envelope = JSON.stringify({
-    msgId: '00000000-0000-0000-0000-000000000000',
-    ttl: 3, type: 'message', srcPubkey, dstPubkey, payload: '',
-  })
-  return new TextEncoder().encode(envelope).length
-    + new TextEncoder().encode(payloadField).length
-}
 
 export type BlePayloadType = 'msg' | 'ack' | 'cr' | 'ca' | 'cd' | 'sync'
 
@@ -60,6 +40,7 @@ export interface IncomingBleRequest {
   handle: string
   avatarUri?: string
   transport: 'ble'
+  requestId?: string
 }
 
 export interface IncomingBleMessage {
@@ -98,6 +79,7 @@ export class BleMessagingService {
   private async handleIncoming(msg: MeshMessage, fromAddress: string, hopCount: number) {
     if (!msg.srcPubkey) return
     if (msg.type !== 'message') return  // announce等はネイティブ/別経路で処理
+    if (!transportPolicy.guard('ble', 'ble_receive', undefined, msg.srcPubkey)) return
 
     let payload: BlePayload
     try {
@@ -133,6 +115,13 @@ export class BleMessagingService {
 
     debugLogger.info('BLE', `BleMessaging: received t=${payload.t}`,
       `from=${msg.srcPubkey.slice(0, 12)} hops=${hopCount}`)
+    debugLogger.trace('INFO', {
+      traceId: payload.mid ? `msg:${payload.mid}` : debugLogger.createTraceId('ble_rx'),
+      operation: payload.t === 'cr' || payload.t === 'ca' || payload.t === 'cd'
+        ? 'connection_request' : 'receive_message',
+      stage: 'REMOTE_RECEIVED', transport: 'ble', peerPubkey: msg.srcPubkey,
+      messageId: payload.mid, requestId: payload.t === 'cr' ? payload.mid : undefined,
+    })
 
     switch (payload.t) {
       case 'msg':
@@ -169,6 +158,7 @@ export class BleMessagingService {
           handle: meta.h,
           avatarUri: meta.av,
           transport: 'ble',
+          requestId: payload.mid,
         })
         break
       }
@@ -210,13 +200,13 @@ export class BleMessagingService {
   }
 
   /** 接続承認(全既知アドレスへ) */
-  async sendConnectAccept(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._sealAndSend(deviceAddress, dstPubkey, 'ca', '{}', undefined, true)
+  async sendConnectAccept(deviceAddress: string, dstPubkey: string, requestId?: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'ca', '{}', requestId, true)
   }
 
   /** 接続拒否 */
-  async sendConnectDecline(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._sealAndSend(deviceAddress, dstPubkey, 'cd', '{}', undefined, true)
+  async sendConnectDecline(deviceAddress: string, dstPubkey: string, requestId?: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'cd', '{}', requestId, true)
   }
 
   /** 同一アカウント端末への同期ペイロード送信 */
@@ -230,6 +220,8 @@ export class BleMessagingService {
     fallbackAddress: string, dstPubkey: string, t: BlePayloadType,
     plain: string, mid: string | undefined, toAllDevices: boolean,
   ): Promise<boolean> {
+    const wireMid = mid ?? `${t}_${crypto.randomUUID()}`
+    if (!transportPolicy.guard('ble', `ble_${t}`, `msg:${wireMid}`, dstPubkey)) return false
     let sealed: string
     try {
       sealed = await sealForPeer(dstPubkey, plain)
@@ -237,7 +229,7 @@ export class BleMessagingService {
       debugLogger.error('BLE', `E2EE encrypt failed (t=${t}) — send aborted (fail-closed)`, e?.message)
       return false
     }
-    const payload: BlePayload = { v: BLE_PROTOCOL_VERSION, t, c: sealed, ...(mid ? { mid } : {}) }
+    const payload: BlePayload = { v: BLE_PROTOCOL_VERSION, t, c: sealed, mid: wireMid }
     return toAllDevices
       ? this._sendToAllDevices(fallbackAddress, dstPubkey, payload)
       : this._send(fallbackAddress, dstPubkey, payload)
@@ -260,21 +252,19 @@ export class BleMessagingService {
   private async _send(deviceAddress: string, dstPubkey: string, payload: BlePayload): Promise<boolean> {
     if (!deviceAddress) return false
     try {
-      const field = JSON.stringify(payload)
-      // 送信サイズを必ず残す。単発経路とチャンク経路のどちらに入ったかは
-      // ログからしか判別できず、実機の受け入れ確認(HANDOFF §6.2)で使う。
-      const wire = estimateWireBytes(field, this.myPubkey, dstPubkey)
-      const oversize = wire > BLE_SINGLE_PACKET_LIMIT
-      if (oversize) {
-        debugLogger.warn('BLE',
-          `BleMessaging: ${wire}B > ${BLE_SINGLE_PACKET_LIMIT}B — チャンク経路 (t=${payload.t})`,
-          `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
-      }
       await bleService.sendToAddress(
-        deviceAddress, this.myPubkey, dstPubkey, field, 'message', 3,
+        deviceAddress, this.myPubkey, dstPubkey, JSON.stringify(payload), 'message', 3,
       )
       debugLogger.success('BLE', `BleMessaging: sent t=${payload.t}`,
-        `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)} wire=${wire}B${oversize ? ' CHUNKED' : ''}`)
+        `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
+      debugLogger.trace('SUCCESS', {
+        traceId: `msg:${payload.mid}`,
+        operation: payload.t === 'cr' || payload.t === 'ca' || payload.t === 'cd'
+          ? 'connection_request' : 'send_message',
+        stage: 'TRANSPORT_ACCEPTED', transport: 'ble', peerPubkey: dstPubkey,
+        messageId: payload.mid, requestId: payload.t === 'cr' ? payload.mid : undefined,
+        outcome: 'success',
+      })
       return true
     } catch (e: any) {
       debugLogger.error('BLE', `BleMessaging: send failed t=${payload.t}`, e?.message)

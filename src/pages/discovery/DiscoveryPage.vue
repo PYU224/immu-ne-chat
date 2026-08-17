@@ -12,17 +12,17 @@
       <!-- 検索レイヤー状態バー -->
       <ion-toolbar class="layer-bar">
         <div class="layer-chips">
-          <ion-chip :color="layerStatus.wifi === 'active' ? 'success' : layerStatus.wifi === 'scanning' ? 'warning' : 'medium'" class="layer-chip">
+          <ion-chip v-if="enabledRoutes.aware" :color="layerStatus.wifi === 'active' ? 'success' : layerStatus.wifi === 'scanning' ? 'warning' : 'medium'" class="layer-chip">
             <ion-icon :icon="wifiOutline" />
             <ion-label>WiFi Aware</ion-label>
             <ion-spinner v-if="layerStatus.wifi === 'scanning'" name="dots" class="chip-spinner" />
           </ion-chip>
-          <ion-chip :color="layerStatus.ble === 'active' ? 'success' : layerStatus.ble === 'scanning' ? 'primary' : 'medium'" class="layer-chip">
+          <ion-chip v-if="enabledRoutes.ble" :color="layerStatus.ble === 'active' ? 'success' : layerStatus.ble === 'scanning' ? 'primary' : 'medium'" class="layer-chip">
             <ion-icon :icon="bluetoothOutline" />
             <ion-label>BLE</ion-label>
             <ion-spinner v-if="layerStatus.ble === 'scanning'" name="dots" class="chip-spinner" />
           </ion-chip>
-          <ion-chip :color="layerStatus.nostr === 'active' ? 'success' : layerStatus.nostr === 'scanning' ? 'tertiary' : 'medium'" class="layer-chip">
+          <ion-chip v-if="enabledRoutes.nostr" :color="layerStatus.nostr === 'active' ? 'success' : layerStatus.nostr === 'scanning' ? 'tertiary' : 'medium'" class="layer-chip">
             <ion-icon :icon="globeOutline" />
             <ion-label>Nostr</ion-label>
             <ion-spinner v-if="layerStatus.nostr === 'scanning'" name="dots" class="chip-spinner" />
@@ -37,7 +37,7 @@
       </ion-refresher>
 
       <!-- Nostr範囲スライダー -->
-      <div class="range-control ion-padding-horizontal">
+      <div v-if="enabledRoutes.nostr" class="range-control ion-padding-horizontal">
         <ion-range
           v-model="discoveryRange" :min="5" :max="40" :step="5"
           :pin="true" :snaps="true" color="primary" @ionChange="onRangeChange"
@@ -223,12 +223,14 @@ import { getPeerCapabilities } from '@/composables/useTransport'
 import { debugLogger } from '@/services/debugLogger'
 import { bleMessaging } from '@/services/bleMessaging'
 import type { NearbyPeer, PeerProfile } from '@/types'
+import { transportPolicy } from '@/services/transportPolicy'
 
 const { t } = useI18n()
 const router = useRouter()
 const settingsStore = useSettingsStore()
 const accountStore = useAccountStore()
 const conversationsStore = useConversationsStore()
+const enabledRoutes = computed(() => transportPolicy.snapshot().enabled)
 
 const peers = ref<Map<string, NearbyPeer>>(new Map())
 const discoveryRange = ref<number>(settingsStore.settings.discoveryRangeKm ?? 10)
@@ -316,17 +318,17 @@ const allPeers = computed(() =>
 )
 const wifiPeers = computed(() =>
   allPeers.value
-    .filter(p => p.transport === 'wifiaware')
+    .filter(p => enabledRoutes.value.aware && p.transport === 'wifiaware')
     .sort((a, b) => (a.estimatedDistanceMeters ?? 999) - (b.estimatedDistanceMeters ?? 999))
 )
 const blePeers = computed(() =>
   allPeers.value
-    .filter(p => p.transport === 'ble')
+    .filter(p => enabledRoutes.value.ble && p.transport === 'ble')
     .sort((a, b) => (a.estimatedDistanceMeters ?? 999) - (b.estimatedDistanceMeters ?? 999))
 )
 const nostrPeers = computed(() =>
   allPeers.value
-    .filter(p => p.transport === 'nostr')
+    .filter(p => enabledRoutes.value.nostr && p.transport === 'nostr')
     .sort((a, b) => (a.estimatedDistanceMeters ?? 999) - (b.estimatedDistanceMeters ?? 999))
 )
 // 全ピア（表示用）
@@ -338,6 +340,7 @@ const sortedPeers = computed(() => [
 
 // ── BLEピアのNostr公開鍵逆引き ──
 async function resolveBleNostrKey(peer: NearbyPeer) {
+  if (!transportPolicy.isAllowed('nostr')) return
   const key = peerKey(peer)
   if (isValidNostrKey(key)) return
   const handle = peer.handle ?? peer.displayName
@@ -359,7 +362,7 @@ async function onPeerTap(peer: NearbyPeer) {
   selectedPeer.value = peer
   showRequestModal.value = true
   const key = peerKey(peer)
-  if (isValidNostrKey(key) && !peer.profile) {
+  if (transportPolicy.isAllowed('nostr') && isValidNostrKey(key) && !peer.profile) {
     nostrService.fetchProfile(key).then(profile => {
       if (profile) {
         const existing = peers.value.get(key)
@@ -394,7 +397,8 @@ async function sendRequest() {
 
   try {
     // ① BLEで直接見えている場合はBLE経由で送信
-    const bleAddress = bleService.getDeviceAddressByPubkey(targetPubkey)
+    const bleAddress = transportPolicy.isAllowed('ble')
+      ? bleService.getDeviceAddressByPubkey(targetPubkey) : undefined
     if (bleAddress) {
       debugLogger.info('APP', `sendConnectRequest via BLE → ${peer.handle ?? targetPubkey.slice(0,16)}`)
       // v3: 表示名等は暗号化ペイロード内で送る(平文メタデータ漏洩対策)
@@ -409,12 +413,14 @@ async function sendRequest() {
     }
 
     // ② BLEが使えない or 失敗 → Nostr経由
-    if (!sent) {
+    if (!sent && transportPolicy.isAllowed('nostr')) {
       debugLogger.info('APP', `sendConnectRequest via Nostr → ${targetPubkey.slice(0,16)}`)
       await nostrService.sendConnectionRequest(targetPubkey)
       sent = true
       debugLogger.success('APP', 'Nostr connect request sent')
     }
+
+    if (!sent) throw new Error(`現在の通信モード(${transportPolicy.snapshot().mode})で利用可能な経路がありません`)
 
     if (sent) {
       // 送信元プロフィールをコンタクトに仮登録
@@ -517,7 +523,7 @@ async function scan() {
 
   // 位置情報取得（Nostr用 + broadcastLocation用）
   let lat: number | undefined, lng: number | undefined
-  await new Promise<void>(resolve => {
+  if (transportPolicy.isAllowed('nostr')) await new Promise<void>(resolve => {
     navigator.geolocation.getCurrentPosition(
       pos => {
         lat = pos.coords.latitude
@@ -538,7 +544,7 @@ async function scan() {
   // ── Layer 1: BLE ──
   // BLEはApp.vueのonMountedで一度だけinitialize+start済み。
   // ここではコールバック設定のみ行う（start()を再呼び出しするとAndroidがスキャンを無効化する）
-  if (accountStore.account && !bleStarted) {
+  if (transportPolicy.isAllowed('ble') && accountStore.account && !bleStarted) {
     bleStarted = true
     bleService.onPeersChanged = (blePeers) => {
       layerStatus.ble = blePeers.length > 0 ? 'active' : 'scanning'
@@ -570,7 +576,7 @@ async function scan() {
         peers.value.set(key, newPeer)
 
         // Nostrからアバターを取得（キャッシュにない場合）
-        if (blePeer.pubkey && isValidNostrKey(blePeer.pubkey) && !cachedContact?.avatarUri) {
+        if (transportPolicy.isAllowed('nostr') && blePeer.pubkey && isValidNostrKey(blePeer.pubkey) && !cachedContact?.avatarUri) {
           nostrService.fetchProfile(blePeer.pubkey).then(profile => {
             if (!profile) return
             const p = peers.value.get(key)
@@ -608,7 +614,7 @@ async function scan() {
   // layerStatus.wifi は wifiPeers の変化を watch して自動更新する（下記のwatch参照）
 
   // ── Layer 3: Nostr geohash (最長距離) ──
-  if (lat !== undefined && lng !== undefined) {
+  if (transportPolicy.isAllowed('nostr') && lat !== undefined && lng !== undefined) {
     layerStatus.nostr = 'scanning'
     try {
       // 自分の位置情報をリレーに発行

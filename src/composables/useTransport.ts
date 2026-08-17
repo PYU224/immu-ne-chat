@@ -29,6 +29,7 @@ import { bleMessaging } from '@/services/bleMessaging'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
 import { debugLogger } from '@/services/debugLogger'
+import { transportPolicy } from '@/services/transportPolicy'
 
 // ── 定数 ────────────────────────────────────────────────────
 /** aware follow-upで送る暗号化済みコンテンツの上限。
@@ -274,10 +275,26 @@ function _resolveBleAddress(dstPubkey: string, fallback?: string): string | unde
 
 /** Nostr送信(既存のNIP-17ラッパー形式 {_mid, c}) */
 async function _sendViaNostr(dstPubkey: string, content: string, mid: string): Promise<boolean> {
+  const traceId = `msg:${mid}`
+  if (!transportPolicy.guard('nostr', 'send_message', traceId, dstPubkey)) return false
+  const startedAt = Date.now()
+  debugLogger.trace('INFO', {
+    traceId, operation: 'send_message', stage: 'ROUTE_ATTEMPT', transport: 'nostr',
+    peerPubkey: dstPubkey, messageId: mid,
+  })
   try {
     await nostrService.sendEncryptedDM(dstPubkey, JSON.stringify({ _mid: mid, c: content }))
+    debugLogger.trace('SUCCESS', {
+      traceId, operation: 'send_message', stage: 'TRANSPORT_ACCEPTED', transport: 'nostr',
+      peerPubkey: dstPubkey, messageId: mid, elapsedMs: Date.now() - startedAt, outcome: 'success',
+    })
     return true
   } catch (e) {
+    debugLogger.trace('WARN', {
+      traceId, operation: 'send_message', stage: 'FAILED', transport: 'nostr',
+      peerPubkey: dstPubkey, messageId: mid, elapsedMs: Date.now() - startedAt,
+      outcome: 'failure', reason: String(e),
+    })
     debugLogger.warn('TRANSPORT', `Nostr send failed: ${e}`)
     return false
   }
@@ -289,7 +306,7 @@ async function _fallbackBleNostr(
 ): Promise<TransportKind | null> {
   // ここから先は別経路が所有する。同じmidのNAN NACK再送を停止する。
   cancelAwareRecovery(mid, 'transport_fallback')
-  const bleAddr = _resolveBleAddress(dstPubkey)
+  const bleAddr = transportPolicy.isAllowed('ble') ? _resolveBleAddress(dstPubkey) : undefined
   if (bleAddr) {
     const ok = await bleMessaging.sendMessage(bleAddr, dstPubkey, content, mid).catch(() => false)
     if (ok) {
@@ -297,7 +314,7 @@ async function _fallbackBleNostr(
       return 'ble'
     }
   }
-  if (allowNostr && await _sendViaNostr(dstPubkey, content, mid)) {
+  if (allowNostr && transportPolicy.isAllowed('nostr') && await _sendViaNostr(dstPubkey, content, mid)) {
     debugLogger.success('TRANSPORT', `fallback via Nostr OK → ${dstPubkey.slice(0, 16)}`)
     return 'nostr'
   }
@@ -328,7 +345,8 @@ export async function transportSend(
     debugLogger.error('TRANSPORT', `transportSend: invalid dstPubkey "${dstPubkey?.slice(0, 16)}"`)
     return null
   }
-  const allowNostr = opts.allowNostr !== false
+  const traceId = `msg:${mid}`
+  const allowNostr = opts.allowNostr !== false && transportPolicy.isAllowed('nostr')
   const cap = _peerCapabilities.get(dstPubkey)
 
   // ── 経路判定の入力値を必ず残す (2026-08-06 追加) ─────────────
@@ -342,7 +360,12 @@ export async function transportSend(
     `transportSend[${kind}] → ${dstPubkey.slice(0, 16)}`,
     `plain=${content.length}chars mid=${mid.slice(0, 20)} ` +
     `awareReady=${wifiAwareReady.value} peerAware=${cap?.wifiAware ?? false} ` +
-    `bleAddrs=${cap?.bleAddresses.size ?? 0} allowNostr=${allowNostr}`)
+    `bleAddrs=${cap?.bleAddresses.size ?? 0} allowNostr=${allowNostr} policy=${transportPolicy.snapshot().mode}`)
+  debugLogger.trace('INFO', {
+    traceId, operation: 'send_message', stage: 'POLICY_EVALUATED',
+    peerPubkey: dstPubkey, messageId: mid, outcome: 'success',
+    reason: JSON.stringify(transportPolicy.snapshot().enabled),
+  })
 
   // ── 暗号化(1回だけ・fail-closed) ──
   let sealed: string
@@ -358,7 +381,7 @@ export async function transportSend(
   // 旧実装はサイズだけで "→ TCP sendFile" と出していたため、
   // peerAware=false で実際はBLEに直行しているのに TCP を使ったように
   // 読める誤解を招いていた(2026-08-07 実測ログ)。実際の分岐を出す。
-  const awareUsable = wifiAwareReady.value && !!cap?.wifiAware
+  const awareUsable = transportPolicy.isAllowed('aware') && wifiAwareReady.value && !!cap?.wifiAware
   const route = !awareUsable ? 'BLE/Nostr (aware不可)'
     : sealedBytes <= AWARE_MAX_SEALED_BYTES ? 'aware follow-up'
     : 'aware TCP sendFile'
@@ -380,7 +403,7 @@ export async function transportSend(
   }
 
   // ── Step 1: WiFi Aware ──
-  if (wifiAwareReady.value && cap?.wifiAware && sealedBytes <= AWARE_MAX_SEALED_BYTES) {
+  if (transportPolicy.isAllowed('aware') && wifiAwareReady.value && cap?.wifiAware && sealedBytes <= AWARE_MAX_SEALED_BYTES) {
     // 失敗フォールバック用に平文を保持(BLE/Nostrは各自暗号化する)
     const existing = _pendingAware.get(mid)
     if (existing) clearTimeout(existing.timer)
@@ -388,6 +411,11 @@ export async function transportSend(
     const entry = { content, dstPubkey, timer, inFlight: true, failedInFlight: false }
     _pendingAware.set(mid, entry)
     try {
+      const attemptAt = Date.now()
+      debugLogger.trace('INFO', {
+        traceId, operation: 'send_message', stage: 'ROUTE_ATTEMPT', transport: 'aware',
+        peerPubkey: dstPubkey, messageId: mid,
+      })
       await sendChunkedAwareMessage(dstPubkey, sealed, mid)
       // ★ 2026-07-19: チャンク送信のawait完了前にネイティブの非同期失敗が
       // 届くことがある(実機で「failed→フォールバック開始」と「sent via aware」が
@@ -402,6 +430,10 @@ export async function transportSend(
         return via  // null=全滅(呼び出し元がpending処理)
       }
       entry.inFlight = false
+      debugLogger.trace('SUCCESS', {
+        traceId, operation: 'send_message', stage: 'TRANSPORT_ACCEPTED', transport: 'aware',
+        peerPubkey: dstPubkey, messageId: mid, elapsedMs: Date.now() - attemptAt, outcome: 'success',
+      })
       debugLogger.success('TRANSPORT', `sent via WiFi Aware → ${dstPubkey.slice(0, 16)} (${sealedBytes}B)`)
       // WiFi Aware成功時: BLE-only端末(同一アカウント複数台)にだけ追加送信
       _sendToBleOnlyDevices(dstPubkey, content, mid)
@@ -412,7 +444,7 @@ export async function transportSend(
       cancelAwareRecovery(mid, 'aware_send_failed')
       debugLogger.warn('TRANSPORT', `WiFi Aware send failed: ${e} — BLEへ`)
     }
-  } else if (wifiAwareReady.value && cap?.wifiAware && sealedBytes > AWARE_MAX_SEALED_BYTES) {
+  } else if (transportPolicy.isAllowed('aware') && wifiAwareReady.value && cap?.wifiAware && sealedBytes > AWARE_MAX_SEALED_BYTES) {
     // ── Step 1b: 大容量はNAN follow-upではなくTCP DataPath(sendFile)で送る ──
     // 中身はseal済み文字列のバイト列(fileName等のメタデータは実質ダミー)。
     // 受信側はfileReceived → openFromPeer → 通常のメッセージ処理に合流する。
@@ -442,6 +474,10 @@ export async function transportSend(
     } else {
     try {
       const t0 = Date.now()
+      debugLogger.trace('INFO', {
+        traceId, operation: 'send_message', stage: 'ROUTE_ATTEMPT', transport: 'aware',
+        peerPubkey: dstPubkey, messageId: mid,
+      })
       await waitForAwarePeerIdle(dstPubkey)
       const psk = await getAwarePsk(dstPubkey)
       const transferGid = `wf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
@@ -477,6 +513,10 @@ export async function transportSend(
       const bridgeStart = Date.now()
       const b64 = _asciiToBase64(sealed)
       await WifiAware.sendPreparedFile({ gid: transferGid, data: b64 })
+      debugLogger.trace('SUCCESS', {
+        traceId, operation: 'send_message', stage: 'TRANSPORT_ACCEPTED', transport: 'aware',
+        peerPubkey: dstPubkey, messageId: mid, elapsedMs: Date.now() - t0, outcome: 'success',
+      })
       debugLogger.success('TRANSPORT',
         `sent via WiFi Aware TCP → ${dstPubkey.slice(0, 16)} (${sealedBytes}B)`,
         `total=${Date.now() - t0}ms bridgeAndTransfer=${Date.now() - bridgeStart}ms b64=${b64.length}chars`)
@@ -490,10 +530,20 @@ export async function transportSend(
   }
 
   // ── Step 2: BLE ──
-  const bleAddr = _resolveBleAddress(dstPubkey, opts.deviceAddress)
+  const bleAddr = transportPolicy.isAllowed('ble')
+    ? _resolveBleAddress(dstPubkey, opts.deviceAddress) : undefined
   if (bleAddr) {
+    const attemptAt = Date.now()
+    debugLogger.trace('INFO', {
+      traceId, operation: 'send_message', stage: 'ROUTE_ATTEMPT', transport: 'ble',
+      peerPubkey: dstPubkey, messageId: mid,
+    })
     const ok = await bleMessaging.sendMessage(bleAddr, dstPubkey, content, mid).catch(() => false)
     if (ok) {
+      debugLogger.trace('SUCCESS', {
+        traceId, operation: 'send_message', stage: 'TRANSPORT_ACCEPTED', transport: 'ble',
+        peerPubkey: dstPubkey, messageId: mid, elapsedMs: Date.now() - attemptAt, outcome: 'success',
+      })
       const devices = bleService.getAllDeviceAddressesByPubkey(dstPubkey).length || 1
       debugLogger.success('TRANSPORT', `sent via BLE (${devices}台) → ${dstPubkey.slice(0, 16)}`)
       return 'ble'
@@ -511,6 +561,10 @@ export async function transportSend(
     }
   }
 
+  debugLogger.trace('WARN', {
+    traceId, operation: 'send_message', stage: 'FAILED', peerPubkey: dstPubkey,
+    messageId: mid, outcome: 'failure', reason: 'no_allowed_route_succeeded',
+  })
   return null
 }
 
@@ -523,6 +577,7 @@ function _asciiToBase64(str: string): string {
 
 /** WiFi Aware成功時のBLE-only端末(wifiAwareCapable=false)への追加送信 */
 function _sendToBleOnlyDevices(dstPubkey: string, content: string, mid: string): void {
+  if (!transportPolicy.isAllowed('ble')) return
   const cap = _peerCapabilities.get(dstPubkey)
   if (!cap || cap.bleAddresses.size === 0) return
   _pruneBleAddresses(cap, Date.now())
@@ -559,7 +614,9 @@ registerAwareSendFailed(async (mid: string, dstPubkey: string) => {
   clearTimeout(entry.timer)
   _pendingAware.delete(mid)
   debugLogger.warn('TRANSPORT', `WiFi Aware failed mid=${mid.slice(0, 12)} → BLE/Nostrフォールバック`)
-  const via = await _fallbackBleNostr(dstPubkey, entry.content, mid, true)
+  const via = await _fallbackBleNostr(
+    dstPubkey, entry.content, mid, transportPolicy.isAllowed('nostr'),
+  )
   if (via === null) {
     debugLogger.warn('TRANSPORT', `all fallbacks failed mid=${mid.slice(0, 12)}`)
     _totalFailureHandler?.(mid, dstPubkey)

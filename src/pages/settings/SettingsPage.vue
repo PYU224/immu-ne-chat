@@ -23,6 +23,29 @@
         </ion-item>
       </ion-list>
 
+      <!-- 通信経路ポリシー -->
+      <ion-list-header><ion-label>通信経路</ion-label></ion-list-header>
+      <ion-list>
+        <ion-item>
+          <ion-label class="ion-text-wrap">
+            通信モード
+            <p>{{ transportModeDescription }}</p>
+          </ion-label>
+          <ion-select v-model="settings.transportMode" @ionChange="onTransportModeChange" slot="end">
+            <ion-select-option value="auto">自動</ion-select-option>
+            <ion-select-option value="local-only">ローカルのみ</ion-select-option>
+            <ion-select-option value="ble-only">診断: BLEのみ</ion-select-option>
+            <ion-select-option value="wifi-aware-only">診断: Wi‑Fi Awareのみ</ion-select-option>
+            <ion-select-option value="nostr-only">診断: Nostrのみ</ion-select-option>
+          </ion-select>
+        </ion-item>
+        <ion-item lines="none">
+          <ion-label class="ion-text-wrap" color="medium" style="font-size: 12px">
+            単一経路モードは問題の切り分け用です。変更後は無効な経路のセッションを確実に停止するため、アプリを再読み込みします。
+          </ion-label>
+        </ion-item>
+      </ion-list>
+
       <!-- 探索設定 -->
       <ion-list-header><ion-label>探索 (Nostr)</ion-label></ion-list-header>
       <ion-list>
@@ -35,7 +58,7 @@
             @ionChange="save"
           />
         </ion-item>
-        <ion-item button @click="editRelays">
+        <ion-item button @click="editRelays" :disabled="!nostrAllowed">
           <ion-label>
             Nostrリレー
             <p>{{ (settings.nostrRelays?.length ?? 0) }}個のリレー</p>
@@ -124,7 +147,7 @@
             プロフィールをNostrに再送信
             <p>bio・ハンドル名の変更がWiFi Awareや相手の画面に反映されない場合に使用してください</p>
           </ion-label>
-          <ion-button slot="end" @click="republishProfile" :disabled="isPublishing" size="small" color="secondary">
+          <ion-button slot="end" @click="republishProfile" :disabled="isPublishing || !nostrAllowed" size="small" color="secondary">
             <ion-icon :icon="cloudUploadOutline" slot="start" />
             {{ isPublishing ? '送信中...' : '再送信' }}
           </ion-button>
@@ -254,6 +277,7 @@ import { useConversationsStore } from '@/stores/conversations'
 import { nostrService } from '@/services/nostrService'
 import { bleMessaging } from '@/services/bleMessaging'
 import { bleService } from '@/services/bleService'
+import { transportPolicy, routesForMode } from '@/services/transportPolicy'
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
@@ -270,6 +294,15 @@ const messageNotificationsEnabled = ref<boolean>(
 )
 const isSyncing = ref(false)
 const isPublishing = ref(false)
+const enabledRoutes = computed(() => routesForMode(settings.value.transportMode))
+const nostrAllowed = computed(() => enabledRoutes.value.nostr)
+const transportModeDescription = computed(() => ({
+  auto: '近距離通信を優先し、届かない場合だけNostrへフォールバックします。',
+  'local-only': 'インターネットを使わず、BLEとWi‑Fi Awareだけを使います。',
+  'ble-only': 'BLEだけを起動・送受信します。',
+  'wifi-aware-only': 'Wi‑Fi Awareだけを起動・送受信します。',
+  'nostr-only': 'Nostrだけを起動・送受信します。',
+}[settings.value.transportMode ?? 'auto']))
 
 onMounted(() => {
   connectionNotificationsEnabled.value = settings.value.connectionNotificationsEnabled !== false
@@ -278,6 +311,13 @@ onMounted(() => {
 
 async function save() {
   await settingsStore.save()
+}
+
+async function onTransportModeChange() {
+  await save()
+  const snapshot = transportPolicy.configure(settings.value.transportMode, 'settings')
+  debugLogger.info('POLICY', '通信モード変更を適用', JSON.stringify(snapshot))
+  window.setTimeout(() => window.location.reload(), 250)
 }
 
 function onDarkModeChange() {
@@ -316,7 +356,7 @@ async function syncNow() {
 
     // 方法1: WiFi Aware経由（同一pubkeyの端末が近くにいれば peerHandles に登録済み）
     // BLEと異なりWiFi Awareは自己pubkeyフィルターがないのでこちらを優先
-    try {
+    if (enabledRoutes.value.aware) try {
       const { WifiAware } = await import('@/plugins/WifiAware')
       await WifiAware.sendMessage({ peerId: myPubkey, data: payload })
       sent++
@@ -327,10 +367,12 @@ async function syncNow() {
 
     // 方法2: BLE経由（getAllDeviceAddressesByPubkey で同一pubkeyアドレスを取得）
     // BleMeshService.kt の修正後は同一pubkey端末もpeerTableに登録されるようになる
-    const allAddresses = bleService.getAllDeviceAddressesByPubkey(myPubkey)
-    for (const addr of allAddresses) {
-      const ok = await bleMessaging.sendRawMessage(addr, myPubkey, payload).catch(() => false)
-      if (ok) sent++
+    if (enabledRoutes.value.ble) {
+      const allAddresses = bleService.getAllDeviceAddressesByPubkey(myPubkey)
+      for (const addr of allAddresses) {
+        const ok = await bleMessaging.sendRawMessage(addr, myPubkey, payload).catch(() => false)
+        if (ok) sent++
+      }
     }
 
     debugLogger.success('APP', `手動同期: ${sent}台に送信`)
@@ -341,6 +383,10 @@ async function syncNow() {
 
 /** プロフィールをNostrに再公開 */
 async function republishProfile() {
+  if (!nostrAllowed.value) {
+    debugLogger.info('POLICY', 'Nostrプロフィール再公開をスキップ', `mode=${settings.value.transportMode}`)
+    return
+  }
   if (isPublishing.value) return
   isPublishing.value = true
   try {

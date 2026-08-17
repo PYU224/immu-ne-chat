@@ -4,6 +4,7 @@
 import { BleMesh } from '../../ble-mesh-plugin/src/index'
 import type { DiscoveredPeer, MeshMessage } from '../../ble-mesh-plugin/src/definitions'
 import { debugLogger } from './debugLogger'
+import { transportPolicy } from './transportPolicy'
 
 export type { DiscoveredPeer }
 
@@ -69,6 +70,7 @@ export class BleService {
     myDisplayName: string,
     maxHops = 3,
   ): Promise<void> {
+    if (!transportPolicy.guard('ble', 'ble_initialize')) return
     if (this.initialized) {
       debugLogger.debug('BLE', 'initialize() skipped — already initialized')
       return
@@ -245,6 +247,7 @@ export class BleService {
   }
 
   async start(): Promise<boolean> {
+    if (!transportPolicy.guard('ble', 'ble_start')) return false
     debugLogger.info('BLE', 'start() called')
     try {
       const result = await BleMesh.start()
@@ -262,6 +265,9 @@ export class BleService {
 
   async sendToAddress(deviceAddress: string, myPubkey: string, dstPubkey: string,
     payload: string, type: 'message' | 'wd_invite' = 'message', ttl = 3): Promise<void> {
+    if (!transportPolicy.guard('ble', 'ble_send', undefined, dstPubkey)) {
+      throw new Error('BLE_DISABLED_BY_TRANSPORT_POLICY')
+    }
     const msg: MeshMessage = {
       msgId: crypto.randomUUID(), ttl, type, srcPubkey: myPubkey, dstPubkey, payload,
     }
@@ -274,6 +280,9 @@ export class BleService {
   }
 
   async broadcast(myPubkey: string, payload: string, ttl = 3): Promise<void> {
+    if (!transportPolicy.guard('ble', 'ble_broadcast')) {
+      throw new Error('BLE_DISABLED_BY_TRANSPORT_POLICY')
+    }
     debugLogger.info('BLE', `broadcast ttl=${ttl}`)
     const msg: MeshMessage = {
       msgId: crypto.randomUUID(), ttl, type: 'message', srcPubkey: myPubkey, dstPubkey: null, payload,
