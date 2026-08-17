@@ -14,6 +14,8 @@ import android.os.ParcelUuid
 import android.util.Log
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "BleMeshService"
 
@@ -459,6 +461,17 @@ class BleMeshService(private val context: Context) {
         }, delayMs)
     }
 
+    private class PendingGattWrite {
+        val completed = CountDownLatch(1)
+        @Volatile var status: Int = BluetoothGatt.GATT_FAILURE
+    }
+
+    /** GATTインスタンスごとにwriteを追跡する。切断済みGATTの遅延callbackが、
+     * 同じアドレスへ再接続した新GATTのwriteを完了扱いしないため。 */
+    private val pendingGattWrites = ConcurrentHashMap<BluetoothGatt, PendingGattWrite>()
+    private val gattWriteLocks = ConcurrentHashMap<String, Any>()
+    private val gattWriteAckTimeoutMs = 5_000L
+
     private val gattClientCallback = object : BluetoothGattCallback() {
 
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -477,6 +490,8 @@ class BleMeshService(private val context: Context) {
                     Log.d(TAG, "Disconnected from $address (status=$status)")
                     onBleDebug?.invoke("disconnected", "addr=$address status=$status")
                     connectedClients.remove(address, gatt)
+                    pendingGattWrites.remove(gatt)?.completed?.countDown()
+                    gattWriteLocks.remove(address)
                     gatt.close()
                     val device = gatt.device
                     val hadPubkey = peerTable[device.address]?.pubkey != null
@@ -516,6 +531,10 @@ class BleMeshService(private val context: Context) {
             } else {
                 Log.w(TAG, "onCharacteristicWrite: FAILED status=$status device=${gatt.device.address}")
                 onBleDebug?.invoke("writeNotAcked", "addr=${gatt.device.address} status=$status")
+            }
+            pendingGattWrites.remove(gatt)?.let { pending ->
+                pending.status = status
+                pending.completed.countDown()
             }
         }
 
@@ -999,7 +1018,11 @@ class BleMeshService(private val context: Context) {
         else -> "code=$code"
     }
 
-    /** 生バイト列を1パケットとして送信（509バイト上限） */
+    /**
+     * 生バイト列を1パケットとして送信（509バイト上限）。
+     * writeCharacteristic()の戻り値ではなくonCharacteristicWrite()の
+     * GATT_SUCCESSまで待って初めてtrueを返す。
+     */
     private fun writeRawToGatt(gatt: BluetoothGatt, data: ByteArray): Boolean {
         val addr = gatt.device.address
         val service = gatt.getService(BleUuids.SERVICE) ?: run {
@@ -1018,33 +1041,53 @@ class BleMeshService(private val context: Context) {
             onBleDebug?.invoke("writeFail", "addr=$addr reason=too_large size=${data.size}")
             return false
         }
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val rc = gatt.writeCharacteristic(char, data,
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-                if (rc != BluetoothStatusCodes.SUCCESS) {
-                    onBleDebug?.invoke("writeFail",
-                        "addr=$addr reason=${writeStatusName(rc)} size=${data.size}")
-                    false
+        val writeLock = gattWriteLocks.computeIfAbsent(addr) { Any() }
+        return synchronized(writeLock) {
+            val pending = PendingGattWrite()
+            pendingGattWrites[gatt] = pending
+            try {
+                val enqueued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val rc = gatt.writeCharacteristic(char, data,
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                    if (rc != BluetoothStatusCodes.SUCCESS) {
+                        onBleDebug?.invoke("writeFail",
+                            "addr=$addr reason=${writeStatusName(rc)} size=${data.size}")
+                        false
+                    } else true
                 } else {
-                    onBleDebug?.invoke("writeEnqueued", "addr=$addr size=${data.size}")
-                    true
+                    @Suppress("DEPRECATION")
+                    char.value = data
+                    char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    @Suppress("DEPRECATION")
+                    gatt.writeCharacteristic(char)
                 }
-            } else {
-                @Suppress("DEPRECATION")
-                char.value = data
-                char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                @Suppress("DEPRECATION")
-                val ok = gatt.writeCharacteristic(char)
-                onBleDebug?.invoke(
-                    if (ok) "writeEnqueued" else "writeFail",
-                    "addr=$addr legacyApi=true size=${data.size}")
-                ok
+                if (!enqueued) {
+                    pendingGattWrites.remove(gatt, pending)
+                    return@synchronized false
+                }
+                onBleDebug?.invoke("writeEnqueued", "addr=$addr size=${data.size}")
+
+                val callbackArrived = pending.completed.await(
+                    gattWriteAckTimeoutMs, TimeUnit.MILLISECONDS)
+                pendingGattWrites.remove(gatt, pending)
+                if (!callbackArrived) {
+                    Log.w(TAG, "writeRawToGatt: ACK timeout for $addr")
+                    onBleDebug?.invoke("writeNotAcked",
+                        "addr=$addr status=timeout size=${data.size}")
+                    return@synchronized false
+                }
+                pending.status == BluetoothGatt.GATT_SUCCESS
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                pendingGattWrites.remove(gatt, pending)
+                onBleDebug?.invoke("writeFail", "addr=$addr reason=interrupted")
+                false
+            } catch (e: IllegalArgumentException) {
+                pendingGattWrites.remove(gatt, pending)
+                Log.e(TAG, "writeRawToGatt: IllegalArgumentException: ${e.message}")
+                onBleDebug?.invoke("writeFail", "addr=$addr reason=illegal_arg ${e.message}")
+                false
             }
-        } catch (e: IllegalArgumentException) {
-            Log.e(TAG, "writeRawToGatt: IllegalArgumentException: ${e.message}")
-            onBleDebug?.invoke("writeFail", "addr=$addr reason=illegal_arg ${e.message}")
-            false
         }
     }
 
@@ -1072,21 +1115,14 @@ class BleMeshService(private val context: Context) {
             )
             val pktBytes = pkt.toBytes()
             Log.d(TAG, "  chunk[$idx/$total] = ${pktBytes.size} bytes")
-            // WRITE_TYPE_DEFAULTは前の書き込みのATT応答が返るまで次の書き込みを
-            // 受け付けないことがあるため、一定間隔を空けても失敗した場合は
-            // 短い待機を挟んで数回リトライする(固定のThread.sleepだけに頼らない)。
-            var ok = false
-            for (attempt in 1..3) {
-                if (writeRawToGatt(gatt, pktBytes)) { ok = true; break }
-                Log.w(TAG, "  chunk[$idx/$total] write busy/failed, retry $attempt/3")
-                Thread.sleep(150L * attempt)
-            }
-            if (!ok) {
-                Log.e(TAG, "writeMessageToGatt: chunk $idx send failed after retries")
+            // 各writeはonCharacteristicWriteまで待つ。失敗したGATT上で同じ
+            // チャンクを即再投入すると、遅延callbackを次のwriteの成功と誤認し得るため
+            // この転送は中止し、sendToAddress側の再接続へ任せる。
+            if (!writeRawToGatt(gatt, pktBytes)) {
+                Log.e(TAG, "writeMessageToGatt: chunk $idx send failed")
                 return false
             }
-            // 連続書き込みの間にわずかなウェイトを入れてGATTキューを詰まらせない
-            Thread.sleep(100)
+            // onCharacteristicWriteの完了後にのみ次へ進むため固定sleepは不要。
         }
         return true
     }

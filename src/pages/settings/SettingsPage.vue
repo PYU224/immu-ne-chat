@@ -222,11 +222,11 @@
         <ion-item><ion-label>バージョン 1.0.0</ion-label></ion-item>
         <ion-item>
           <ion-label>開発者</ion-label>
-          <ion-note slot="end">PYU224</ion-note>
+          <ion-note slot="end" class="about-value">PYU224</ion-note>
         </ion-item>
         <ion-item>
           <ion-label>ライセンス</ion-label>
-          <ion-note slot="end">MIT</ion-note>
+          <ion-note slot="end" class="about-value">MIT</ion-note>
         </ion-item>
       </ion-list>
     </ion-content>
@@ -361,3 +361,15 @@ function openDebugLog() {
   router.push('/debug/log')
 }
 </script>
+
+<style scoped>
+/* 「このアプリについて」の値(開発者・ライセンス)は ion-note の既定色が
+   薄すぎて読みにくかった。本文と同じ明るさ・サイズに揃える。
+   色はテーマ変数を使うので、ライト/ダークどちらでも自動で追従する。 */
+.about-value {
+  color: var(--ion-text-color);
+  font-size: 1rem;
+  font-weight: 500;
+  opacity: 1;
+}
+</style>

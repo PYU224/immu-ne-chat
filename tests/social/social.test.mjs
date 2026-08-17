@@ -186,6 +186,47 @@ async function run() {
     check('解除済みは配列に含まれない', !saved.following.includes(B))
   }
 
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T12] 旧pendingQueueは単一Outboxへ一度だけ移行される')
+  __reset()
+  {
+    const { Preferences } = await import('./bundle.mjs')
+    const expiresAt = Date.now() + 60_000
+    await Preferences.set({
+      key: 'immunechat_pending_queue',
+      value: JSON.stringify([{
+        id: 'legacy-mid', peerPublicKey: A, content: 'legacy', attachments: [],
+        createdAt: 123, expiresAt,
+      }]),
+    })
+    const s = freshStore(); await s.load()
+    check('旧pendingがOutboxへ移行', s.ackWaitingMap.has('legacy-mid'))
+    check('二重pendingQueueは空', s.pendingQueue.length === 0)
+    check('旧Preferencesキーを削除', (await Preferences.get({ key: 'immunechat_pending_queue' })).value === null)
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T13] 送信失敗でも同じmidを二重キューへ登録しない')
+  __reset()
+  {
+    const s = freshStore()
+    const mid = await s.sendMessage(A, 'hello')
+    await s.markSendFailed(mid, A)
+    check('Outboxに1件だけ残る', s.ackWaitingMap.size === 1 && s.ackWaitingMap.has(mid))
+    check('pendingQueueには追加されない', s.pendingQueue.length === 0)
+  }
+
+  // ────────────────────────────────────────────────────────────
+  console.log('\n[T14] 保留なし設定ではOutboxも終了する')
+  __reset()
+  {
+    const s = freshStore()
+    s.setPendingRetention(0)
+    const mid = await s.sendMessage(A, 'no retry')
+    await s.markSendFailed(mid, A)
+    check('失敗後にOutboxから削除', !s.ackWaitingMap.has(mid))
+  }
+
   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)
   process.exit(fail === 0 ? 0 : 1)
 }

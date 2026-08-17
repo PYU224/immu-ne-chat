@@ -19,11 +19,6 @@ export interface NearbyBLEPeer {
   distanceMeters: number
   reachability: 'direct' | 'relayed'
   discoveredAt: number
-  /** このアドレスで最後に何らかの反応があった時刻(ms)。
-   *  AndroidのBLEランダムMACは頻繁にローテートし、同一pubkeyに対して
-   *  死んだアドレスと生きているアドレスが同時に存在する。送信先を選ぶときは
-   *  必ずこの値が最新のものを使うこと(実測: 古い方を選ぶと100%失敗する)。 */
-  lastSeen?: number
   transport?: string     // 'ble' | 'wifiaware' など（省略時はble扱い）
 }
 
@@ -144,7 +139,6 @@ export class BleService {
         distanceMeters: distance,
         reachability: p.reachability as 'direct' | 'relayed',
         discoveredAt: p.discoveredAt,
-        lastSeen: Date.now(),
       })
       const foundPeer = this.peerMap.get(p.deviceAddress)
       if (foundPeer) this.onPeerFound?.(foundPeer)
@@ -205,8 +199,6 @@ export class BleService {
       if (peer) {
         peer.rssi = event.rssi
         peer.distanceMeters = rssiToDistance(event.rssi)
-        // RSSI応答が返る = そのアドレスのリンクが生きている証拠
-        peer.lastSeen = Date.now()
         this.onPeersChanged?.(this._getSorted())
       }
     })
@@ -301,35 +293,17 @@ export class BleService {
   }
 
 
-  /**
-   * pubkeyからデバイスアドレスを逆引きする（BLE送信に使用）。
-   *
-   * ── 挿入順 → lastSeen最新順 に変更 (2026-08-15) ────────────────────
-   * 旧実装は peerMap を先頭から走査して最初に一致したものを返していた。
-   * Mapの反復順は挿入順なので、これは「最初に見つけたアドレス」=
-   * 多くの場合いちばん古いアドレスを返すことを意味する。
-   *
-   * AndroidのBLEランダムMACは頻繁にローテートするため、同一pubkeyに対して
-   * 複数アドレスが同時に peerMap に存在する。実機ログ(2026-08-14 06:40〜06:42)
-   * では Pixel が Xiaomi を 52:9F.. / 50:9E.. / 67:1E.. の3アドレスで保持しており、
-   * 古い方へ送って全滅していた。
-   *
-   * useTransport._resolveBleAddress は2026-07-19に同じ理由で「lastSeenが最新の
-   * ものを選ぶ」よう修正済みだが、接続リクエスト経路(DiscoveryPage)は
-   * bleService側のこの関数を直接呼んでおり、修正が適用されていなかった。
-   * 選択ロジックを1箇所に寄せる。
-   */
+  /** pubkeyからデバイスアドレスを逆引き（BLE送信に使用） */
   getDeviceAddressByPubkey(pubkey: string): string | undefined {
     return this.getAllDeviceAddressesByPubkey(pubkey)[0]
   }
 
-  /** pubkeyに対応する全デバイスアドレス一覧（lastSeenが新しい順）。
-   *  同一pubkeyの複数端末・MACローテーション後の複数アドレスの両方を含む。 */
+  /** pubkeyに対応する全デバイスアドレス一覧（新しく観測した順）。 */
   getAllDeviceAddressesByPubkey(pubkey: string): string[] {
-    return Array.from(this.peerMap.values())
-      .filter(p => p.pubkey === pubkey && !!p.deviceAddress)
-      .sort((a, b) => (b.lastSeen ?? b.discoveredAt ?? 0) - (a.lastSeen ?? a.discoveredAt ?? 0))
-      .map(p => p.deviceAddress)
+    return [...this.peerMap.values()]
+      .filter(peer => peer.pubkey === pubkey && !!peer.deviceAddress)
+      .sort((a, b) => b.discoveredAt - a.discoveredAt)
+      .map(peer => peer.deviceAddress)
   }
 
   // ── WiFi Direct ───────────────────────────────────────────────

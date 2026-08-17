@@ -126,6 +126,8 @@ export class NostrService {
   private _lastProfilePublishAt = 0
   private _profilePublishInFlight: Promise<void> | null = null
   private readonly _profileRepublishIntervalMs = 6 * 60 * 60_000
+  private _dmRelayCache = new Map<string, { relays: string[]; expiresAt: number }>()
+  private readonly _dmRelayCacheMs = 10 * 60_000
 
   onConnectRequest?: (fromPubkey: string, payload: ConnectRequestPayload) => void
   onConnectResponse?: (fromPubkey: string, accepted: boolean) => void
@@ -143,6 +145,27 @@ export class NostrService {
     this.account = account
   }
   setRelays(relays: string[]) { this.relays = relays.length > 0 ? relays : DEFAULT_RELAYS }
+
+  /** NIP-17 Inboxとして公開・購読するリレー。仕様推奨の1〜3件に制限する。 */
+  private get dmInboxRelays(): string[] {
+    return [...new Set(this.relays)].slice(0, 3)
+  }
+
+  /** pool.publish()が返すPromise配列のうち、少なくとも1リレーのOKを待つ。 */
+  private async publishAtLeastOne(relays: string[], event: Event, label: string): Promise<string> {
+    if (relays.length === 0) throw new Error(`${label}: no relay configured`)
+    const attempts = this.pool.publish(relays, event, {
+      onauth: async template => finalizeEvent(template, this.privateKeyBytes),
+    }).map(p => p.then(reason => {
+      // nostr-tools 2.23.5 は初回接続失敗を reject ではなく
+      // "connection failure: ..." という解決値で返すため、受理成功と区別する。
+      if (reason.startsWith('connection failure:')) throw new Error(reason)
+      return reason
+    }))
+    const result = await Promise.any(attempts)
+    debugLogger.success('NOSTR', `${label}: relay accepted`, String(result ?? ''))
+    return String(result ?? '')
+  }
 
   private get privateKeyBytes(): Uint8Array {
     if (!this.account) throw new Error('No account set')
@@ -215,7 +238,7 @@ export class NostrService {
     debugLogger.info('NOSTR', 'publishProfile()', `handle=${this.account.handle} lat=${lat?.toFixed(4)} to ${allRelays.length} relays`)
     this._profilePublishInFlight = (async () => {
       try {
-        await this.pool.publish(allRelays, signed)
+        await this.publishAtLeastOne(allRelays, signed, 'publishProfile')
         this._lastProfilePublishKey = publishKey
         this._lastProfilePublishAt = Date.now()
         debugLogger.success('NOSTR', 'publishProfile OK')
@@ -228,6 +251,71 @@ export class NostrService {
     } finally {
       this._profilePublishInFlight = null
     }
+  }
+
+  /**
+   * NIP-17 kind:10050 Inboxリレー一覧を公開する。
+   * DM本体はこの一覧へだけ送り、一覧イベント自体は探索可能な広いリレー群へ複製する。
+   */
+  async publishDmRelayList(): Promise<void> {
+    if (!this.account) return
+    const inboxRelays = this.dmInboxRelays
+    if (inboxRelays.length === 0) throw new Error('No DM inbox relay configured')
+    const event = finalizeEvent({
+      kind: 10050,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: inboxRelays.map(url => ['relay', url]),
+      content: '',
+    }, this.privateKeyBytes)
+    const indexRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
+    await this.publishAtLeastOne(indexRelays, event, 'publishDmRelayList')
+    this._dmRelayCache.set(this.account.publicKey, {
+      relays: inboxRelays,
+      expiresAt: Date.now() + this._dmRelayCacheMs,
+    })
+  }
+
+  /** 受信者の最新kind:10050を検証して取得する。見つからなければ送信しない。 */
+  private async fetchDmInboxRelays(publicKey: string): Promise<string[]> {
+    const cached = this._dmRelayCache.get(publicKey)
+    if (cached && cached.expiresAt > Date.now()) return cached.relays
+    const lookupRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
+    return new Promise((resolve) => {
+      let latest: Event | null = null
+      let settled = false
+      let sub: { close: () => void } | null = null
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        try { sub?.close() } catch { /* ignore */ }
+        const relays = latest
+          ? latest.tags
+              .filter(tag => tag[0] === 'relay' && typeof tag[1] === 'string')
+              .map(tag => tag[1])
+              .filter(url => /^wss:\/\//i.test(url))
+              .slice(0, 3)
+          : []
+        if (relays.length > 0) {
+          this._dmRelayCache.set(publicKey, {
+            relays,
+            expiresAt: Date.now() + this._dmRelayCacheMs,
+          })
+        }
+        resolve(relays)
+      }
+      sub = this.pool.subscribeMany(lookupRelays, {
+        kinds: [10050], authors: [publicKey], limit: 5,
+      }, {
+        onevent: (event) => {
+          if (event.pubkey !== publicKey || !verifyEvent(event)) return
+          if (!latest || event.created_at > latest.created_at) latest = event
+        },
+        oneose: finish,
+      })
+      timer = setTimeout(finish, 5000)
+    })
   }
 
   /**
@@ -276,12 +364,19 @@ export class NostrService {
     // していたため、実際にはリレーに届いているのに全滅と誤判定して例外を投げ、
     // 全メッセージが保留中に落ちていた(実機ログの「relay response: (empty)」×N
     // →「all relays failed」はすべてこの誤判定)。
-    const allSendRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
-    const pubResults = this.pool.publish(allSendRelays, wrap)
+    const allSendRelays = await this.fetchDmInboxRelays(recipientPublicKey)
+    if (allSendRelays.length === 0) {
+      debugLogger.warn('NOSTR', `recipient has no NIP-17 inbox relay: ${recipientPublicKey.slice(0,16)}`)
+      throw new Error('Recipient has not published a NIP-17 inbox relay list (kind 10050)')
+    }
+    const pubResults = this.pool.publish(allSendRelays, wrap, {
+      onauth: async template => finalizeEvent(template, this.privateKeyBytes),
+    })
     let ackOk = false
     const ackPromise = Promise.any(
       pubResults.map((p: Promise<string>, i: number) =>
         p.then((reason: string) => {
+          if (reason.startsWith('connection failure:')) throw new Error(reason)
           // resolve = 受理。理由は空でも成功。
           debugLogger.success('NOSTR', `relay OK: ${allSendRelays[i]}`, reason || '')
           return allSendRelays[i]
@@ -361,11 +456,11 @@ export class NostrService {
     if (!this.account) return
     try { this._dmSub?.close() } catch { /* ignore */ }
     const since = Math.floor(Date.now() / 1000) - 7 * 86400
-    const allSubRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
+    const allSubRelays = this.dmInboxRelays
     debugLogger.info('NOSTR', `subscribeDMs(NIP-17): listening on ${allSubRelays.length} relays`, `pubkey=${this.account.publicKey.slice(0,16)}`)
     const myPrivHex = this.account.privateKey
     const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
-    const sub = this.pool.subscribeMany(allSubRelays, [filter] as any, {
+    const sub = this.pool.subscribeMany(allSubRelays, filter, {
       onevent: async (wrap) => {
         // ── 入口ログ (2026-08-07 追加) ──────────────────────────────
         // 従来は wrap が届いたかどうかを示すログが一切なく、
@@ -392,7 +487,10 @@ export class NostrService {
           // 2. seal復号: seal.pubkeyが本物の送信者
           const rumorJson = decryptNip44(seal.content, myPrivHex, seal.pubkey)
           const rumor = JSON.parse(rumorJson) as UnsignedEvent
-          if (rumor.kind !== 14) return
+          if (rumor.kind !== 14 || rumor.pubkey !== seal.pubkey) {
+            debugLogger.warn('NOSTR', 'rumor sender does not match signed seal — discarding')
+            return
+          }
           const plaintext = rumor.content
 
           try {
@@ -418,6 +516,7 @@ export class NostrService {
           debugLogger.warn('NOSTR', 'gift wrap decode skipped', e?.message)
         }
       },
+      onauth: async eventTemplate => finalizeEvent(eventTemplate, this.privateKeyBytes),
     })
     this._dmSub = sub
     return sub
@@ -431,7 +530,7 @@ export class NostrService {
     const geohash = ngeohash.encode(lat, lng, precision)
     const filter: Filter = { kinds: [0], '#g': [geohash], since: Math.floor(Date.now() / 1000) - 86400 }
     debugLogger.debug('NOSTR', `discovery filter g=${geohash} (precision=${precision})`)
-    const sub = this.pool.subscribeMany(this.relays, [filter] as any, {
+    const sub = this.pool.subscribeMany(this.relays, filter, {
       onevent: (event) => {
         if (!verifyEvent(event)) return
         if (event.pubkey === this.account?.publicKey) return
@@ -458,7 +557,7 @@ export class NostrService {
     return new Promise((resolve) => {
       const filter: Filter = { kinds: [0], authors: [publicKey], limit: 1 }
       let resolved = false
-      const sub = this.pool.subscribeMany(this.relays, [filter] as any, {
+      const sub = this.pool.subscribeMany(this.relays, filter, {
         onevent: (event) => {
           if (resolved) return
           // authorsフィルタはリレーを信用した場合の条件に過ぎない。
@@ -485,10 +584,11 @@ export class NostrService {
       let resolved = false
       const sub = this.pool.subscribeMany(
         allRelays,
-        [{ kinds: [0], search: handle, limit: 10 }] as any,
+        { kinds: [0], search: handle, limit: 10 } as Filter,
         {
           onevent: (event) => {
             if (resolved) return
+            if (!verifyEvent(event)) return
             try {
               const metadata = JSON.parse(event.content)
               const eventHandle = (metadata.name ?? metadata.username ?? '').toLowerCase()
@@ -531,7 +631,7 @@ export class NostrService {
 
     const nip50Sub = this.pool.subscribeMany(
       NIP50_RELAYS,
-      [{ kinds: [0], search: trimmed, limit: 30 }] as any,
+      { kinds: [0], search: trimmed, limit: 30 } as Filter,
       {
         onevent: (event) => {
           if (!verifyEvent(event)) return
@@ -544,7 +644,7 @@ export class NostrService {
 
     const localSub = this.pool.subscribeMany(
       this.relays,
-      [{ kinds: [0], search: trimmed, limit: 20 }] as any,
+      { kinds: [0], search: trimmed, limit: 20 } as Filter,
       {
         onevent: (event) => {
           if (!verifyEvent(event)) return

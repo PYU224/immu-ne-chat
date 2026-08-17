@@ -1,4 +1,4 @@
-# MeshProtocol の純ロジック単体テストを実行する (Windows / PowerShell)
+﻿# MeshProtocol の純ロジック単体テストを実行する (Windows / PowerShell)
 #
 # Gradle も Android SDK も エミュレータも不要。JVM だけで動きます。
 # 初回のみ Kotlin コンパイラ (約86MB) を自動ダウンロードします。
@@ -6,43 +6,59 @@
 # 使い方: リポジトリのルートで
 #   powershell -ExecutionPolicy Bypass -File tests\kotlin\run.ps1
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
+
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$root = Resolve-Path (Join-Path $here "..\..")
-$work = Join-Path $here ".work"
-$kotlinVersion = "2.1.0"
+$root = (Resolve-Path (Join-Path $here '..\..')).Path
+$work = Join-Path $here '.work'
+$kotlinVersion = '2.1.0'
 
 # --- Kotlin コンパイラの用意 ---
-$kotlinc = Join-Path $work "kotlinc\bin\kotlinc.bat"
+$kotlinc = Join-Path $work 'kotlinc\bin\kotlinc.bat'
 if (-not (Test-Path $kotlinc)) {
-    Write-Host "Kotlin コンパイラを取得しています (初回のみ)..."
+    Write-Host 'Kotlin compiler を取得しています (初回のみ、約86MB)...'
     New-Item -ItemType Directory -Force -Path $work | Out-Null
-    $zip = Join-Path $work "kotlin-compiler.zip"
-    Invoke-WebRequest -Uri "https://github.com/JetBrains/kotlin/releases/download/v$kotlinVersion/kotlin-compiler-$kotlinVersion.zip" -OutFile $zip
+    $zip = Join-Path $work 'kotlin-compiler.zip'
+    $url = 'https://github.com/JetBrains/kotlin/releases/download/v' + $kotlinVersion + '/kotlin-compiler-' + $kotlinVersion + '.zip'
+    Invoke-WebRequest -Uri $url -OutFile $zip
     Expand-Archive -Path $zip -DestinationPath $work -Force
     Remove-Item $zip
 }
 
-# --- プラグインのソース位置 ---
-$src = Join-Path $root "ble-mesh-plugin\android\src\main\java\chat\immunechat\blemesh"
-if (-not (Test-Path $src)) {
-    Write-Host "MeshProtocol.kt が見つかりません。パスを確認してください: $src" -ForegroundColor Red
-    Write-Host "run.ps1 の `$src を実際の場所に書き換えてください。" -ForegroundColor Yellow
-    exit 1
+# --- MeshProtocol.kt の場所 ---
+# 見つからない場合はリポジトリ全体から探す
+$src = Join-Path $root 'ble-mesh-plugin\android\src\main\java\chat\immunechat\blemesh'
+$meshProtocol = Join-Path $src 'MeshProtocol.kt'
+if (-not (Test-Path $meshProtocol)) {
+    Write-Host 'MeshProtocol.kt を探しています...'
+    $found = Get-ChildItem -Path $root -Filter 'MeshProtocol.kt' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $found) {
+        Write-Host 'MeshProtocol.kt が見つかりませんでした。' -ForegroundColor Red
+        exit 1
+    }
+    $meshProtocol = $found.FullName
+    Write-Host ('  -> ' + $meshProtocol)
 }
 
-$shimOut = Join-Path $work "shimout"
-$testOut = Join-Path $work "testout"
-$stdlib  = Join-Path $work "kotlinc\lib\kotlin-stdlib.jar"
+$shimOut = Join-Path $work 'shimout'
+$testOut = Join-Path $work 'testout'
+$stdlib  = Join-Path $work 'kotlinc\lib\kotlin-stdlib.jar'
 
-Write-Host "シムをコンパイル中..."
-& $kotlinc -nowarn -d $shimOut (Join-Path $here "shim\AndroidShim.kt") (Join-Path $here "shim\JsonShim.kt")
+$androidShim   = Join-Path $here 'shim\AndroidShim.kt'
+$jsonShim      = Join-Path $here 'shim\JsonShim.kt'
+$capacitorShim = Join-Path $here 'shim\CapacitorShim.kt'
+$testFile      = Join-Path $here 'MeshProtocolTest.kt'
+
+Write-Host 'shim をコンパイル中...'
+& $kotlinc -nowarn -d $shimOut $androidShim $jsonShim
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
-Write-Host "MeshProtocol とテストをコンパイル中..."
-& $kotlinc -classpath $shimOut -nowarn -d $testOut (Join-Path $src "MeshProtocol.kt") (Join-Path $here "MeshProtocolTest.kt") (Join-Path $here "shim\CapacitorShim.kt")
+Write-Host 'MeshProtocol とテストをコンパイル中...'
+& $kotlinc -classpath $shimOut -nowarn -d $testOut $meshProtocol $testFile $capacitorShim
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
-Write-Host "実行:"
-& java "-Dfile.encoding=UTF-8" "-Dstdout.encoding=UTF-8" -cp "$shimOut;$testOut;$stdlib" chat.immunechat.blemesh.MeshProtocolTestKt
+$classpath = ($shimOut, $testOut, $stdlib) -join [System.IO.Path]::PathSeparator
+
+Write-Host '実行:'
+& java '-Dfile.encoding=UTF-8' '-Dstdout.encoding=UTF-8' -cp $classpath 'chat.immunechat.blemesh.MeshProtocolTestKt'
 exit $LASTEXITCODE

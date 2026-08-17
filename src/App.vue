@@ -62,8 +62,8 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware } from '@/plugins/WifiAware'
-import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered } from '@/composables/useTransport'
-import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks } from '@/composables/useWifiAware'
+import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
+import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
 
 const router = useRouter()
@@ -87,11 +87,21 @@ const incomingRequest = ref<IncomingRequestState | null>(null)
 // ── 承認 ──
 async function acceptRequest() {
   if (!incomingRequest.value) return
+  await acceptRequestFor(incomingRequest.value, true)
+}
+
+/**
+ * 接続リクエストを承認する。
+ * @param interactive 利用者がダイアログで押した場合はtrue。
+ *   falseのときは画面遷移とトーストを出さない(既にフォロー済みの相手が
+ *   承認を受け取れず再送しているケースで、黙って承認を返し直すため)。
+ */
+async function acceptRequestFor(req: IncomingRequestState, interactive = false) {
   try {
-    const req = incomingRequest.value
     if (req.transport === 'ble' && req.fromDeviceAddress) {
       // BLE経由で承認を返す
-      await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
+      const sent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
+      if (!sent) throw new Error('BLE接続承認を相手へ送信できませんでした')
       // BLEアドレスをpeerCapabilitiesに登録（承認後すぐに送信できるようにする）
       updatePeerBle(req.fromPubkey, req.fromDeviceAddress)
       debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
@@ -110,6 +120,10 @@ async function acceptRequest() {
     await conversationsStore.follow(req.fromPubkey)
     // フォロー成立 → 会話を自動作成（チャットルーム即時開設）
     conversationsStore.getOrCreateConversation(req.fromPubkey)
+    if (!interactive) {
+      debugLogger.success('APP', `acceptRequest(auto): re-accepted ${req.handle}`)
+      return
+    }
     showConnectDialog.value = false
     debugLogger.success('APP', `acceptRequest: conversation created, navigating to chat with ${req.handle}`)
     router.push(`/chat/${req.fromPubkey}`)
@@ -119,7 +133,7 @@ async function acceptRequest() {
     })).present()
   } catch (e: any) {
     debugLogger.error('APP', 'acceptRequest failed', e?.message)
-    showConnectDialog.value = false
+    if (interactive) showConnectDialog.value = false
   }
 }
 
@@ -138,8 +152,55 @@ async function rejectRequest() {
 }
 
 // ── 接続リクエスト受信ハンドラ（共通） ──
+/**
+ * 同一相手からの接続リクエストを短時間に何度も表示しないための記録。
+ *
+ * 【2026-08-17】起動直後にダイアログが連続で開く不具合があった。
+ * `subscribeDMs` は毎回「今から7日前まで」を購読し直すため、
+ * 過去に受け取った接続リクエストがNostrから丸ごと再配達される。
+ * メッセージ本文は addMessage の重複排除で吸収されるが、
+ * **接続リクエストには重複排除も有効期限も無かった**ため、
+ * 実機ログでは起動後2秒間に同じ相手から5回ダイアログが開いていた。
+ */
+const _recentRequests = new Map<string, number>()
+const REQUEST_DEDUP_MS = 10 * 60 * 1000
+
 function handleIncomingRequest(req: IncomingRequestState) {
+  if ((conversationsStore.blockList as Set<string>).has(req.fromPubkey)) {
+    debugLogger.info('APP', `connect request from blocked peer discarded: ${req.fromPubkey.slice(0,16)}`)
+    return
+  }
   if (settingsStore.settings.connectionNotificationsEnabled === false) return
+
+  // 同じ相手からの再配達は無視する
+  const now = Date.now()
+  for (const [k, t] of _recentRequests) if (now - t > REQUEST_DEDUP_MS) _recentRequests.delete(k)
+  const last = _recentRequests.get(req.fromPubkey)
+  if (last !== undefined && now - last < REQUEST_DEDUP_MS) {
+    debugLogger.debug('APP',
+      `connect request ignored (duplicate within ${REQUEST_DEDUP_MS / 60000}min): ${req.fromPubkey.slice(0,16)}`)
+    return
+  }
+  _recentRequests.set(req.fromPubkey, now)
+
+  // 既にフォロー済みなら、相手は承認が届かず再送しているだけ。
+  // ダイアログで利用者を煩わせず、承認を返し直す。
+  if ((conversationsStore.followList as Set<string>).has(req.fromPubkey)) {
+    debugLogger.info('APP',
+      `connect request from already-followed peer — auto re-accepting: ${req.fromPubkey.slice(0,16)}`)
+    void acceptRequestFor(req)
+    return
+  }
+
+  // ダイアログ表示中に別の相手から来た場合、上書きすると
+  // 先に出ていたリクエストが利用者に見えないまま消える。後着は捨てる。
+  if (showConnectDialog.value) {
+    debugLogger.debug('APP',
+      `connect request queued-out (dialog busy): ${req.fromPubkey.slice(0,16)}`)
+    _recentRequests.delete(req.fromPubkey)   // あとで再送されたら表示する
+    return
+  }
+
   incomingRequest.value = req
   showConnectDialog.value = true
   debugLogger.info('APP', `Incoming connect request from ${req.handle}`, `transport=${req.transport}`)
@@ -147,6 +208,10 @@ function handleIncomingRequest(req: IncomingRequestState) {
 
 // ── 接続応答受信ハンドラ（共通） ──
 async function handleConnectResponse(fromPubkey: string, accepted: boolean) {
+  if ((conversationsStore.blockList as Set<string>).has(fromPubkey)) {
+    debugLogger.info('APP', `connect response from blocked peer discarded: ${fromPubkey.slice(0,16)}`)
+    return
+  }
   const contact = conversationsStore.contacts.get(fromPubkey)
   const name = contact?.displayName ?? fromPubkey.slice(0, 12)
   ;(await toastController.create({
@@ -231,6 +296,12 @@ function resolvePeerProfile(peerId: string): Promise<void> {
 
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
   if (!peer.pubkey) return
+  // ブロックはプロフィールの作成・更新、Capability登録、Outbox再送より先に判定する。
+  // ここを後段に置くと、ブロック済み端末を発見しただけで仮連絡先が復活し得る。
+  if ((conversationsStore.blockList as Set<string>).has(peer.pubkey)) {
+    debugLogger.debug('APP', `blocked peer discovery ignored: ${peer.pubkey.slice(0,16)}`)
+    return
+  }
   // プロフィール保存はACK再送のデバウンスより前に行う。NAN SSIから得た名前を
   // BLEの直前イベントに遮られて捨てないため。
   if (peer.displayName || peer.handle) {
@@ -283,8 +354,7 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   // }
   // Capability マップ更新（BLEアドレスを登録）
   if (peer.deviceAddress) updatePeerBle(peer.pubkey, peer.deviceAddress)
-  // 保留キューにこの相手へのメッセージがあれば送信
-  await conversationsStore.flushPendingQueue(peer.pubkey)
+  // Outboxの再送所有者はretryAckWaitingだけ。二重キューは使わない。
   await conversationsStore.retryAckWaiting(peer.pubkey)
 }
 
@@ -296,12 +366,44 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
 // NIP-44暗号化ACKに統一した。会話鍵を持たない第三者は配達偽装できない。
 // 受信側は「重複メッセージに対しても」再ACKする(初回ACKが失われた場合に
 // 送信側が永遠に保留中のままになるのを防ぐ)。
+//
+// 【2026-08-17 検討して見送り】
+// ペイロードのキー名を {"t":"a","m":...} に短縮してNIP-44の32Bパディング
+// 境界に収めることを試したが、**効果が無いので採用しなかった**。
+// midが `msg_${Date.now()}_${random}` で29文字あり、キー名を削っても
+// 平文は47Bで32Bを超える。sealedは182Bのまま変わらない。
+// ここを本当に詰めるならmid形式自体を短くする必要があるが、
+// DB・重複排除・Outboxすべてに波及するため見送った。
+//
+// 実際に効いたのはチャンク外装側の修正(useWifiAware.ts)で、
+// チャンク0の容量が122B → 201Bになり、sealed 182BのACKが
+// 1チャンクに収まるようになった。
+const ackPayload = (mid: string) => JSON.stringify({ type: 'ack', mid })
+
+/** ACKの重複送信を抑える。同じmidが複数経路(aware/ble)で同時に届くと
+ *  ACKを2本送ってしまい、1本あたり5〜17秒かかるため無駄が大きい。 */
+const _recentAcks = new Map<string, number>()
+const ACK_DEDUP_MS = 30_000
+function _shouldSendAck(peerId: string, mid: string): boolean {
+  const key = `${peerId}:${mid}`
+  const now = Date.now()
+  for (const [k, t] of _recentAcks) if (now - t > ACK_DEDUP_MS) _recentAcks.delete(k)
+  const last = _recentAcks.get(key)
+  if (last !== undefined && now - last < ACK_DEDUP_MS) return false
+  _recentAcks.set(key, now)
+  return true
+}
+
 async function sendDeliveryAck(peerId: string, originalMsgId: string) {
+  if (!_shouldSendAck(peerId, originalMsgId)) {
+    debugLogger.debug('APP', `ack skipped (duplicate within ${ACK_DEDUP_MS/1000}s) for ${originalMsgId.slice(0,16)}`)
+    return
+  }
   const cap = getPeerCapabilities().get(peerId)
   if (cap?.wifiAware) {
     try {
       // WiFi Aware: 内包JSON {type:'ack'} をsealしてチャンク送信
-      const sealed = await sealForPeer(peerId, JSON.stringify({ type: 'ack', mid: originalMsgId }))
+      const sealed = await sealForPeer(peerId, ackPayload(originalMsgId))
       await sendChunkedAwareMessage(
         peerId, sealed, `ak_${Math.random().toString(36).slice(2, 10)}`, { control: true },
       )
@@ -316,11 +418,27 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
     const bleAddr = bleService.getDeviceAddressByPubkey(peerId)
     if (bleAddr) {
       // BLE: t:'ack' パケット(ネイティブ通知の対象外)
-      await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
-      debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
+      const sent = await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
+      if (sent) {
+        debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
+        return
+      }
+      debugLogger.warn('BLE', `ack send failed (ble) — trying Nostr`)
+    }
+    // ローカル経路が無くてもNostrでアプリレベルACKを返す。
+    // transportSend単体はOutboxへ登録しないため、ACK-of-ACKループは発生しない。
+    const ackMid = `ack_${originalMsgId}_${Math.random().toString(36).slice(2, 8)}`
+    const via = await transportSend(
+      peerId,
+      ackPayload(originalMsgId),
+      ackMid,
+      { allowNostr: true, preferNostr: true },
+    )
+    if (via) {
+      debugLogger.debug('APP', `ack sent (${via}) for ${originalMsgId.slice(0,16)}`)
       return
     }
-    debugLogger.debug('APP', `ack skipped (no local transport) for ${originalMsgId.slice(0,16)}`)
+    debugLogger.warn('APP', `ack send failed (no route) for ${originalMsgId.slice(0,16)}`)
   } catch (e) {
     debugLogger.warn('APP', `sendDeliveryAck failed: ${e}`)
   }
@@ -328,6 +446,24 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
 
 // ── BLE経由チャットメッセージ受信 ──
 async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
+  // 全トランスポート共通の受信ポリシー境界。保存・通知より先に判定する。
+  //
+  // 【2026-08-17】ブロック中でも配達ACKだけは返す。
+  // 実機ログで、ブロック中に捨てたメッセージが送信側のOutboxに残り続け、
+  // ブロック解除の直後にまとめて配達される事象を確認した
+  // (11:27:41に遮断 → 11:29:49に到達)。送信側にも最終的に「受信済み」が
+  // 返るため、解除されたことが相手に分かってしまう。
+  // ACKを返して受け取ったふりをすれば再送ループが止まり、解除後の
+  // 流れ込みも起きない。保存・通知・プロフィール更新は一切行わない。
+  if ((conversationsStore.blockList as Set<string>).has(msg.fromPubkey)) {
+    debugLogger.info('APP', `inbound message from blocked peer discarded`,
+      `peer=${msg.fromPubkey.slice(0,16)} via=${msg.transport ?? 'ble'}`)
+    // ACK自体やNACK等の制御メッセージには返さない(ACKのACKになるため)
+    if (msg.mid && !msg.content.startsWith('{')) {
+      void sendDeliveryAck(msg.fromPubkey, msg.mid)
+    }
+    return
+  }
   debugLogger.info('APP', `inbound message from ${msg.fromPubkey.slice(0,16)}`, `via=${msg.transport ?? 'ble'}`)
   // 復号済みコンテンツの内包JSON型ルーティング(全トランスポート共通)
   if (msg.content.startsWith('{')) {
@@ -441,6 +577,25 @@ async function sendMessageNotification(fromPubkey: string, content: string) {
 }
 
 onMounted(async () => {
+  // WiFi Awareのチャンク外装に載る送信者ヒント(先頭8hex)から
+  // 完全なpubkeyを引けるようにする。既知ピアを知っているのはここだけ。
+  // 前方一致が2件以上ある場合はnullを返す(誤った相手に紐付けないため)。
+  registerPeerResolver((hint) => {
+    const candidates = new Set<string>()
+    for (const k of getPeerCapabilities().keys()) {
+      if (k.toLowerCase().startsWith(hint)) candidates.add(k.toLowerCase())
+    }
+    for (const c of conversationsStore.contacts.values()) {
+      if (c.publicKey.toLowerCase().startsWith(hint)) candidates.add(c.publicKey.toLowerCase())
+    }
+    for (const conv of conversationsStore.conversations.values()) {
+      const c2 = conv as { peerPublicKey?: string; peerPubkey?: string }
+      const pk = c2.peerPublicKey ?? c2.peerPubkey
+      if (pk && pk.toLowerCase().startsWith(hint)) candidates.add(pk.toLowerCase())
+    }
+    if (candidates.size !== 1) return null
+    return [...candidates][0]
+  })
   // 機種情報・権限状態をログ先頭に記録（ファイル名スラッグも生成）
   await debugLogger.collectEnvInfo()
   await settingsStore.load()
@@ -666,7 +821,7 @@ async function initializeWithAccount(acc: any) {
             discoveredAt: Date.now(),
             transport: 'wifiaware',  // WiFi Aware経由での発見
           })
-          // 保留メッセージの送出はhandleBlePeerFound内のflushPendingQueueが行う
+          // 保留メッセージの送出はhandleBlePeerFound内のretryAckWaitingが行う
           // (以前はここでも直呼びしており全件が二重送信されていた)
         })
         await WifiAware.addListener('messageReceived', async (data) => {
@@ -684,11 +839,16 @@ async function initializeWithAccount(acc: any) {
           let peerId = data.peerId ?? ''
           const actual = result.content ?? ''
           const mid = result.mid
-          // peer_xxx形式の場合はチャンク0のsrc申告値からpeerIdを解決
+          // peer_xxx形式の場合はチャンク0のsrc申告値からpeerIdを解決する。
+          //
+          // 【2026-08-17】ネイティブは peer_1786937696316 のような一時IDを
+          // 先に返し、pubkeyの解決は数ミリ秒あとの peerDiscovered で成立する。
+          // その間に届いたメッセージはsが無いと解決できず捨てられていた。
+          // sは先頭8hexのヒントなので、既知ピアとの前方一致で復元する。
           if (peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) {
-            const src = result.src ?? ''
-            if (src && /^[0-9a-f]{16,}/.test(src)) {
-              peerId = src
+            const resolved = resolveSrcHint(result.src)
+            if (resolved) {
+              peerId = resolved
               debugLogger.info('WIFI', `messageReceived: peerId resolved from src → ${peerId.slice(0,16)}`)
             }
           }
@@ -951,22 +1111,6 @@ async function initializeWithAccount(acc: any) {
     nostrService.subscribeDMs(
       Math.floor((Date.now() - 7 * 24 * 60 * 60 * 1000) / 1000),
       async (event, plaintext) => {
-        const conv = conversationsStore.getOrCreateConversation(event.pubkey)
-        // Nostr経由の取り消し通知
-        if (plaintext.startsWith('{')) {
-          try {
-            const parsed = JSON.parse(plaintext)
-            if (parsed.type === 'immunechat_retract' && parsed.msgId) {
-              const msgs = conversationsStore.getMessages(conv.id)
-              const target = msgs.find((m: any) => m.id === parsed.msgId)
-              if (target) {
-                await conversationsStore.markRetracted(conv.id, parsed.msgId)
-                debugLogger.info('NOSTR', `retract applied: ${parsed.msgId}`)
-              }
-              return
-            }
-          } catch { /* 通常DM */ }
-        }
         // _mid が埋め込まれている場合は展開（BLE同時送信との重複排除）
         let finalContent = plaintext
         let canonicalId = event.id
@@ -982,32 +1126,21 @@ async function initializeWithAccount(acc: any) {
         const isMedia = finalContent.startsWith('__IMG__') || finalContent.startsWith('__FILE__')
         debugLogger.success('NOSTR', `DM received from ${event.pubkey.slice(0,16)}`,
           `size=${finalContent.length}B media=${isMedia}`)
-        const isNewNostr = await conversationsStore.addMessage(conv.id, {
-          id: canonicalId,
-          senderPubkey: event.pubkey,
-          senderPublicKey: event.pubkey,
-          recipientPubkey: '',
-          conversationId: conv.id,
+        // BLE/Awareと同じ入口へ合流させ、ブロック・重複排除・ACK・通知を
+        // 全トランスポートで同じ順序にする。
+        await handleBleMessage({
+          fromPubkey: event.pubkey,
           content: finalContent,
-          attachments: [],
-          read: false,
-          status: 'delivered',
+          mid: canonicalId,
+          ts: event.created_at * 1000,
           transport: 'nostr',
-          createdAt: event.created_at * 1000,
         })
-        // 重複メッセージは通知しない
-        if (!isNewNostr) return
-        // アクティブチャット時: 既読にして通知しない
-        if (activeChatPubkey.value === event.pubkey) {
-          await conversationsStore.markAsRead(conv.id)
-        } else {
-          await sendMessageNotification(event.pubkey, isMedia ? '📎 画像' : plaintext.slice(0, 40))
-        }
       },
     )
 
-    // プロフィール再公開（失敗しても続行）
+    // プロフィールとNIP-17 Inboxリレーを再公開（失敗しても続行）
     nostrService.publishProfile().catch(() => {})
+    nostrService.publishDmRelayList().catch(() => {})
 }
 
 </script>

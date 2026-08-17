@@ -26,7 +26,10 @@ import { sealForPeer, hasTransportKeys, getTransportPubkey } from '@/services/tr
 
 // ── プロトコル定数 ───────────────────────────────────────────────
 /** NAN Messageの実効上限255Bに対する安全予算 */
-const NAN_BUDGET_BYTES = 240
+// NAN follow-upの1メッセージ上限は255B。自己検査も255Bで行っている。
+// 2026-08-17: 240 → 248 に引き上げ。7Bの安全余裕を残しつつ、
+// チャンク数を1つ減らせる場面が増える(1チャンク=約5秒の差)。
+const NAN_BUDGET_BYTES = 248
 /** 受信互換性のために許容する旧形式の最大チャンク数。新規送信には使わない。 */
 const MAX_CHUNKS = 160
 /** follow-up は制御面専用。通常データを大量チャンク化しない。 */
@@ -59,15 +62,46 @@ const CHUNK_TIMEOUT_MS = 60_000
 const NACK_AFTER_MS = 15_000
 /** 送信済みチャンクキャッシュ(NACK応答用) */
 const SENT_CACHE_MAX = 32
-const SENT_CACHE_TTL_MS = 60_000
+// 2026-08-17: 60秒 → 180秒。実機ログでNACKの到達が送信から124秒後になり、
+// 送信キャッシュが切れていて `not in cache — ignoring` で復旧できなかった。
+// NACK自体もfollow-upで送るため往復に時間がかかる(1チャンク約5秒)。
+const SENT_CACHE_TTL_MS = 180_000
 
 // ── チャンク外装 ─────────────────────────────────────────────────
+/**
+ * チャンク外装。
+ * 単一チャンクの場合は i / t を省略する(1チャンクなら自明であり、
+ * 省くと約12B稼げて本文がもう1段階長くても1チャンクに収まる)。
+ * s は送信者pubkeyの先頭8hex。受信側は既知ピアと前方一致で解決する。
+ */
 interface ChunkEnvelope {
   m: string    // グループID(メッセージmid)
-  i: number    // チャンクindex (0始まり)
-  t: number    // 総チャンク数
-  s?: string   // 送信者pubkey(チャンク0のみ)
+  i?: number   // チャンクindex (0始まり)。省略時は0
+  t?: number   // 総チャンク数。省略時は1
+  s?: string   // 送信者pubkeyの先頭8hex(チャンク0のみ)
   c: string    // content断片
+}
+
+/** 外装に載せる送信者識別子の長さ(hex桁)。
+ *  完全な64hexは外装を圧迫し、チャンク0の容量が115Bまで落ちる。
+ *  8hex(4バイト)あれば連絡先数千人でも実用上衝突しない。
+ *  照合できない場合は受信側が破棄する(安全側に倒す)。 */
+const SRC_HINT_HEX = 8
+
+/**
+ * 外装の s(先頭8hex) から完全なpubkeyを引くための解決関数。
+ * 既知のピア一覧を持っているのはApp.vue側なので、起動時に登録してもらう。
+ * 前方一致が2件以上ある場合はnullを返すこと(安全側に倒す)。
+ */
+type PeerResolver = (hint: string) => string | null
+let _peerResolver: PeerResolver | null = null
+export function registerPeerResolver(fn: PeerResolver): void { _peerResolver = fn }
+
+/** 外装のsヒント(または完全なpubkey)から、完全なpubkeyを得る。 */
+export function resolveSrcHint(hint: string | undefined): string | null {
+  if (!hint) return null
+  if (/^[0-9a-f]{64}$/i.test(hint)) return hint.toLowerCase()
+  return _peerResolver ? _peerResolver(hint.toLowerCase()) : null
 }
 
 interface ChunkBuffer {
@@ -244,40 +278,67 @@ export async function sendChunkedAwareMessage(
   const encoder = new TextEncoder()
   const dataBytes = encoder.encode(data)
 
-  // チャンク列を構築(動的サイズ: チャンク0はsの分だけ小さくなる)
-  // contentはASCII(1文字=1バイト)前提。非ASCIIが混ざる場合も
-  // バイト単位で正しく分割する。
-  const pieces: string[] = []
-  let offset = 0
-  let idx = 0
-  while (offset < dataBytes.length) {
-    // 外装サイズを実測: contentを空にしたJSONのバイト長
-    // tは後で確定するため最大3桁(160まで)として概算に+2の余裕を持たせる
-    const env: ChunkEnvelope = idx === 0
-      ? { m: mid, i: idx, t: MAX_CHUNKS, s: src, c: '' }
-      : { m: mid, i: idx, t: MAX_CHUNKS, c: '' }
-    const overhead = encoder.encode(JSON.stringify(env)).length + 2
-    const capacity = NAN_BUDGET_BYTES - overhead
-    if (capacity <= 0) throw new Error(`aware chunk overhead too large (mid=${mid})`)
-    // バイト単位でスライスし、UTF-8境界を壊さないようデコード検証
-    let end = Math.min(offset + capacity, dataBytes.length)
-    let piece = ''
-    for (;;) {
-      try {
-        piece = new TextDecoder('utf-8', { fatal: true }).decode(dataBytes.subarray(offset, end))
-        break
-      } catch {
-        end--  // マルチバイト境界を跨いだ場合は1バイト戻す
-        if (end <= offset) throw new Error('chunk split failed')
+  // ── チャンク列の構築 ───────────────────────────────────────────
+  //
+  // 【2026-08-17】NANのfollow-upは1メッセージあたり実測2.6〜5.8秒かかる
+  // (ネイティブのsendMessageコールバックが返るまでの時間。discovery window
+  //  に同期するためアプリ側からは短縮できない)。
+  // したがって所要時間はほぼチャンク数に比例する。実測:
+  //   1チャンク = 約3〜6秒 / 2チャンク = 約14〜17秒
+  //
+  // 従来はチャンク0に送信元pubkey(64hex)を必ず載せており、チャンク0の
+  // 容量が122Bしかなかった。NIP-44のsealed最小サイズは138Bなので、
+  // **「あ」1文字のメッセージでも必ず2チャンクになっていた**。
+  //
+  // 【2026-08-17 修正】一度「1チャンクに収まるならsを省く」実装にしたが、
+  // 実機で `unresolved peerId: peer_1786937696316 — dropping message` が
+  // 多発して受信が壊れた。ネイティブは peer_xxx という一時IDを先に返し、
+  // pubkeyの解決は数ミリ秒あとの peerDiscovered で成立する。
+  // sが無いとその間に届いたメッセージを解決できず丸ごと捨てていた。
+  // → sは常に載せる。ただし先頭8hexに切り詰め(SRC_HINT_HEX)、
+  //   単一チャンクではi/tも省いて容量を稼ぐ。
+  const srcHint = src.slice(0, SRC_HINT_HEX)
+  const buildPieces = (single: boolean): string[] => {
+    const out: string[] = []
+    let offset = 0
+    let idx = 0
+    while (offset < dataBytes.length) {
+      // 外装サイズを実測: contentを空にしたJSONのバイト長
+      // tは後で確定するため最大3桁(160まで)として概算に+2の余裕を持たせる
+      const env: ChunkEnvelope = single
+        ? { m: mid, s: srcHint, c: '' }
+        : (idx === 0
+            ? { m: mid, i: idx, t: MAX_CHUNKS, s: srcHint, c: '' }
+            : { m: mid, i: idx, t: MAX_CHUNKS, c: '' })
+      const overhead = encoder.encode(JSON.stringify(env)).length + 2
+      const capacity = NAN_BUDGET_BYTES - overhead
+      if (capacity <= 0) throw new Error(`aware chunk overhead too large (mid=${mid})`)
+      // バイト単位でスライスし、UTF-8境界を壊さないようデコード検証
+      let end = Math.min(offset + capacity, dataBytes.length)
+      let piece = ''
+      for (;;) {
+        try {
+          piece = new TextDecoder('utf-8', { fatal: true }).decode(dataBytes.subarray(offset, end))
+          break
+        } catch {
+          end--  // マルチバイト境界を跨いだ場合は1バイト戻す
+          if (end <= offset) throw new Error('chunk split failed')
+        }
+      }
+      out.push(piece)
+      offset = end
+      idx++
+      if (idx > MAX_CHUNKS) {
+        throw new Error(`message too large for aware (${dataBytes.length}B > ~${MAX_CHUNKS}chunks)`)
       }
     }
-    pieces.push(piece)
-    offset = end
-    idx++
-    if (idx > MAX_CHUNKS) {
-      throw new Error(`message too large for aware (${dataBytes.length}B > ~${MAX_CHUNKS}chunks)`)
-    }
+    return out
   }
+
+  // まずi/t省略の単一チャンク前提で試し、収まらなければ通常形式で組み直す
+  let pieces = buildPieces(true)
+  const single = pieces.length === 1
+  if (!single) pieces = buildPieces(false)
 
   const total = pieces.length
   const sendLimit = options.control
@@ -288,7 +349,9 @@ export async function sendChunkedAwareMessage(
     )
   }
   const packets: string[] = pieces.map((c, i) => JSON.stringify(
-    i === 0 ? { m: mid, i, t: total, s: src, c } : { m: mid, i, t: total, c }
+    single
+      ? { m: mid, s: srcHint, c }
+      : (i === 0 ? { m: mid, i, t: total, s: srcHint, c } : { m: mid, i, t: total, c })
   ))
 
   // 240B保証の自己検査(万一超えていたらバグなので送信前に止める)
@@ -367,7 +430,13 @@ async function _maybeRequestMissing(gid: string): Promise<void> {
   if (buf.received.size >= buf.total) return
   if (Date.now() - buf.lastAt < NACK_AFTER_MS) return
   const src = buf.src
-  if (!src || !/^[0-9a-f]{64}$/i.test(src)) return  // 送信元不明では要求できない
+  // buf.src は先頭8hexのヒントなので、完全なpubkeyへ解決してから使う
+  const resolved = resolveSrcHint(src ?? undefined)
+    ?? (/^[0-9a-f]{64}$/i.test(buf.peerId) ? buf.peerId.toLowerCase() : null)
+  if (!resolved) {
+    debugLogger.warn('WIFI_AWARE', `NACK skipped: 送信元を解決できない (src=${src ?? 'none'})`)
+    return
+  }
 
   const need: number[] = []
   for (let i = 0; i < buf.total; i++) if (!buf.received.has(i)) need.push(i)
@@ -375,9 +444,9 @@ async function _maybeRequestMissing(gid: string): Promise<void> {
   buf.nackSent = true
 
   try {
-    const sealed = await sealForPeer(src, JSON.stringify({ type: 'nack', m: gid, need }))
+    const sealed = await sealForPeer(resolved, JSON.stringify({ type: 'nack', m: gid, need }))
     const nackId = `nk_${Math.random().toString(36).slice(2, 10)}`
-    debugLogger.info('WIFI_AWARE', `NACK → ${src.slice(0, 16)} gid=${gid.slice(0, 12)} missing=${need.length}`)
+    debugLogger.info('WIFI_AWARE', `NACK → ${resolved.slice(0, 16)} gid=${gid.slice(0, 12)} missing=${need.length}`)
     await sendChunkedAwareMessage(buf.peerId, sealed, nackId, { control: true })
   } catch (e) {
     debugLogger.warn('WIFI_AWARE', `NACK send failed: ${e}`)
@@ -403,8 +472,9 @@ export function ingestAwarePacket(rawContent: string, fromPeerId: string): Inges
   if (!parsed || typeof parsed !== 'object') return { kind: 'invalid' }
 
   const gid   = parsed['m']
-  const idx   = parsed['i']
-  const total = parsed['t']
+  // i / t の省略は「単一チャンク」を意味する
+  const idx   = parsed['i'] === undefined ? 0 : parsed['i']
+  const total = parsed['t'] === undefined ? 1 : parsed['t']
   const c     = parsed['c']
   const s     = parsed['s']
 
@@ -414,7 +484,8 @@ export function ingestAwarePacket(rawContent: string, fromPeerId: string): Inges
   if ((total as number) < 1 || (total as number) > MAX_CHUNKS) return { kind: 'invalid' }
   if ((idx as number) < 0 || (idx as number) >= (total as number)) return { kind: 'invalid' }
   if (typeof c !== 'string' || c.length > 255) return { kind: 'invalid' }
-  if (s !== undefined && (typeof s !== 'string' || !/^[0-9a-f]{64}$/i.test(s))) return { kind: 'invalid' }
+  // sは8hex以上64hex以下(送信側は8hexに切り詰めるが、旧形式の64hexも受理)
+  if (s !== undefined && (typeof s !== 'string' || !/^[0-9a-f]{8,64}$/i.test(s))) return { kind: 'invalid' }
 
   const chunkKey = `${gid}#${idx}`
   if (seenIds.has(chunkKey)) return { kind: 'partial', mid: gid }

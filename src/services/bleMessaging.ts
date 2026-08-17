@@ -3,7 +3,7 @@
  *
  * 【2026-07-18 v3 全面書き換え】後方互換なし。全端末を同時に更新すること。
  *
- * MeshMessage.payload = Base64(JSON):
+ * MeshMessage.payload = JSON:
  *   { v: 3, t: 'msg'|'ack'|'cr'|'ca'|'cd'|'sync', c: <ENCv2 sealed>, mid?: string }
  *
  * 変更点:
@@ -27,32 +27,18 @@ export const BLE_PROTOCOL_VERSION = 3
  * ネイティブが単発GATT書き込みで送れる上限(BleMeshService.writeMessageToGatt)。
  * これを1バイトでも超えるとチャンク経路に入る。
  *
- * ── なぜここが効くのか (2026-08-15 実測) ─────────────────────────────
- * 1パケット508Bのうち、実際のメッセージ本文は 30B = 全体の 5.9% しかない。
- *   実データ(平文)                       30B
- *   NIP-44の暗号化オーバーヘッド           69B
- *   sealedのbase64化 (+33%)              39B
- *   v3外装 {v,t,c,mid}                   59B
- *   MeshMessage外装(msgId36+src64+dst64) 244B  ← 最大
- * このため BLE では日本語10文字でチャンク経路に落ちていた。さらに
- * チャンク経路は実機で一度も成功していない(全て約900msの
- * リトライ梯子を回して失敗)。つまり「11文字以上はBLEで送れない」状態だった。
- *
- * 本コミットでは payload の二重base64(+67B)を除去して21文字まで伸ばした。
- * 外装244Bの削減とチャンク層の作り直しは別途(HANDOFF §8参照)。
+ * 実測(2026-08-14): チャンク経路は一度も成功していない。
+ * 単発に収まらない = 送れない、と等価。
+ * 判定の目安 — 単発は4〜20msで完了する。900ms前後ならチャンク経路。
  */
 export const BLE_SINGLE_PACKET_LIMIT = 509
 
-/** MeshMessage としてGATTに載る実バイト数を見積もる。
+/** MeshMessageとしてGATTに載る実バイト数を見積もる。
  *  ネイティブの MeshMessage.toJson() と同じ構造で計算する。 */
 export function estimateWireBytes(payloadField: string, srcPubkey: string, dstPubkey: string): number {
   const envelope = JSON.stringify({
     msgId: '00000000-0000-0000-0000-000000000000',
-    ttl: 3,
-    type: 'message',
-    srcPubkey,
-    dstPubkey,
-    payload: '',
+    ttl: 3, type: 'message', srcPubkey, dstPubkey, payload: '',
   })
   return new TextEncoder().encode(envelope).length
     + new TextEncoder().encode(payloadField).length
@@ -115,10 +101,16 @@ export class BleMessagingService {
 
     let payload: BlePayload
     try {
-      payload = JSON.parse(this._decodeField(msg.payload))
+      payload = JSON.parse(msg.payload)
     } catch {
-      debugLogger.warn('BLE', 'BleMessaging: unparsable payload — discarded')
-      return
+      // 移行中に残っているv3 Base64(JSON)だけは受信互換を保つ。
+      try {
+        payload = JSON.parse(this._fromBase64(msg.payload))
+        debugLogger.debug('BLE', 'BleMessaging: accepted legacy outer-base64 payload')
+      } catch {
+        debugLogger.warn('BLE', 'BleMessaging: unparsable payload — discarded')
+        return
+      }
     }
 
     // v3厳格検証: バージョン・暗号化必須
@@ -210,18 +202,11 @@ export class BleMessagingService {
     return this._sealAndSend(deviceAddress, dstPubkey, 'ack', JSON.stringify({ mid: originalMid }), undefined, true)
   }
 
-  /** 接続リクエスト(表示名等は暗号化ペイロード内)
-   *
-   * ── toAllDevices を false → true に変更 (2026-08-15) ──────────────
-   * crだけが「呼び出し元が渡した1アドレス」にしか送っていなかった。
-   * 他の全type(msg/ack/ca/cd/sync)は既にpubkey→全既知アドレスへ送っている。
-   * AndroidのランダムMACローテーションで同一pubkeyが複数アドレスを持つ状況では、
-   * 1アドレスに賭ける理由がない(実機ログ2026-08-14: 3アドレス保持中に
-   * 死んだ1本を選び続けて5回連続で失敗)。 */
+  /** 接続リクエスト(表示名等は暗号化ペイロード内) */
   async sendConnectRequest(deviceAddress: string, dstPubkey: string,
                            dn: string, h: string, av?: string): Promise<boolean> {
     return this._sealAndSend(deviceAddress, dstPubkey, 'cr',
-      JSON.stringify({ dn, h, ...(av ? { av } : {}) }), undefined, true)
+      JSON.stringify({ dn, h, ...(av ? { av } : {}) }), undefined, false)
   }
 
   /** 接続承認(全既知アドレスへ) */
@@ -276,9 +261,8 @@ export class BleMessagingService {
     if (!deviceAddress) return false
     try {
       const field = JSON.stringify(payload)
-      // 送信サイズを必ず残す。実機ログ(2026-08-14)では「送信失敗」しか出ず、
-      // 単発経路とチャンク経路のどちらに入ったのかログから判別できなかった。
-      // BLE_SINGLE_PACKET_LIMIT を超えていれば、その時点でチャンク経路である。
+      // 送信サイズを必ず残す。単発経路とチャンク経路のどちらに入ったかは
+      // ログからしか判別できず、実機の受け入れ確認(HANDOFF §6.2)で使う。
       const wire = estimateWireBytes(field, this.myPubkey, dstPubkey)
       const oversize = wire > BLE_SINGLE_PACKET_LIMIT
       if (oversize) {
@@ -286,7 +270,9 @@ export class BleMessagingService {
           `BleMessaging: ${wire}B > ${BLE_SINGLE_PACKET_LIMIT}B — チャンク経路 (t=${payload.t})`,
           `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)}`)
       }
-      await bleService.sendToAddress(deviceAddress, this.myPubkey, dstPubkey, field, 'message', 3)
+      await bleService.sendToAddress(
+        deviceAddress, this.myPubkey, dstPubkey, field, 'message', 3,
+      )
       debugLogger.success('BLE', `BleMessaging: sent t=${payload.t}`,
         `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)} wire=${wire}B${oversize ? ' CHUNKED' : ''}`)
       return true
@@ -296,19 +282,9 @@ export class BleMessagingService {
     }
   }
 
-  /**
-   * MeshMessage.payload を BlePayload の JSON 文字列に戻す。
-   *
-   * 新形式(2026-08-15〜)は JSON をそのまま入れるので '{' で始まる。
-   * 旧形式は同じ JSON を Base64 したものだった。Base64 のアルファベットに
-   * '{' は含まれないので、先頭1文字で確実に判別できる。
-   *
-   * 旧形式の受理を残しているのは、この変更が「両端末を同時に更新しないと
-   * 一切通信できない」類の変更にならないようにするため。送信は常に新形式。
-   */
-  private _decodeField(field: string): string {
-    if (field.startsWith('{')) return field
-    const binary = atob(field)
+  // ── Unicode対応 Base64 ──
+  private _fromBase64(b64: string): string {
+    const binary = atob(b64)
     const bytes = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
     return new TextDecoder().decode(bytes)

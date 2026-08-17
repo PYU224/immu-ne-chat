@@ -111,8 +111,24 @@ var useConversationsStore = defineStore("conversations", () => {
     if (queueValue) {
       const now = Date.now();
       const allQueued = JSON.parse(queueValue);
-      pendingQueue.value = allQueued.filter((m) => m.expiresAt > now);
-      debugLogger.info("APP", `pendingQueue restored: ${pendingQueue.value.length} msgs`);
+      let migrated = 0;
+      for (const item of allQueued) {
+        if (!item?.id || !item?.peerPublicKey || item.expiresAt <= now) continue;
+        if (!ackWaitingMap.value.has(item.id)) {
+          ackWaitingMap.value.set(item.id, {
+            peerPublicKey: item.peerPublicKey,
+            content: item.content ?? "",
+            attachments: item.attachments ?? [],
+            sentAt: item.createdAt ?? 0,
+            expiresAt: item.expiresAt
+          });
+          migrated++;
+        }
+      }
+      pendingQueue.value = [];
+      await _saveAckWaiting();
+      await Preferences.remove({ key: PENDING_QUEUE_KEY });
+      debugLogger.info("APP", `legacy pendingQueue migrated to outbox: ${migrated} msgs`);
     }
     for (const conv of conversations.value.values()) {
       const msgs = await loadMessages(conv.id);
@@ -359,6 +375,7 @@ var useConversationsStore = defineStore("conversations", () => {
           });
           if (via) {
             debugLogger.success("APP", `ACK-retry sent via ${via}: ${msgId.slice(0, 16)} to ${targetPubkey.slice(0, 16)}`);
+            await markSent(msgId, targetPubkey);
           }
           await new Promise((r) => setTimeout(r, 500));
         } catch (e) {
@@ -456,10 +473,6 @@ var useConversationsStore = defineStore("conversations", () => {
     if (!msg || msg.status !== "sending" && msg.status !== "pending") return;
     msg.status = "sent";
     await _saveMessages(conv.id, msgs);
-    if (pendingQueue.value.some((m) => m.id === messageId)) {
-      pendingQueue.value = pendingQueue.value.filter((m) => m.id !== messageId);
-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) });
-    }
   }
   async function markSendFailed(messageId, peerPublicKey) {
     const conv = getOrCreateConversation(peerPublicKey);
@@ -469,59 +482,32 @@ var useConversationsStore = defineStore("conversations", () => {
     if (_pendingRetentionMs <= 0) {
       msg.status = "failed";
       await _saveMessages(conv.id, msgs);
+      ackWaitingMap.value.delete(messageId);
+      await _saveAckWaiting();
       debugLogger.warn("APP", `markSendFailed: retention=0, giving up on ${messageId.slice(0, 16)}`);
       return;
     }
     msg.status = "pending";
     await _saveMessages(conv.id, msgs);
     const now = Date.now();
-    if (!pendingQueue.value.some((m) => m.id === messageId)) {
-      pendingQueue.value = [...pendingQueue.value, {
-        id: messageId,
-        peerPublicKey,
-        content: msg.content,
-        attachments: msg.attachments ?? [],
-        createdAt: now,
-        expiresAt: now + _pendingRetentionMs
-      }];
-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) });
-    }
-    debugLogger.warn("APP", `markSendFailed: queued ${messageId.slice(0, 16)} for retry`, `retentionMs=${_pendingRetentionMs}`);
+    const existing = ackWaitingMap.value.get(messageId);
+    ackWaitingMap.value.set(messageId, {
+      peerPublicKey,
+      content: existing?.content ?? msg.content,
+      attachments: existing?.attachments ?? msg.attachments ?? [],
+      sentAt: existing?.sentAt ?? now,
+      expiresAt: Math.max(existing?.expiresAt ?? 0, now + _pendingRetentionMs)
+    });
+    await _saveAckWaiting();
+    debugLogger.warn("APP", `markSendFailed: kept ${messageId.slice(0, 16)} in outbox`, `retentionMs=${_pendingRetentionMs}`);
   }
-  const flushInFlight = /* @__PURE__ */ new Set();
   async function flushPendingQueue(targetPubkey) {
-    const now = Date.now();
-    const toSend = pendingQueue.value.filter(
-      (m) => m.expiresAt > now && (!targetPubkey || m.peerPublicKey === targetPubkey)
-    );
-    if (toSend.length === 0) return;
-    const flightKey = targetPubkey ?? "__all__";
-    if (flushInFlight.has(flightKey)) return;
-    flushInFlight.add(flightKey);
-    try {
-      debugLogger.info("APP", `flushPendingQueue: ${toSend.length} msgs`, targetPubkey?.slice(0, 16) ?? "all");
-      const sentIds = [];
-      for (const item of toSend) {
-        const via = await transportSend(item.peerPublicKey, item.content, item.id);
-        const ok = via !== null;
-        if (ok) debugLogger.success("APP", `pending \u2192 ${via} OK: ${item.id.slice(0, 16)}`);
-        if (ok) {
-          sentIds.push(item.id);
-          const conv = getOrCreateConversation(item.peerPublicKey);
-          const msgs = messages.value.get(conv.id) ?? [];
-          const m = msgs.find((x) => x.id === item.id);
-          if (m) {
-            m.status = "sent";
-            await _saveMessages(conv.id, msgs);
-          }
-          debugLogger.success("APP", `pending msg sent to ${item.peerPublicKey.slice(0, 16)}`);
-        }
-      }
-      pendingQueue.value = pendingQueue.value.filter((m) => !sentIds.includes(m.id));
-      await Preferences.set({ key: PENDING_QUEUE_KEY, value: JSON.stringify(pendingQueue.value) });
-    } finally {
-      flushInFlight.delete(flightKey);
+    if (targetPubkey) {
+      await retryAckWaiting(targetPubkey);
+      return;
     }
+    const peers = new Set([...ackWaitingMap.value.values()].map((v) => v.peerPublicKey));
+    for (const peer of peers) await retryAckWaiting(peer);
   }
   async function unsendMessage(conversationId, messageId) {
     const settingsStore = useSettingsStore();
