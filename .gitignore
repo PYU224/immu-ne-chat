@@ -108,3 +108,4 @@ tests/social/bundle.mjs
 tests/kotlin/.work/
 tests/social/bundle.mjs
 tests/kotlin/.work/
+tests/transport-policy/bundle.mjs
