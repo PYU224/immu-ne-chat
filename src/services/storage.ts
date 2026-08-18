@@ -143,6 +143,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   logRetentionDays: 30,
   ogpAutoPreview: true,
   messagePendingHours: 24,
+  transportMode: 'auto',
 }
 
 /** 過去バージョンのデフォルトリレーリスト(死んだリレー入り)。

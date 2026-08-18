@@ -140,6 +140,7 @@ function jitteredTimestamp(): number {
 export class NostrService {
   private pool: SimplePool
   private relays: string[]
+  private enabled = true
   account: Account | null = null  // conversations.ts から参照するためpublic
   private _lastProfilePublishKey = ''
   private _lastProfilePublishAt = 0
@@ -168,6 +169,31 @@ export class NostrService {
   }
   setRelays(relays: string[]) { this.relays = relays.length > 0 ? relays : DEFAULT_RELAYS }
 
+  /** TransportPolicyからNostrの全ソケット・購読を一括で停止/再開する。 */
+  setEnabled(enabled: boolean, reason = 'runtime'): void {
+    if (this.enabled === enabled) return
+    this.enabled = enabled
+    debugLogger.info('POLICY', `Nostr ${enabled ? 'enabled' : 'disabled'}`, reason)
+    if (!enabled) {
+      try { this._dmSub?.close() } catch { /* ignore */ }
+      this._dmSub = null
+      this.closeDiscovery()
+      if (this._dmResubTimer) clearInterval(this._dmResubTimer)
+      this._dmResubTimer = null
+      this.pool.destroy()
+      // 再度有効化された場合に古いWebSocketを再利用しない。
+      this.pool = new SimplePool()
+    }
+  }
+
+  isEnabled(): boolean { return this.enabled }
+
+  private requireEnabled(operation: string): void {
+    if (this.enabled) return
+    debugLogger.info('POLICY', `Nostr operation blocked: ${operation}`)
+    throw new Error('NOSTR_DISABLED_BY_TRANSPORT_POLICY')
+  }
+
   /** NIP-17 Inboxとして公開・購読するリレー。仕様推奨の1〜3件に制限する。 */
   private get dmInboxRelays(): string[] {
     return [...new Set(this.relays)].slice(0, 3)
@@ -175,6 +201,7 @@ export class NostrService {
 
   /** pool.publish()が返すPromise配列のうち、少なくとも1リレーのOKを待つ。 */
   private async publishAtLeastOne(relays: string[], event: Event, label: string): Promise<string> {
+    this.requireEnabled(label)
     if (relays.length === 0) throw new Error(`${label}: no relay configured`)
     const attempts = this.pool.publish(relays, event, {
       onauth: async template => finalizeEvent(template, this.privateKeyBytes),
@@ -200,6 +227,10 @@ export class NostrService {
    * ★ 全リレーに並列発行し、geohashタグも付与して検索・発見しやすくする
    */
   async publishProfile(lat?: number, lng?: number): Promise<void> {
+    if (!this.enabled) {
+      debugLogger.info('POLICY', 'Nostr operation blocked: publishProfile')
+      return
+    }
     if (!this.account) return
     const locationKey = lat !== undefined && lng !== undefined
       ? ngeohash.encode(lat, lng, GEOHASH_PUBLISH_MAX_PRECISION) : ''
@@ -280,6 +311,7 @@ export class NostrService {
    * DM本体はこの一覧へだけ送り、一覧イベント自体は探索可能な広いリレー群へ複製する。
    */
   async publishDmRelayList(): Promise<void> {
+    if (!this.enabled) return
     if (!this.account) return
     const inboxRelays = this.dmInboxRelays
     if (inboxRelays.length === 0) throw new Error('No DM inbox relay configured')
@@ -299,6 +331,7 @@ export class NostrService {
 
   /** 受信者の最新kind:10050を検証して取得する。見つからなければ送信しない。 */
   private async fetchDmInboxRelays(publicKey: string): Promise<string[]> {
+    this.requireEnabled('fetchDmInboxRelays')
     const cached = this._dmRelayCache.get(publicKey)
     if (cached && cached.expiresAt > Date.now()) return cached.relays
     const lookupRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
@@ -346,6 +379,7 @@ export class NostrService {
    *   → wrap(kind:1059, 使い捨て鍵で署名しNIP-44で再暗号化)
    */
   async sendEncryptedDM(recipientPublicKey: string, plaintext: string): Promise<Event> {
+    this.requireEnabled('sendEncryptedDM')
     if (!this.account) throw new Error('No account set')
     if (!recipientPublicKey || recipientPublicKey.length !== 64)
       throw new Error(`invalid recipientPublicKey: "${recipientPublicKey?.slice(0,20)}"`)
@@ -390,6 +424,8 @@ export class NostrService {
     // 全メッセージが保留中に落ちていた(実機ログの「relay response: (empty)」×N
     // →「all relays failed」はすべてこの誤判定)。
     const allSendRelays = await this.fetchDmInboxRelays(recipientPublicKey)
+    // 設定変更中に非同期lookupが完了しても、無効化後の新しいpoolへ送らない。
+    this.requireEnabled('sendEncryptedDM:publish')
     if (allSendRelays.length === 0) {
       debugLogger.warn('NOSTR', `recipient has no NIP-17 inbox relay: ${recipientPublicKey.slice(0,16)}`)
       throw new Error('Recipient has not published a NIP-17 inbox relay list (kind 10050)')
@@ -426,6 +462,7 @@ export class NostrService {
     await this._ensurePendingConnectLoaded()
     const now = Date.now()
     const requestId = `cr_${Buffer.from(generateSecretKey()).toString('hex').slice(0, 24)}`
+    const traceId = `request:${requestId}`
     const payload: ConnectRequestPayload = {
       type: CONNECT_REQUEST_TYPE,
       displayName: this.account.displayName,
@@ -437,7 +474,15 @@ export class NostrService {
     }
     this._pendingConnect.set(recipientPublicKey, { requestId, expiresAt: payload.expiresAt! })
     await this._savePendingConnect()
+    debugLogger.trace('INFO', {
+      traceId, operation: 'connection_request', stage: 'ROUTE_ATTEMPT',
+      transport: 'nostr', peerPubkey: recipientPublicKey, requestId,
+    })
     await this.sendEncryptedDM(recipientPublicKey, JSON.stringify(payload))
+    debugLogger.trace('SUCCESS', {
+      traceId, operation: 'connection_request', stage: 'TRANSPORT_ACCEPTED',
+      transport: 'nostr', peerPubkey: recipientPublicKey, requestId, outcome: 'success',
+    })
     return requestId
   }
 
@@ -450,6 +495,11 @@ export class NostrService {
       expiresAt: now + CONNECT_CONTROL_TTL_MS,
     }
     await this.sendEncryptedDM(recipientPublicKey, JSON.stringify(payload))
+    debugLogger.trace('SUCCESS', {
+      traceId: `request:${requestId ?? 'legacy'}`, operation: 'connection_response',
+      stage: 'TRANSPORT_ACCEPTED', transport: 'nostr', peerPubkey: recipientPublicKey,
+      requestId, outcome: 'success', reason: accepted ? 'accepted' : 'rejected',
+    })
   }
 
   /**
@@ -472,6 +522,10 @@ export class NostrService {
    * 再計算(NIP-17のcreated_atジッター最大48hをカバー)。
    */
   subscribeDMs(_since: number, onMessage: (event: Event, plaintext: string) => void) {
+    if (!this.enabled) {
+      debugLogger.info('POLICY', 'Nostr operation blocked: subscribeDMs')
+      return
+    }
     if (!this.account) return
     if (this._dmResubTimer) clearInterval(this._dmResubTimer)
     this._dmResubTimer = setInterval(() => {
@@ -585,7 +639,7 @@ export class NostrService {
   }
 
   private _openDmSub(onMessage: (event: Event, plaintext: string) => void) {
-    if (!this.account) return
+    if (!this.account || !this.enabled) return
     try { this._dmSub?.close() } catch { /* ignore */ }
     const since = Math.floor(Date.now() / 1000) - 7 * 86400
     const allSubRelays = this.dmInboxRelays
@@ -594,6 +648,7 @@ export class NostrService {
     const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
     const sub = this.pool.subscribeMany(allSubRelays, filter, {
       onevent: async (wrap) => {
+        if (!this.enabled) return
         // ── 入口ログ (2026-08-07 追加) ──────────────────────────────
         // 従来は wrap が届いたかどうかを示すログが一切なく、
         // 「リレーはACKを返すのに相手に届かない」現象(2026-08-07実測)が
@@ -637,6 +692,12 @@ export class NostrService {
                 debugLogger.debug('NOSTR', `expired connect request skipped from ${rumor.pubkey.slice(0, 16)}`)
                 return
               }
+              debugLogger.trace('INFO', {
+                traceId: `request:${parsed.requestId ?? rumor.id ?? wrap.id}`,
+                operation: 'connection_request', stage: 'REMOTE_RECEIVED',
+                transport: 'nostr', peerPubkey: rumor.pubkey,
+                requestId: parsed.requestId ?? rumor.id ?? wrap.id,
+              })
               await this.onConnectRequest?.(rumor.pubkey, {
                 ...parsed,
                 requestId: parsed.requestId ?? rumor.id ?? wrap.id,
@@ -654,6 +715,12 @@ export class NostrService {
                 debugLogger.debug('NOSTR', `stale/unsolicited connect response skipped from ${rumor.pubkey.slice(0, 16)}`)
                 return
               }
+              debugLogger.trace('INFO', {
+                traceId: `request:${response.requestId ?? rumor.id ?? wrap.id}`,
+                operation: 'connection_response', stage: 'REMOTE_RECEIVED',
+                transport: 'nostr', peerPubkey: rumor.pubkey, requestId: response.requestId,
+                reason: parsed.type === CONNECT_ACCEPT_TYPE ? 'accepted' : 'rejected',
+              })
               await this.onConnectResponse?.(rumor.pubkey, parsed.type === CONNECT_ACCEPT_TYPE, response)
               return
             }
@@ -682,6 +749,7 @@ export class NostrService {
   }
 
   async discoverNearbyUsers(lat: number, lng: number, rangeKm: number, onFound: (profile: PeerProfile) => void) {
+    if (!this.enabled) return
     debugLogger.info('NOSTR', 'discoverNearbyUsers()', `lat=${lat.toFixed(4)} lng=${lng.toFixed(4)} range=${rangeKm}km`)
     // 前回の購読を必ず閉じてから新規購読する(P2: 購読リーク対策)
     this.closeDiscovery()
@@ -712,6 +780,7 @@ export class NostrService {
   }
 
   async fetchProfile(publicKey: string): Promise<PeerProfile | null> {
+    if (!this.enabled) return null
     if (!/^[0-9a-f]{64}$/i.test(publicKey)) return null
     return new Promise((resolve) => {
       const filter: Filter = { kinds: [0], authors: [publicKey], limit: 1 }
@@ -738,6 +807,7 @@ export class NostrService {
   }
 
   async lookupByHandle(handle: string): Promise<PeerProfile | null> {
+    if (!this.enabled) return null
     const allRelays = [...new Set([...NIP50_RELAYS, ...this.relays])]
     return new Promise((resolve) => {
       let resolved = false
@@ -771,6 +841,7 @@ export class NostrService {
    * NIP-50検索 + 公開鍵直接検索のみに絞る
    */
   async searchUsers(query: string, onFound: (profile: PeerProfile) => void): Promise<() => void> {
+    if (!this.enabled) return () => {}
     const trimmed = query.trim().replace(/^@/, '')
     if (!trimmed) return () => {}
 
@@ -817,7 +888,9 @@ export class NostrService {
     return () => subs.forEach(s => s.close())
   }
 
-  destroy() { this.pool.destroy() }
+  destroy() {
+    this.setEnabled(false, 'destroy')
+  }
 }
 
 export const nostrService = new NostrService()

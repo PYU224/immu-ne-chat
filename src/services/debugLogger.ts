@@ -8,7 +8,32 @@ import { Directory, Encoding, Filesystem } from '@capacitor/filesystem'
 import { BleMesh } from '../../ble-mesh-plugin/src/index'
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | 'SUCCESS'
-export type LogTag = 'BLE' | 'GATT' | 'NOSTR' | 'WIFI' | 'WIFI_AWARE' | 'WIFI_DIRECT' | 'TRANSPORT' | 'DB' | 'APP' | 'PERM' | 'E2EE' | 'DIAG'
+export type LogTag = 'BLE' | 'GATT' | 'NOSTR' | 'WIFI' | 'WIFI_AWARE' | 'WIFI_DIRECT' | 'TRANSPORT' | 'POLICY' | 'DB' | 'APP' | 'PERM' | 'E2EE' | 'DIAG'
+
+export type TraceStage =
+  | 'POLICY_EVALUATED'
+  | 'QUEUED'
+  | 'ROUTE_ATTEMPT'
+  | 'TRANSPORT_ACCEPTED'
+  | 'REMOTE_RECEIVED'
+  | 'REMOTE_PROCESSED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'ROUTE_BLOCKED'
+
+export interface TraceContext {
+  traceId: string
+  operation: string
+  stage: TraceStage
+  transport?: 'ble' | 'aware' | 'nostr'
+  peerPubkey?: string
+  messageId?: string
+  requestId?: string
+  attempt?: number
+  elapsedMs?: number
+  outcome?: 'success' | 'failure' | 'skipped'
+  reason?: string
+}
 
 export interface LogEntry {
   id: number
@@ -19,6 +44,7 @@ export interface LogEntry {
   detail?: string     // スタックトレースや追加JSONなど
   sessionId: string
   monoMs: number      // 同一プロセス内の経過時間(時計補正の影響を受けない)
+  trace?: TraceContext
 }
 
 export interface DeviceEnvInfo {
@@ -99,11 +125,11 @@ class DebugLogger {
 
   // ── ログ追加 ────────────────────────────────────────────────────
 
-  private add(level: LogLevel, tag: LogTag, msg: string, detail?: string) {
+  private add(level: LogLevel, tag: LogTag, msg: string, detail?: string, trace?: TraceContext) {
     const now = Date.now()
     const entry: LogEntry = {
       id: ++this.counter, ts: now, level, tag, msg, detail,
-      sessionId: this.sessionId, monoMs: now - this.sessionStartedAt,
+      sessionId: this.sessionId, monoMs: now - this.sessionStartedAt, trace,
     }
     this.entries.push(entry)
     if (this.entries.length > MAX_ENTRIES) {
@@ -139,6 +165,27 @@ class DebugLogger {
   warn(tag: LogTag, msg: string, detail?: string)    { this.add('WARN',    tag, msg, detail) }
   error(tag: LogTag, msg: string, detail?: string)   { this.add('ERROR',   tag, msg, detail) }
   success(tag: LogTag, msg: string, detail?: string) { this.add('SUCCESS', tag, msg, detail) }
+
+  /** 端末間で突き合わせられる相関IDを生成する。秘密情報は含めない。 */
+  createTraceId(prefix = 'op'): string {
+    return `${prefix}_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`
+  }
+
+  /**
+   * 経路選択・OS受理・相手側受信などを同じ形式で記録する。
+   * `TRANSPORT_ACCEPTED` は相手への到達保証ではない点を明示的に区別する。
+   */
+  trace(level: LogLevel, context: TraceContext, message?: string): void {
+    const peer = context.peerPubkey ? context.peerPubkey.slice(0, 16) : '-'
+    const route = context.transport ?? '-'
+    const msg = message ?? `trace ${context.operation} ${context.stage}`
+    this.add(level, 'TRANSPORT', msg,
+      `trace=${context.traceId} stage=${context.stage} route=${route} peer=${peer}` +
+      `${context.messageId ? ` mid=${context.messageId}` : ''}` +
+      `${context.requestId ? ` requestId=${context.requestId}` : ''}` +
+      `${context.elapsedMs != null ? ` elapsed=${context.elapsedMs}ms` : ''}` +
+      `${context.reason ? ` reason=${context.reason}` : ''}` , context)
+  }
 
   // ── 参照 ────────────────────────────────────────────────────────
 
@@ -209,10 +256,10 @@ class DebugLogger {
 
   /** CSV/テキストエクスポート用文字列 */
   exportText(): string {
-    const header = 'ID\tTime\tLevel\tTag\tMessage\tDetail\n'
+    const header = 'ID\tTime\tLevel\tTag\tTraceId\tStage\tTransport\tMessage\tDetail\n'
     const rows = this.entries.map(e => {
       const time = new Date(e.ts).toISOString()
-      return `${e.id}\t${time}\t${e.level}\t${e.tag}\t${e.msg}\t${e.detail ?? ''}`
+      return `${e.id}\t${time}\t${e.level}\t${e.tag}\t${e.trace?.traceId ?? ''}\t${e.trace?.stage ?? ''}\t${e.trace?.transport ?? ''}\t${e.msg}\t${e.detail ?? ''}`
     }).join('\n')
     return header + rows
   }

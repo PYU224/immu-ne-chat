@@ -20,6 +20,7 @@ import { bleService } from './bleService'
 import { debugLogger } from './debugLogger'
 import { sealForPeer, openFromPeer, isSealed } from './transportCrypto'
 import type { MeshMessage } from '../../ble-mesh-plugin/src/definitions'
+import { transportPolicy } from './transportPolicy'
 
 export const BLE_PROTOCOL_VERSION = 3
 
@@ -60,6 +61,7 @@ export interface IncomingBleRequest {
   handle: string
   avatarUri?: string
   transport: 'ble'
+  requestId?: string
 }
 
 export interface IncomingBleMessage {
@@ -98,6 +100,7 @@ export class BleMessagingService {
   private async handleIncoming(msg: MeshMessage, fromAddress: string, hopCount: number) {
     if (!msg.srcPubkey) return
     if (msg.type !== 'message') return  // announce等はネイティブ/別経路で処理
+    if (!transportPolicy.guard('ble', 'ble_receive', undefined, msg.srcPubkey)) return
 
     let payload: BlePayload
     try {
@@ -133,6 +136,13 @@ export class BleMessagingService {
 
     debugLogger.info('BLE', `BleMessaging: received t=${payload.t}`,
       `from=${msg.srcPubkey.slice(0, 12)} hops=${hopCount}`)
+    debugLogger.trace('INFO', {
+      traceId: payload.mid ? `msg:${payload.mid}` : debugLogger.createTraceId('ble_rx'),
+      operation: payload.t === 'cr' || payload.t === 'ca' || payload.t === 'cd'
+        ? 'connection_request' : 'receive_message',
+      stage: 'REMOTE_RECEIVED', transport: 'ble', peerPubkey: msg.srcPubkey,
+      messageId: payload.mid, requestId: payload.t === 'cr' ? payload.mid : undefined,
+    })
 
     switch (payload.t) {
       case 'msg':
@@ -169,6 +179,7 @@ export class BleMessagingService {
           handle: meta.h,
           avatarUri: meta.av,
           transport: 'ble',
+          requestId: payload.mid,
         })
         break
       }
@@ -210,13 +221,13 @@ export class BleMessagingService {
   }
 
   /** 接続承認(全既知アドレスへ) */
-  async sendConnectAccept(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._sealAndSend(deviceAddress, dstPubkey, 'ca', '{}', undefined, true)
+  async sendConnectAccept(deviceAddress: string, dstPubkey: string, requestId?: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'ca', '{}', requestId, true)
   }
 
   /** 接続拒否 */
-  async sendConnectDecline(deviceAddress: string, dstPubkey: string): Promise<boolean> {
-    return this._sealAndSend(deviceAddress, dstPubkey, 'cd', '{}', undefined, true)
+  async sendConnectDecline(deviceAddress: string, dstPubkey: string, requestId?: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'cd', '{}', requestId, true)
   }
 
   /** 同一アカウント端末への同期ペイロード送信 */
@@ -230,6 +241,8 @@ export class BleMessagingService {
     fallbackAddress: string, dstPubkey: string, t: BlePayloadType,
     plain: string, mid: string | undefined, toAllDevices: boolean,
   ): Promise<boolean> {
+    const wireMid = mid ?? `${t}_${crypto.randomUUID()}`
+    if (!transportPolicy.guard('ble', `ble_${t}`, `msg:${wireMid}`, dstPubkey)) return false
     let sealed: string
     try {
       sealed = await sealForPeer(dstPubkey, plain)
@@ -237,7 +250,7 @@ export class BleMessagingService {
       debugLogger.error('BLE', `E2EE encrypt failed (t=${t}) — send aborted (fail-closed)`, e?.message)
       return false
     }
-    const payload: BlePayload = { v: BLE_PROTOCOL_VERSION, t, c: sealed, ...(mid ? { mid } : {}) }
+    const payload: BlePayload = { v: BLE_PROTOCOL_VERSION, t, c: sealed, mid: wireMid }
     return toAllDevices
       ? this._sendToAllDevices(fallbackAddress, dstPubkey, payload)
       : this._send(fallbackAddress, dstPubkey, payload)
@@ -275,6 +288,14 @@ export class BleMessagingService {
       )
       debugLogger.success('BLE', `BleMessaging: sent t=${payload.t}`,
         `to=${deviceAddress} dst=${dstPubkey.slice(0, 12)} wire=${wire}B${oversize ? ' CHUNKED' : ''}`)
+      debugLogger.trace('SUCCESS', {
+        traceId: `msg:${payload.mid}`,
+        operation: payload.t === 'cr' || payload.t === 'ca' || payload.t === 'cd'
+          ? 'connection_request' : 'send_message',
+        stage: 'TRANSPORT_ACCEPTED', transport: 'ble', peerPubkey: dstPubkey,
+        messageId: payload.mid, requestId: payload.t === 'cr' ? payload.mid : undefined,
+        outcome: 'success',
+      })
       return true
     } catch (e: any) {
       debugLogger.error('BLE', `BleMessaging: send failed t=${payload.t}`, e?.message)

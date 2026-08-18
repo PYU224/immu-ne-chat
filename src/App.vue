@@ -65,6 +65,7 @@ import { WifiAware } from '@/plugins/WifiAware'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
+import { transportPolicy } from '@/services/transportPolicy'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -86,6 +87,7 @@ interface IncomingRequestState {
 const showConnectDialog = ref(false)
 const activeChatPubkey = ref<string | null>(null)
 const incomingRequest = ref<IncomingRequestState | null>(null)
+let initializedAccountPubkey = ''
 
 // ── 承認 ──
 async function acceptRequest() {
@@ -103,7 +105,7 @@ async function acceptRequestFor(req: IncomingRequestState, interactive = false) 
   try {
     if (req.transport === 'ble' && req.fromDeviceAddress) {
       // BLE経由で承認を返す
-      const sent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey)
+      const sent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey, req.requestId)
       if (!sent) throw new Error('BLE接続承認を相手へ送信できませんでした')
       // BLEアドレスをpeerCapabilitiesに登録（承認後すぐに送信できるようにする）
       updatePeerBle(req.fromPubkey, req.fromDeviceAddress)
@@ -146,7 +148,7 @@ async function rejectRequest() {
   try {
     const req = incomingRequest.value
     if (req.transport === 'ble' && req.fromDeviceAddress) {
-      await bleMessaging.sendConnectDecline(req.fromDeviceAddress, req.fromPubkey)
+      await bleMessaging.sendConnectDecline(req.fromDeviceAddress, req.fromPubkey, req.requestId)
     } else {
       await nostrService.sendConnectionResponse(req.fromPubkey, false, req.requestId)
     }
@@ -416,7 +418,7 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
     return
   }
   const cap = getPeerCapabilities().get(peerId)
-  if (cap?.wifiAware) {
+  if (cap?.wifiAware && transportPolicy.isAllowed('aware')) {
     try {
       // WiFi Aware: 内包JSON {type:'ack'} をsealしてチャンク送信
       const sealed = await sealForPeer(peerId, ackPayload(originalMsgId))
@@ -431,7 +433,8 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
     }
   }
   try {
-    const bleAddr = bleService.getDeviceAddressByPubkey(peerId)
+    const bleAddr = transportPolicy.isAllowed('ble')
+      ? bleService.getDeviceAddressByPubkey(peerId) : undefined
     if (bleAddr) {
       // BLE: t:'ack' パケット(ネイティブ通知の対象外)
       const sent = await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
@@ -462,6 +465,14 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
 
 // ── BLE経由チャットメッセージ受信 ──
 async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
+  const route = msg.transport === 'nostr' ? 'nostr'
+    : msg.transport === 'wifiaware' ? 'aware' : 'ble'
+  if (!transportPolicy.guard(route, 'receive_message', msg.mid ? `rx:${msg.mid}` : undefined, msg.fromPubkey)) return
+  debugLogger.trace('INFO', {
+    traceId: msg.mid ? `msg:${msg.mid}` : debugLogger.createTraceId('rx'),
+    operation: 'receive_message', stage: 'REMOTE_RECEIVED', transport: route,
+    peerPubkey: msg.fromPubkey, messageId: msg.mid,
+  })
   // 全トランスポート共通の受信ポリシー境界。保存・通知より先に判定する。
   //
   // 【2026-08-17】ブロック中でも配達ACKだけは返す。
@@ -542,6 +553,11 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   } else {
     await sendMessageNotification(msg.fromPubkey, msg.content)
   }
+  debugLogger.trace('SUCCESS', {
+    traceId: `msg:${bleMessageId}`, operation: 'receive_message',
+    stage: 'REMOTE_PROCESSED', transport: route, peerPubkey: msg.fromPubkey,
+    messageId: bleMessageId, outcome: 'success',
+  })
 }
 
 // ネイティブ側(BleMeshService.kt notificationIdFor)と全く同じアルゴリズム(Javaの
@@ -615,6 +631,8 @@ onMounted(async () => {
   // 機種情報・権限状態をログ先頭に記録（ファイル名スラッグも生成）
   await debugLogger.collectEnvInfo()
   await settingsStore.load()
+  const policy = transportPolicy.configure(settingsStore.settings.transportMode, 'startup')
+  nostrService.setEnabled(policy.enabled.nostr, `startup:${policy.mode}`)
   // Android通知チャンネル作成
   try {
     await LocalNotifications.createChannel({
@@ -639,8 +657,8 @@ onMounted(async () => {
   // OnboardingPageでアカウントが作成・インポートされたときにも初期化
   // （初回セットアップ後の遅延BLE起動）
   watch(() => accountStore.account, async (newAcc) => {
-    if (newAcc && !bleService.isReady()) {
-      debugLogger.info('APP', 'Account became available after mount — initializing BLE')
+    if (newAcc && initializedAccountPubkey !== newAcc.publicKey) {
+      debugLogger.info('APP', 'Account became available after mount — initializing transports')
       await initializeWithAccount(newAcc)
       router.replace('/tabs/discovery')
     }
@@ -649,6 +667,8 @@ onMounted(async () => {
 
 // ── アカウント取得後の初期化処理（onMountedと遅延両方から呼ばれる） ──
 async function initializeWithAccount(acc: any) {
+    if (initializedAccountPubkey === acc.publicKey) return
+    initializedAccountPubkey = acc.publicKey
     nostrService.setAccount(acc)
     nostrService.setRelays(settingsStore.settings.nostrRelays ?? [])
 
@@ -677,7 +697,7 @@ async function initializeWithAccount(acc: any) {
 
     // ── BLE初期化・起動（アカウント確定後に一度だけ） ──
     // Note: bleService.initialize()内で権限チェック・リクエストを行う
-    try {
+    if (transportPolicy.isAllowed('ble')) try {
       await bleService.initialize(acc.publicKey, acc.handle, acc.displayName)
       await bleService.start()
       // バックグラウンド継続のためForeground Serviceを起動
@@ -685,6 +705,10 @@ async function initializeWithAccount(acc: any) {
     } catch (e: any) {
       debugLogger.error('BLE', 'BLE init failed', e?.message ?? String(e))
       console.warn('BLE init failed:', e)
+    } else {
+      debugLogger.info('POLICY', 'BLE initialization skipped', `mode=${transportPolicy.snapshot().mode}`)
+      await bleService.stop().catch(() => {})
+      await bleService.stopForeground().catch(() => {})
     }
 
     // BLE接続リクエスト受信
@@ -784,7 +808,7 @@ async function initializeWithAccount(acc: any) {
     const pendingMs = pendingH === null ? Number.MAX_SAFE_INTEGER : (pendingH ?? 24) * 3600000
     conversationsStore.setPendingRetention(pendingMs)
 
-    try {
+    if (transportPolicy.isAllowed('aware')) try {
       const myPeerId = acc.publicKey
       let awareSessionsStarted = false
 
@@ -794,6 +818,7 @@ async function initializeWithAccount(acc: any) {
        * awareを使えずNostrに流れていた。App.vueがセッションを開始した
        * 瞬間に立てる。 */
       const startAwareSessions = async (): Promise<boolean> => {
+        if (!transportPolicy.isAllowed('aware')) return false
         try {
           const r = await WifiAware.isAvailable()
           if (!r.available) return false
@@ -820,6 +845,7 @@ async function initializeWithAccount(acc: any) {
 
         // ピア発見 → BLEと同じhandleBleMessage経路に流す
         await WifiAware.addListener('peerDiscovered', (data) => {
+          if (!transportPolicy.isAllowed('aware')) return
           const peerId = data.peerId ?? ''
           if (!peerId || peerId.startsWith('peer_') || !/^[0-9a-f]{16,}/.test(peerId)) return
           debugLogger.success('WIFI', `peerDiscovered: ${peerId.slice(0,16)}`)
@@ -841,6 +867,7 @@ async function initializeWithAccount(acc: any) {
           // (以前はここでも直呼びしており全件が二重送信されていた)
         })
         await WifiAware.addListener('messageReceived', async (data) => {
+          if (!transportPolicy.isAllowed('aware')) return
           if (!data.content) return
 
           // ── チャンクプロトコルv2 (2026-07-18全面書き換え) ──
@@ -897,6 +924,7 @@ async function initializeWithAccount(acc: any) {
         // ファイル本体は送信側JSがsealForPeerした文字列のバイト列なので、
         // 受信後に復号して通常のメッセージ受信経路(handleBleMessage)に合流する。
         await WifiAware.addListener('fileOffer' as any, async (data: any) => {
+          if (!transportPolicy.isAllowed('aware')) return
           const peerId = data.peerId ?? ''
           const gid = data.gid ?? ''
           const messageId = data.messageId ?? `awf_${gid}`
@@ -940,6 +968,7 @@ async function initializeWithAccount(acc: any) {
         })
 
         await WifiAware.addListener('fileReceived', async (data: any) => {
+          if (!transportPolicy.isAllowed('aware')) return
           const peerId = data.peerId ?? ''
           const messageId = data.messageId ?? (data.gid ? `awf_${data.gid}` : undefined)
           // ── 入口ログ (2026-08-09 追加) ────────────────────────────
@@ -1041,6 +1070,7 @@ async function initializeWithAccount(acc: any) {
         })
 
         await WifiAware.addListener('sessionTerminated', async () => {
+          if (!transportPolicy.isAllowed('aware')) return
           debugLogger.warn('WIFI', 'session terminated — ensuring Publish+Subscribe...')
           // Capability マップのWiFi Awareフラグをリセット（PeerHandleが無効化されるため）
           clearAllWifiAware()
@@ -1108,10 +1138,16 @@ async function initializeWithAccount(acc: any) {
       //    かえって発見を妨げる
     } catch (e: any) {
       debugLogger.warn('WIFI', 'WiFi Aware init failed', e?.message ?? String(e))
+    } else {
+      wifiAwareReady.value = false
+      clearAllWifiAware()
+      await WifiAware.stopSession().catch(() => {})
+      debugLogger.info('POLICY', 'WiFi Aware initialization skipped', `mode=${transportPolicy.snapshot().mode}`)
     }
 
     // Nostr接続リクエスト受信
     nostrService.onConnectRequest = async (fromPubkey: string, payload: ConnectRequestPayload) => {
+      if (!transportPolicy.isAllowed('nostr')) return
       handleIncomingRequest({
         fromPubkey,
         displayName: payload.displayName,
@@ -1127,9 +1163,10 @@ async function initializeWithAccount(acc: any) {
     nostrService.onConnectResponse = handleConnectResponse
 
     // Nostr DM受信
-    nostrService.subscribeDMs(
+    if (transportPolicy.isAllowed('nostr')) nostrService.subscribeDMs(
       Math.floor((Date.now() - 7 * 24 * 60 * 60 * 1000) / 1000),
       async (event, plaintext) => {
+        if (!transportPolicy.isAllowed('nostr')) return
         // _mid が埋め込まれている場合は展開（BLE同時送信との重複排除）
         let finalContent = plaintext
         let canonicalId = event.id
@@ -1158,8 +1195,10 @@ async function initializeWithAccount(acc: any) {
     )
 
     // プロフィールとNIP-17 Inboxリレーを再公開（失敗しても続行）
-    nostrService.publishProfile().catch(() => {})
-    nostrService.publishDmRelayList().catch(() => {})
+    if (transportPolicy.isAllowed('nostr')) {
+      nostrService.publishProfile().catch(() => {})
+      nostrService.publishDmRelayList().catch(() => {})
+    }
 }
 
 </script>
