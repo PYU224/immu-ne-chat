@@ -120,7 +120,7 @@ class BleMeshService(private val context: Context) {
      */
     private val myDeviceId: String by lazy {
         val prefs = context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE)
-        prefs.getString(BLE_DEVICE_ID_KEY, null) ?: UUID.randomUUID().toString().also {
+        prefs.getString(BLE_DEVICE_ID_KEY, null) ?: UUID.randomUUID().toString().replace("-", "").also {
             prefs.edit().putString(BLE_DEVICE_ID_KEY, it).apply()
         }
     }
@@ -283,7 +283,6 @@ class BleMeshService(private val context: Context) {
         val payload = JSONObject().apply {
             put("v", BLE_DISCOVERY_PROTOCOL_VERSION)
             put("deviceId", myDeviceId)
-            put("pubkey", myPubkey)
             put("handle", myHandle)
             put("displayName", myDisplayName)
         }.toString()
@@ -1308,7 +1307,10 @@ class BleMeshService(private val context: Context) {
                 retireManagedAddress(fromAddress, "incompatible_protocol", notifyLost = true)
                 return false
             }
-            val pubkey = payloadJson.getString("pubkey")
+            // pubkeyはMeshMessage.srcPubkeyに既に存在する。payloadへ重複させないことで、
+            // deviceId追加後もannounceサイズをv3以下に保つ。
+            val pubkey = msg.srcPubkey
+            if (pubkey.isBlank()) return false
             val handle = payloadJson.optString("handle", "")
             val displayName = payloadJson.optString("displayName", "")
 
