@@ -181,6 +181,13 @@ class BleMeshService(private val context: Context) {
     private val gattRetryCooldownMs = 30_000L
     private var announceRunnable: Runnable? = null
     private var scanHeartbeatRunnable: Runnable? = null
+    /**
+     * WebView の reload は Capacitor のネイティブ Plugin/Service を破棄しない。
+     * JS が再初期化されるたび start() を呼ぶと GATT server/service が多重登録され、
+     * 相手側の service discovery に同一 UUID が何個も現れて古い characteristic を
+     * 読み続ける。start/stop をネイティブ側でも冪等にする。
+     */
+    @Volatile private var started = false
     private var lastScanResultAt: Long = 0L
     private var totalScanResultsSeen: Int = 0
     private val scanHeartbeatIntervalMs = 30_000L
@@ -217,28 +224,50 @@ class BleMeshService(private val context: Context) {
         // wifiDirectManager.requestOwnAddress()
     }
 
+    @Synchronized
     fun start(): Boolean {
         if (!bluetoothAdapter.isEnabled) return false
-        startGattServer()
-        startAdvertising()
-        startScanning()
-        scheduleAnnounce()
-        lastScanResultAt = System.currentTimeMillis()
-        lastScanStartAttemptAt = System.currentTimeMillis()
-        totalScanResultsSeen = 0
-        scheduleScanHeartbeat()
+        if (started) {
+            Log.d(TAG, "start() ignored: BLE mesh already active")
+            onBleDebug?.invoke("startSkipped", "already_active")
+            return true
+        }
+        started = true
         isActive = true
-        return true
+        return try {
+            startGattServer()
+            startAdvertising()
+            startScanning()
+            scheduleAnnounce()
+            lastScanResultAt = System.currentTimeMillis()
+            lastScanStartAttemptAt = System.currentTimeMillis()
+            totalScanResultsSeen = 0
+            scheduleScanHeartbeat()
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "start() failed", e)
+            onBleDebug?.invoke("startFail", e.javaClass.simpleName + ":" + (e.message ?: ""))
+            stop()
+            false
+        }
     }
 
+    @Synchronized
     fun stop() {
+        val wasStarted = started
+        started = false
         isActive = false
         announceRunnable?.let { mainHandler.removeCallbacks(it) }
+        announceRunnable = null
         scanHeartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
-        bleScanner.stopScan(scanCallback)
+        scanHeartbeatRunnable = null
+        try { bleScanner.stopScan(scanCallback) } catch (_: Exception) {}
         BleWakeReceiver.unregisterBackgroundScan(context)
-        bleAdvertiser.stopAdvertising(advertiseCallback)
-        connectedClients.values.forEach { it.disconnect(); it.close() }
+        try { bleAdvertiser.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
+        connectedClients.values.forEach {
+            try { it.disconnect() } catch (_: Exception) {}
+            try { it.close() } catch (_: Exception) {}
+        }
         connectedClients.clear()
         connectingClients.values.forEach {
             try { it.disconnect() } catch (_: Exception) {}
@@ -248,11 +277,15 @@ class BleMeshService(private val context: Context) {
         retryScheduledAddresses.clear()
         retryCooldownUntil.clear()
         connectAttempts.clear()
-        gattServer?.close()
+        // close前にサービスも明示的に除去する。過去の多重startで同一UUIDの
+        // サービスがGATTキャッシュへ残る事象の再発を防ぐ。
+        try { gattServer?.clearServices() } catch (_: Exception) {}
+        try { gattServer?.close() } catch (_: Exception) {}
         gattServer = null
         peerTable.clear()
         pubkeyToAddresses.clear()
         dedup.clear()
+        onBleDebug?.invoke("stopped", "wasStarted=$wasStarted")
     }
 
     // ============================================================
@@ -260,6 +293,11 @@ class BleMeshService(private val context: Context) {
     // ============================================================
 
     private fun startGattServer() {
+        if (gattServer != null) {
+            Log.d(TAG, "startGattServer() ignored: existing server reused")
+            onBleDebug?.invoke("gattServerReused", "already_open")
+            return
+        }
         gattServer = bluetoothManager.openGattServer(context, gattServerCallback)
         // ★ 2026-07-19: 実機で「広告は見えるのにGATT接続が全てstatus=147で
         // タイムアウトする」事象を確認。openGattServerがnullを返しても
@@ -545,14 +583,18 @@ class BleMeshService(private val context: Context) {
                 gatt.disconnect()  // → onConnectionStateChange経由でリトライ判定
                 return
             }
-            val service = gatt.getService(BleUuids.SERVICE)
+            val matchingServices = gatt.services.filter { it.uuid == BleUuids.SERVICE }
+            val service = matchingServices.maxByOrNull { it.instanceId }
             if (service == null) {
                 Log.e(TAG, "ImmuneChat service not found on ${gatt.device.address}")
                 onBleDebug?.invoke("serviceMissing", "addr=${gatt.device.address}")
                 gatt.disconnect()
                 return
             }
-            onBleDebug?.invoke("servicesDiscovered", "addr=${gatt.device.address}")
+            onBleDebug?.invoke("servicesDiscovered",
+                "addr=${gatt.device.address} matches=${matchingServices.size} " +
+                    "instances=${matchingServices.joinToString(",") { it.instanceId.toString() }} " +
+                    "selected=${service.instanceId}")
 
             // ★ Step 1: まずReadだけ実行 (writeDescriptorと同時にやらない)
             val announceChar = service.getCharacteristic(BleUuids.CHAR_ANNOUNCE)
@@ -587,8 +629,9 @@ class BleMeshService(private val context: Context) {
                 }
 
                 // ★ Step 2: Read完了後にNotify登録 (直列化)
-                val service = gatt.getService(BleUuids.SERVICE) ?: return
-                val char = service.getCharacteristic(BleUuids.CHAR_ANNOUNCE) ?: return
+                // 成功したreadと同じcharacteristicを使う。UUIDで再検索すると、
+                // 重複サービスの先頭（古いインスタンス）へ戻ってしまう。
+                val char = characteristic
                 gatt.setCharacteristicNotification(char, true)
                 val desc = char.getDescriptor(BleUuids.DESCRIPTOR_CCCD) ?: return
 
@@ -1025,7 +1068,9 @@ class BleMeshService(private val context: Context) {
      */
     private fun writeRawToGatt(gatt: BluetoothGatt, data: ByteArray): Boolean {
         val addr = gatt.device.address
-        val service = gatt.getService(BleUuids.SERVICE) ?: run {
+        val service = gatt.services
+            .filter { it.uuid == BleUuids.SERVICE }
+            .maxByOrNull { it.instanceId } ?: run {
             // 2026-08-15: 従来はここで黙って false を返しており、
             // 「サービスが見つからない」のか「書き込みが拒否された」のかが
             // 区別できなかった。実機ログの死点特定に必要。

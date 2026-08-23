@@ -59,9 +59,9 @@
       <div class="log-container" ref="logListRef">
         <div
           v-for="entry in filteredEntries"
-          :key="entry.id"
+          :key="`${entry.sessionId}:${entry.id}`"
           :class="['log-row', `lv-${entry.level.toLowerCase()}`]"
-          @click="selectedEntry = selectedEntry?.id === entry.id ? null : entry"
+          @click="selectedEntry = selectedEntry?.sessionId === entry.sessionId && selectedEntry?.id === entry.id ? null : entry"
         >
           <div class="log-main">
             <span class="log-time">{{ formatTime(entry.ts) }}</span>
@@ -70,7 +70,7 @@
             <span class="log-msg">{{ entry.msg }}</span>
           </div>
           <!-- 詳細展開 -->
-          <div v-if="selectedEntry?.id === entry.id && (entry.detail || entry.trace)" class="log-detail">
+          <div v-if="selectedEntry?.sessionId === entry.sessionId && selectedEntry?.id === entry.id && (entry.detail || entry.trace)" class="log-detail">
             <div v-if="entry.trace">{{ JSON.stringify(entry.trace, null, 2) }}</div>
             <div v-if="entry.detail">{{ entry.detail }}</div>
           </div>
@@ -206,8 +206,8 @@ onUnmounted(() => unsubscribe?.())
 
 watch(filteredEntries, () => scrollToBottom())
 
-function clearLog() {
-  debugLogger.clear()
+async function clearLog() {
+  await debugLogger.clear()
   allEntries.value = []
 }
 

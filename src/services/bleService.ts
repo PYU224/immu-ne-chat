@@ -404,12 +404,17 @@ export class BleService {
   isReady(): boolean { return this.initialized }
 
   async stop(): Promise<void> {
-    if (!this.initialized) return
-    debugLogger.info('BLE', 'stop()')
-    await BleMesh.stop()
-    await BleMesh.removeAllListeners()
-    this.peerMap.clear()
-    this.initialized = false
+    // WebView reload後はJS側 initialized=false に戻る一方、Capacitorの
+    // ネイティブBLEは生き続ける。ここで早期returnすると古いGATT server・
+    // scan・advertiseが残り、次のstart()で多重登録になる。
+    debugLogger.info('BLE', 'stop()', `jsInitialized=${this.initialized}`)
+    try {
+      await BleMesh.stop()
+    } finally {
+      await BleMesh.removeAllListeners().catch(() => {})
+      this.peerMap.clear()
+      this.initialized = false
+    }
   }
 }
 

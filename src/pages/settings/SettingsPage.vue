@@ -41,7 +41,7 @@
         </ion-item>
         <ion-item lines="none">
           <ion-label class="ion-text-wrap" color="medium" style="font-size: 12px">
-            単一経路モードは問題の切り分け用です。変更後は無効な経路のセッションを確実に停止するため、アプリを再読み込みします。
+            単一経路モードは問題の切り分け用です。変更後は全経路を一度安全に停止してアプリを再読み込みします。デバッグログは再読み込み後も保持されます。
           </ion-label>
         </ion-item>
       </ion-list>
@@ -278,6 +278,7 @@ import { nostrService } from '@/services/nostrService'
 import { bleMessaging } from '@/services/bleMessaging'
 import { bleService } from '@/services/bleService'
 import { transportPolicy, routesForMode } from '@/services/transportPolicy'
+import { WifiAware } from '@/plugins/WifiAware'
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
@@ -316,9 +317,19 @@ async function save() {
 async function onTransportModeChange() {
   await save()
   const snapshot = transportPolicy.configure(settings.value.transportMode, 'settings')
-  nostrService.setEnabled(snapshot.enabled.nostr, `settings:${snapshot.mode}`)
   debugLogger.info('POLICY', '通信モード変更を適用', JSON.stringify(snapshot))
-  window.setTimeout(() => window.location.reload(), 250)
+
+  // WebView reloadだけではCapacitorのネイティブBLE/Awareセッションは終了しない。
+  // 全経路を明示停止してから、新しいポリシーでApp.vueに再初期化させる。
+  nostrService.setEnabled(false, `mode-switch:${snapshot.mode}`)
+  await bleService.stop().catch(e =>
+    debugLogger.warn('POLICY', 'BLE停止に失敗', String(e)))
+  await bleService.stopForeground().catch(() => {})
+  await WifiAware.stopSession().catch(e =>
+    debugLogger.warn('POLICY', 'WiFi Aware停止に失敗', String(e)))
+  debugLogger.info('POLICY', '通信経路停止完了 — 再読み込みします', `next=${snapshot.mode}`)
+  await debugLogger.flush()
+  window.location.reload()
 }
 
 function onDarkModeChange() {

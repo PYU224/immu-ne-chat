@@ -657,6 +657,13 @@ export function useTransport() {
   /** 端末のWiFi Aware対応チェック(セッション管理はApp.vue担当) */
   async function initTransport(myPubkey: string): Promise<void> {
     _myPubkey = myPubkey
+    if (!transportPolicy.isAllowed('aware')) {
+      wifiAwareReady.value = false
+      activeTransport.value = transportPolicy.isAllowed('ble') ? 'ble' : 'nostr'
+      debugLogger.info('POLICY', 'WiFi Aware availability check skipped',
+        `mode=${transportPolicy.snapshot().mode}`)
+      return
+    }
     const r = await checkAwareAvailability()
     wifiAwareReady.value = r.available
     activeTransport.value = r.available ? 'aware' : 'ble'

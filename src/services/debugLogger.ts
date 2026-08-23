@@ -64,6 +64,8 @@ export interface DeviceEnvInfo {
 
 const MAX_ENTRIES = 10_000
 const SESSION_FILE_PREFIX = 'immunechat-debug-session-'
+/** 通信モード5種＋途中の再起動をまとめて追跡できるセッション数。 */
+const PERSISTENT_SESSION_LIMIT = 10
 
 class DebugLogger {
   private entries: LogEntry[] = []
@@ -77,6 +79,7 @@ class DebugLogger {
   private persistTimer: ReturnType<typeof setTimeout> | null = null
   private persistInFlight: Promise<void> | null = null
   private sessionFileInitialized = false
+  private persistentRestoreCompleted = false
 
   /** 環境情報（ログ先頭に付与） */
   private envInfo: DeviceEnvInfo | null = null
@@ -91,6 +94,8 @@ class DebugLogger {
    */
   async collectEnvInfo(): Promise<void> {
     try {
+      // WebView reload（通信モード変更を含む）より前のログを画面へ戻す。
+      await this.restorePersistentLogs()
       const info = await Device.getInfo()
       const battery = await Device.getBatteryInfo().catch(() => null)
 
@@ -202,7 +207,25 @@ class DebugLogger {
   /** ファイル名用の機種スラッグ */
   getDeviceSlug(): string { return this.deviceSlug }
 
-  clear() { this.entries = []; this.listeners.forEach(fn => fn()) }
+  async clear(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
+    this.persistQueue = []
+    if (this.persistInFlight) await this.persistInFlight
+    try {
+      const dir = await Filesystem.readdir({ path: '', directory: Directory.Cache })
+      const files = dir.files.map(f => f.name)
+        .filter(name => name.startsWith(SESSION_FILE_PREFIX) && name.endsWith('.ndjson'))
+      await Promise.all(files.map(path =>
+        Filesystem.deleteFile({ path, directory: Directory.Cache }).catch(() => undefined)))
+    } catch { /* Cache未作成 */ }
+    this.entries = []
+    this.droppedCount = 0
+    this.sessionFileInitialized = false
+    this.listeners.forEach(fn => fn())
+  }
 
   onChange(fn: () => void): () => void {
     this.listeners.push(fn)
@@ -215,6 +238,49 @@ class DebugLogger {
       this.persistTimer = null
       void this.flushPersistent()
     }, 400)
+  }
+
+  /** モード変更等のreload直前に、末尾ログを確実にファイルへ同期する。 */
+  async flush(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
+    await this.flushPersistent()
+  }
+
+  /**
+   * 直近セッションをメモリへ復元する。永続ファイルは従来も存在したが、
+   * getAll()へ読み戻していなかったためデバッグ画面上では消えたように見えていた。
+   */
+  private async restorePersistentLogs(): Promise<void> {
+    if (this.persistentRestoreCompleted) return
+    this.persistentRestoreCompleted = true
+    try {
+      const dir = await Filesystem.readdir({ path: '', directory: Directory.Cache })
+      const files = dir.files.map(f => f.name)
+        .filter(name => name.startsWith(SESSION_FILE_PREFIX) && name.endsWith('.ndjson'))
+        .filter(name => name !== this.sessionFile)
+        .sort().slice(-PERSISTENT_SESSION_LIMIT)
+      const restored: LogEntry[] = []
+      for (const name of files) {
+        const read = await Filesystem.readFile({
+          path: name, directory: Directory.Cache, encoding: Encoding.UTF8,
+        })
+        const raw = typeof read.data === 'string' ? read.data : ''
+        for (const line of raw.split('\n')) {
+          if (!line.trim()) continue
+          try { restored.push(JSON.parse(line) as LogEntry) } catch { /* 壊れた末尾行 */ }
+        }
+      }
+      if (restored.length > 0) {
+        const current = this.entries
+        this.entries = [...restored, ...current]
+          .sort((a, b) => a.ts - b.ts)
+          .slice(-MAX_ENTRIES)
+        this.listeners.forEach(fn => fn())
+      }
+    } catch { /* 初回起動・Cache消去済み */ }
   }
 
   private async flushPersistent(): Promise<void> {
@@ -247,7 +313,7 @@ class DebugLogger {
       const dir = await Filesystem.readdir({ path: '', directory: Directory.Cache })
       const old = dir.files.map(f => f.name)
         .filter(name => name.startsWith(SESSION_FILE_PREFIX) && name.endsWith('.ndjson'))
-        .sort().slice(0, -5)
+        .sort().slice(0, -PERSISTENT_SESSION_LIMIT)
       await Promise.all(old.map(path => Filesystem.deleteFile({ path, directory: Directory.Cache })))
     } catch { /* Cache未作成などは次回に再試行 */ }
   }
@@ -290,7 +356,7 @@ class DebugLogger {
       const dir = await Filesystem.readdir({ path: '', directory: Directory.Cache })
       sessionFiles = dir.files.map(f => f.name)
         .filter(name => name.startsWith(SESSION_FILE_PREFIX) && name.endsWith('.ndjson'))
-        .sort().slice(-3)
+        .sort().slice(-PERSISTENT_SESSION_LIMIT)
       for (const name of sessionFiles) {
         const read = await Filesystem.readFile({
           path: name, directory: Directory.Cache, encoding: Encoding.UTF8,
