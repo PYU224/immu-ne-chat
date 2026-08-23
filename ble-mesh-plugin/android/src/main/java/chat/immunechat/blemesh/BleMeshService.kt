@@ -802,6 +802,11 @@ class BleMeshService(private val context: Context) {
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (connectedClients[gatt.device.address] !== gatt) {
+                onBleDebug?.invoke("staleGattCallbackIgnored",
+                    "addr=${gatt.device.address} callback=mtu")
+                return
+            }
             // MTU交渉完了後にサービス探索を開始
             Log.d(TAG, "MTU changed to $mtu for ${gatt.device.address}")
             onBleDebug?.invoke("mtu", "addr=${gatt.device.address} mtu=$mtu status=$status")
@@ -811,6 +816,12 @@ class BleMeshService(private val context: Context) {
         override fun onCharacteristicWrite(
             gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
         ) {
+            if (connectedClients[gatt.device.address] !== gatt) {
+                pendingGattWrites.remove(gatt)?.completed?.countDown()
+                onBleDebug?.invoke("staleGattCallbackIgnored",
+                    "addr=${gatt.device.address} callback=write status=$status")
+                return
+            }
             traceSection("IC_BLE_WRITE_CALLBACK") {
                 traceCounter("IC_BLE_LAST_WRITE_STATUS", status)
             }
@@ -837,6 +848,11 @@ class BleMeshService(private val context: Context) {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (connectedClients[gatt.device.address] !== gatt) {
+                onBleDebug?.invoke("staleGattCallbackIgnored",
+                    "addr=${gatt.device.address} callback=services")
+                return
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Service discovery failed: $status")
                 onBleDebug?.invoke("servicesFail", "addr=${gatt.device.address} status=$status")
@@ -881,6 +897,11 @@ class BleMeshService(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (connectedClients[gatt.device.address] !== gatt) {
+                onBleDebug?.invoke("staleGattCallbackIgnored",
+                    "addr=${gatt.device.address} callback=read")
+                return
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Characteristic read failed: $status")
                 onBleDebug?.invoke("announceReadFail", "addr=${gatt.device.address} status=$status")
@@ -925,6 +946,7 @@ class BleMeshService(private val context: Context) {
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
+            if (connectedClients[gatt.device.address] !== gatt) return
             if (characteristic.uuid == BleUuids.CHAR_ANNOUNCE) {
                 val rawValue = characteristic.value ?: return
                 // チャンクパケットかチェック
@@ -946,6 +968,7 @@ class BleMeshService(private val context: Context) {
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+            if (connectedClients[gatt.device.address] !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) return
             val address = gatt.device.address
             peerTable[address]?.let { peer ->
