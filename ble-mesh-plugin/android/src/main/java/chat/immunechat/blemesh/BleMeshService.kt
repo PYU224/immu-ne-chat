@@ -327,26 +327,17 @@ class BleMeshService(private val context: Context) {
         started = true
         isActive = true
         return try {
-<<<<<<< HEAD
-            startGattServer()
-            startAdvertising()
-            startScanning()
-=======
             traceSection("IC_BLE_START") {
                 startGattServer()
                 startAdvertising()
                 startScanning()
             }
->>>>>>> b76ad3e516db6cb11cdcfd8ad7f6b2f36ded1050
             scheduleAnnounce()
             lastScanResultAt = System.currentTimeMillis()
             lastScanStartAttemptAt = System.currentTimeMillis()
             totalScanResultsSeen = 0
             scheduleScanHeartbeat()
-<<<<<<< HEAD
-=======
             emitConnectionMetrics("start")
->>>>>>> b76ad3e516db6cb11cdcfd8ad7f6b2f36ded1050
             true
         } catch (e: Exception) {
             Log.e(TAG, "start() failed", e)
@@ -398,11 +389,8 @@ class BleMeshService(private val context: Context) {
         addressToPubkey.clear()
         retiredAddressUntil.clear()
         dedup.clear()
-<<<<<<< HEAD
-=======
         chunkAssembler.clear()
         emitConnectionMetrics("stop")
->>>>>>> b76ad3e516db6cb11cdcfd8ad7f6b2f36ded1050
         onBleDebug?.invoke("stopped", "wasStarted=$wasStarted")
     }
 
