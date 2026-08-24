@@ -214,9 +214,16 @@ class BleMeshService(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gattConnectTimeoutMs = 20_000L
-    private val gattRetryCooldownMs = 30_000L
+    /**
+     * announce取得前に失敗したアドレスへの基本冷却時間。
+     * 広告は数百msごとに届くため、短い冷却では失敗端末へ延々connectGattしてしまう。
+     */
+    private val gattRetryCooldownBaseMs = 2 * 60_000L
+    private val gattRetryCooldownMaxMs = 15 * 60_000L
     private var announceRunnable: Runnable? = null
     private var scanHeartbeatRunnable: Runnable? = null
+    private var scanModeTransitionRunnable: Runnable? = null
+    private var scanRecoveryRunnable: Runnable? = null
     /**
      * WebView の reload は Capacitor のネイティブ Plugin/Service を破棄しない。
      * JS が再初期化されるたび start() を呼ぶと GATT server/service が多重登録され、
@@ -224,22 +231,31 @@ class BleMeshService(private val context: Context) {
      * 読み続ける。start/stop をネイティブ側でも冪等にする。
      */
     @Volatile private var started = false
+    private enum class ScanPhase { STOPPED, DISCOVERY_BURST, LOW_POWER }
+    @Volatile private var scanActive = false
+    @Volatile private var scanPhase = ScanPhase.STOPPED
     private var lastScanResultAt: Long = 0L
     private var totalScanResultsSeen: Int = 0
+    private var scanWindowId: Int = 0
+    private var scanWindowStartedAt: Long = 0L
+    private var scanWindowStartResultCount: Int = 0
+    private val initialDiscoveryBurstMs = 10_000L
+    private val lowPowerReportDelayMs = 5_000L
     private val scanHeartbeatIntervalMs = 30_000L
-    // ★ 2026-07-18方針転換: スキャンを定期的(3分毎)に無条件で再起動する。
-    // 以前は「フィルタなしスキャン+結果が90秒止まったら再起動」という
-    // 生存検出方式だったが、実機(Xiaomi XIG03/HyperOS)でフィルタなし
-    // スキャン自体がOSに絞め殺され2分間で結果8件まで低下、生存検出の
-    // 前提が崩れた。フィルタ付きスキャンはOSの省電力制限で優遇される
-    // 代わりに「結果0件=正常(相手不在)」となり生存判定に使えないため、
-    // 判定をやめて時間ベースの定期リフレッシュに切り替えた。
-    private val scanPeriodicRestartMs = 180_000L
     private var scanRestartAttempts = 0
     private var lastScanStartAttemptAt: Long = 0L
     // Android 9+で「30秒間に5回起動で頻度制限」が入ることがあるため、
     // 復旧のための再起動自体がその制限を誘発しないよう間隔を空ける
     private val minScanStartIntervalMs = 5_000L
+
+    /** 未解決端末の接続失敗を端末横断で制限し、混雑環境でGATTを使い切らない。 */
+    private val recentUnknownConnectFailures = ArrayDeque<Long>()
+    private val unknownFailureLock = Any()
+    private val unknownFailureBudgetWindowMs = 60_000L
+    private val maxUnknownFailuresPerWindow = 4
+    private val connectFailureStreak = ConcurrentHashMap<String, Int>()
+    private var suppressedConnectAttempts = 0
+    private var lastConnectSuppressionLogAt = 0L
 
     // ============================================================
     // Perfetto / System Trace 計測
@@ -269,12 +285,17 @@ class BleMeshService(private val context: Context) {
         traceCounter("IC_BLE_SERVER_CONNECTED", serverConnectedAddresses.size)
         traceCounter("IC_BLE_PHYSICAL_DEVICES", deviceIdToAddress.size)
         traceCounter("IC_BLE_PENDING_WRITES", pendingGattWrites.size)
+        traceCounter("IC_BLE_SCAN_ACTIVE", if (scanActive) 1 else 0)
+        traceCounter("IC_BLE_SCAN_PHASE", scanPhase.ordinal)
+        traceCounter("IC_BLE_CONNECT_SUPPRESSED", suppressedConnectAttempts)
         onBleDebug?.invoke(
             "metrics",
             "reason=$reason clientConnected=${connectedClients.size} " +
                 "clientReady=${readyClientAddresses.size} connecting=${connectionReservations.size} " +
                 "queued=$queued serverConnected=${serverConnectedAddresses.size} " +
-                "physicalDevices=${deviceIdToAddress.size} pendingWrites=${pendingGattWrites.size}"
+                "physicalDevices=${deviceIdToAddress.size} pendingWrites=${pendingGattWrites.size} " +
+                "scanActive=$scanActive scanPhase=${scanPhase.name} " +
+                "connectSuppressed=$suppressedConnectAttempts"
         )
     }
 
@@ -327,15 +348,14 @@ class BleMeshService(private val context: Context) {
         started = true
         isActive = true
         return try {
+            lastScanResultAt = System.currentTimeMillis()
+            totalScanResultsSeen = 0
             traceSection("IC_BLE_START") {
                 startGattServer()
                 startAdvertising()
-                startScanning()
+                startScanning(ScanPhase.DISCOVERY_BURST, "service_start")
             }
             scheduleAnnounce()
-            lastScanResultAt = System.currentTimeMillis()
-            lastScanStartAttemptAt = System.currentTimeMillis()
-            totalScanResultsSeen = 0
             scheduleScanHeartbeat()
             emitConnectionMetrics("start")
             true
@@ -356,7 +376,11 @@ class BleMeshService(private val context: Context) {
         announceRunnable = null
         scanHeartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
         scanHeartbeatRunnable = null
-        try { bleScanner.stopScan(scanCallback) } catch (_: Exception) {}
+        scanModeTransitionRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanModeTransitionRunnable = null
+        scanRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanRecoveryRunnable = null
+        stopScanning("service_stop")
         BleWakeReceiver.unregisterBackgroundScan(context)
         try { bleAdvertiser.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
         connectedClients.values.forEach {
@@ -377,6 +401,9 @@ class BleMeshService(private val context: Context) {
         retryScheduledAddresses.clear()
         retryCooldownUntil.clear()
         connectAttempts.clear()
+        connectFailureStreak.clear()
+        synchronized(unknownFailureLock) { recentUnknownConnectFailures.clear() }
+        suppressedConnectAttempts = 0
         // close前にサービスも明示的に除去する。過去の多重startで同一UUIDの
         // サービスがGATTキャッシュへ残る事象の再発を防ぐ。
         try { gattServer?.clearServices() } catch (_: Exception) {}
@@ -526,7 +553,47 @@ class BleMeshService(private val context: Context) {
 
     // 接続リトライ管理: announce読み取り成功までの試行回数(アドレス別)
     private val connectAttempts = ConcurrentHashMap<String, Int>()
-    private val MAX_CONNECT_ATTEMPTS = 3
+    private val MAX_CONNECT_ATTEMPTS = 2
+
+    private fun pruneUnknownFailureBudget(now: Long) {
+        synchronized(unknownFailureLock) {
+            val cutoff = now - unknownFailureBudgetWindowMs
+            while (recentUnknownConnectFailures.isNotEmpty() &&
+                recentUnknownConnectFailures.peekFirst() <= cutoff) {
+                recentUnknownConnectFailures.removeFirst()
+            }
+        }
+    }
+
+    private fun unknownFailureBudgetExhausted(now: Long): Boolean {
+        pruneUnknownFailureBudget(now)
+        return synchronized(unknownFailureLock) {
+            recentUnknownConnectFailures.size >= maxUnknownFailuresPerWindow
+        }
+    }
+
+    private fun recordUnknownConnectFailure(address: String, now: Long): Long {
+        synchronized(unknownFailureLock) { recentUnknownConnectFailures.addLast(now) }
+        val streak = (connectFailureStreak[address] ?: 0) + 1
+        connectFailureStreak[address] = streak
+        val multiplier = 1L shl (streak - 1).coerceIn(0, 3)
+        return (gattRetryCooldownBaseMs * multiplier).coerceAtMost(gattRetryCooldownMaxMs)
+    }
+
+    private fun recordConnectSuppressed(address: String, reason: String, remainingMs: Long) {
+        suppressedConnectAttempts++
+        traceCounter("IC_BLE_CONNECT_SUPPRESSED", suppressedConnectAttempts)
+        val now = System.currentTimeMillis()
+        // 同じ広告が短時間に多数届いてもJSONログ自体を輻輳させない。
+        if (now - lastConnectSuppressionLogAt >= 30_000L) {
+            lastConnectSuppressionLogAt = now
+            onBleDebug?.invoke(
+                "connectSuppressed",
+                "addr=$address reason=$reason remaining=${remainingMs.coerceAtLeast(0L)}ms " +
+                    "total=$suppressedConnectAttempts"
+            )
+        }
+    }
 
     /**
      * 接続要求の入口。scan callbackから直接connectGattせず、単一キューへ集約する。
@@ -546,11 +613,17 @@ class BleMeshService(private val context: Context) {
         val now = System.currentTimeMillis()
         val cooldownUntil = retryCooldownUntil[address] ?: 0L
         if (now < cooldownUntil) {
-            onBleDebug?.invoke("connectCooldown",
-                "addr=$address remaining=${cooldownUntil - now}ms")
+            recordConnectSuppressed(address, "address_cooldown", cooldownUntil - now)
             return
         }
         if (cooldownUntil != 0L) retryCooldownUntil.remove(address)
+
+        if (peerTable[address]?.pubkey == null && unknownFailureBudgetExhausted(now)) {
+            val delay = unknownFailureBudgetWindowMs
+            retryCooldownUntil[address] = now + delay
+            recordConnectSuppressed(address, "global_failure_budget", delay)
+            return
+        }
 
         if (!queuedAddresses.add(address)) {
             onBleDebug?.invoke("connectDedup", "addr=$address already_queued")
@@ -703,15 +776,21 @@ class BleMeshService(private val context: Context) {
                 onBleDebug?.invoke("connectGiveUp", "addr=$addr attempts=$attempt")
                 // peerTableを外すだけでは次の広告(数ms後)で即attempt=1へ戻り、
                 // 実質無限再試行になる。一定時間はアドレス単位で冷却する。
-                retryCooldownUntil[addr] = System.currentTimeMillis() + gattRetryCooldownMs
-                peerTable.remove(addr)
+                val now = System.currentTimeMillis()
+                val cooldownMs = recordUnknownConnectFailure(addr, now)
+                retryCooldownUntil[addr] = now + cooldownMs
+                onBleDebug?.invoke(
+                    "connectCooldownStarted",
+                    "addr=$addr attempts=$attempt cooldown=${cooldownMs}ms " +
+                        "streak=${connectFailureStreak[addr] ?: 1}"
+                )
                 connectAttempts.remove(addr)
             }
             retryScheduledAddresses.remove(addr)
             drainConnectQueue()
             return
         }
-        val delayMs = 2_000L * attempt
+        val delayMs = 5_000L * attempt
         if (!retryScheduledAddresses.add(addr)) {
             onBleDebug?.invoke("retryDedup", "addr=$addr already_scheduled")
             return
@@ -915,6 +994,7 @@ class BleMeshService(private val context: Context) {
                 if (msg.type == MeshMessageType.ANNOUNCE) {
                     onBleDebug?.invoke("announceRead", "addr=${gatt.device.address} pubkey=${msg.srcPubkey.take(12)}")
                     connectAttempts.remove(gatt.device.address)  // 成功: リトライカウンタをリセット
+                    connectFailureStreak.remove(gatt.device.address)
                     retryCooldownUntil.remove(gatt.device.address)
                     retryScheduledAddresses.remove(gatt.device.address)
                     if (!handleAnnounce(msg, gatt.device.address, -80)) return
@@ -1070,41 +1150,11 @@ class BleMeshService(private val context: Context) {
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            lastScanResultAt = System.currentTimeMillis()
-            totalScanResultsSeen++
-            if (totalScanResultsSeen % 25 == 0) {
-                traceCounter("IC_BLE_SCAN_RESULTS", totalScanResultsSeen)
-            }
+            handleScanResult(result)
+        }
 
-            val device = result.device
-            val rssi = result.rssi
-
-            val serviceUuids = result.scanRecord?.serviceUuids ?: return
-            if (!serviceUuids.contains(ParcelUuid(BleUuids.SERVICE))) return
-
-            val address = device.address
-            // Android 6以降、通常アプリは端末自身のBluetooth MACを取得できない。
-            // bluetoothAdapter.addressをスキャン結果ごとに読むとPixelで
-            // LOCAL_MAC_ADDRESS権限エラーを大量発生させるだけで、自己判定にも
-            // 利用できない。自己広告はOSが通常返さず、返ってもannounceの
-            // pubkey照合で除外できるためMAC比較は行わない。
-            if (address.isNullOrEmpty()) return
-            val retiredUntil = retiredAddressUntil[address] ?: 0L
-            if (System.currentTimeMillis() < retiredUntil) return
-            if (retiredUntil != 0L) retiredAddressUntil.remove(address, retiredUntil)
-
-            val isNew = !peerTable.containsKey(address)
-            val peer = peerTable.getOrPut(address) {
-                DiscoveredPeer(deviceAddress = address, rssi = rssi)
-            }
-            peer.rssi = rssi
-
-            if (isNew) {
-                Log.d(TAG, "New BLE peer found: $address, connecting for announce...")
-                onBleDebug?.invoke("scanResult", "addr=$address rssi=$rssi")
-                // ★ peerFoundはhandleAnnounceで公開鍵判明後に発火するので、ここでは発火しない
-                connectToDevice(device)
-            }
+        override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            results.forEach(::handleScanResult)
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -1112,17 +1162,69 @@ class BleMeshService(private val context: Context) {
             Log.e(TAG, "Scan failed: $errorCode ($reason)")
             onScanFailedCallback?.invoke(errorCode, reason)
             when (errorCode) {
-                1 -> { /* SCAN_FAILED_ALREADY_STARTED: 実質問題ないので何もしない */ }
+                1 -> { // 既存スキャンは動作中なので停止扱いにしない
+                    scanActive = true
+                    traceCounter("IC_BLE_SCAN_ACTIVE", 1)
+                }
                 4 -> { /* SCAN_FAILED_FEATURE_UNSUPPORTED: 再試行しても無駄 */
+                    scanActive = false
+                    traceCounter("IC_BLE_SCAN_ACTIVE", 0)
                     Log.e(TAG, "Scan unsupported on this device — not retrying")
                 }
-                6 -> { /* SCAN_FAILED_SCANNING_TOO_FREQUENTLY: 30秒の制限窓が明けるまで待つ */
-                    mainHandler.postDelayed({ restartScanning("onScanFailed code=6 (throttled)") }, 30_000L)
+                6 -> {
+                    scanActive = false
+                    traceCounter("IC_BLE_SCAN_ACTIVE", 0)
+                    scheduleScanRecovery(30_000L, "onScanFailed code=6 (throttled)")
                 }
-                else -> { /* 2,3,5等: スタックが不安定な可能性。少し待って再試行 */
-                    mainHandler.postDelayed({ restartScanning("onScanFailed code=$errorCode") }, 5_000L)
+                else -> {
+                    scanActive = false
+                    traceCounter("IC_BLE_SCAN_ACTIVE", 0)
+                    scheduleScanRecovery(5_000L, "onScanFailed code=$errorCode")
                 }
             }
+        }
+    }
+
+    private fun handleScanResult(result: ScanResult) {
+        lastScanResultAt = System.currentTimeMillis()
+        totalScanResultsSeen++
+        if (totalScanResultsSeen % 25 == 0) {
+            traceCounter("IC_BLE_SCAN_RESULTS", totalScanResultsSeen)
+        }
+
+        val device = result.device
+        val rssi = result.rssi
+        val serviceUuids = result.scanRecord?.serviceUuids ?: return
+        if (!serviceUuids.contains(ParcelUuid(BleUuids.SERVICE))) return
+
+        val address = device.address
+        // Android 6以降、通常アプリは端末自身のBluetooth MACを取得できない。
+        // 自己広告はOSが通常返さず、返ってもannounceのpubkey照合で除外する。
+        if (address.isNullOrEmpty()) return
+        val retiredUntil = retiredAddressUntil[address] ?: 0L
+        if (System.currentTimeMillis() < retiredUntil) return
+        if (retiredUntil != 0L) retiredAddressUntil.remove(address, retiredUntil)
+
+        val isNew = !peerTable.containsKey(address)
+        val peer = peerTable.getOrPut(address) {
+            DiscoveredPeer(deviceAddress = address, rssi = rssi)
+        }
+        peer.rssi = rssi
+
+        // 冷却中に広告を受けるとpeerTableだけ再作成され、冷却終了後もisNew=falseの
+        // まま永久に再接続されない既存バグを修正する。未解決かつ完全にidleなら再試行。
+        val unresolvedAndIdle = peer.pubkey == null &&
+            !connectedClients.containsKey(address) &&
+            !connectionReservations.contains(address) &&
+            !queuedAddresses.contains(address) &&
+            !retryScheduledAddresses.contains(address) &&
+            System.currentTimeMillis() >= (retryCooldownUntil[address] ?: 0L)
+
+        if (isNew || unresolvedAndIdle) {
+            Log.d(TAG, "BLE peer eligible for identity connection: $address")
+            onBleDebug?.invoke("scanResult", "addr=$address rssi=$rssi")
+            // peerFoundはhandleAnnounceで公開鍵判明後に発火する。
+            connectToDevice(device)
         }
     }
 
@@ -1137,21 +1239,28 @@ class BleMeshService(private val context: Context) {
         else -> "不明なエラーコード=$code"
     }
 
-    private fun startScanning() {
-        // ★ 2026-07-18方針転換: サービスUUIDフィルタ付きスキャンに戻した。
-        // Android(特にMIUI/HyperOS等のOEM)はフィルタなしスキャンを省電力の
-        // ためにバックグラウンド/画面消灯時に大幅に絞る(実測: XIG03で2分間に
-        // 8件まで低下)一方、フィルタ付きスキャンは制限が大幅に緩い。
-        // 「結果が来ない=スキャン死亡」の生存検出はフィルタ付きでは成立
-        // しないため、watchdogは時間ベースの定期再起動(3分毎)に変更した。
+    private fun startScanning(phase: ScanPhase, reason: String) {
+        // サービスUUIDフィルタは維持し、起動直後だけLOW_LATENCY、その後は
+        // Androidに無線のデューティ比を委ねるLOW_POWERへ切り替える。
         val filters = listOf(
             ScanFilter.Builder()
                 .setServiceUuid(ParcelUuid(BleUuids.SERVICE))
                 .build()
         )
+        val scanMode = if (phase == ScanPhase.DISCOVERY_BURST) {
+            ScanSettings.SCAN_MODE_LOW_LATENCY
+        } else {
+            ScanSettings.SCAN_MODE_LOW_POWER
+        }
+        val reportDelay = if (phase == ScanPhase.LOW_POWER &&
+            bluetoothAdapter.isOffloadedScanBatchingSupported) {
+            lowPowerReportDelayMs
+        } else {
+            0L
+        }
         val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .setReportDelay(0)
+            .setScanMode(scanMode)
+            .setReportDelay(reportDelay)
             .build()
 
         // ★ 修正: 以前はここでPendingIntentベースのバックグラウンドスキャンも
@@ -1164,10 +1273,83 @@ class BleMeshService(private val context: Context) {
         // (前回セッションでの登録が残っていた場合の掃除も兼ねる)。
         BleWakeReceiver.unregisterBackgroundScan(context)
 
-        traceSection("IC_BLE_START_SCAN") {
-            bleScanner.startScan(filters, settings, scanCallback)
+        if (scanActive) stopScanning("mode_transition")
+        scanModeTransitionRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanModeTransitionRunnable = null
+
+        lastScanStartAttemptAt = System.currentTimeMillis()
+        scanWindowStartedAt = lastScanStartAttemptAt
+        scanWindowStartResultCount = totalScanResultsSeen
+        scanWindowId++
+        scanPhase = phase
+        try {
+            traceSection("IC_BLE_START_SCAN") {
+                bleScanner.startScan(filters, settings, scanCallback)
+            }
+            scanActive = true
+            traceCounter("IC_BLE_SCAN_ACTIVE", 1)
+            traceCounter("IC_BLE_SCAN_PHASE", phase.ordinal)
+            onBleDebug?.invoke(
+                "scanWindowStart",
+                "id=$scanWindowId phase=${phase.name} reason=$reason " +
+                    "mode=$scanMode reportDelay=${reportDelay}ms"
+            )
+        } catch (e: Exception) {
+            scanActive = false
+            scanPhase = ScanPhase.STOPPED
+            onBleDebug?.invoke(
+                "scanStartFail",
+                "reason=$reason error=${e.javaClass.simpleName}:${e.message ?: ""}"
+            )
+            throw e
         }
-        Log.d(TAG, "Scanning started (filtered by service UUID, periodic refresh watchdog)")
+        Log.d(TAG, "Scanning started (phase=$phase reason=$reason)")
+
+        if (phase == ScanPhase.DISCOVERY_BURST) {
+            val transition = Runnable {
+                if (isActive && scanPhase == ScanPhase.DISCOVERY_BURST) {
+                    try {
+                        startScanning(ScanPhase.LOW_POWER, "discovery_burst_complete")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "LOW_POWER scan transition failed", e)
+                        scheduleScanRecovery(5_000L, "low_power_transition_failed")
+                    }
+                }
+            }
+            scanModeTransitionRunnable = transition
+            mainHandler.postDelayed(transition, initialDiscoveryBurstMs)
+        }
+    }
+
+    private fun stopScanning(reason: String) {
+        if (!scanActive && scanPhase == ScanPhase.STOPPED) return
+        if (scanActive) {
+            try { bleScanner.stopScan(scanCallback) } catch (e: Exception) {
+                Log.d(TAG, "stopScanning: stopScan threw (ignoring): ${e.message}")
+            }
+        }
+        val duration = (System.currentTimeMillis() - scanWindowStartedAt).coerceAtLeast(0L)
+        val windowResults = (totalScanResultsSeen - scanWindowStartResultCount).coerceAtLeast(0)
+        onBleDebug?.invoke(
+            "scanWindowStop",
+            "id=$scanWindowId phase=${scanPhase.name} reason=$reason " +
+                "duration=${duration}ms results=$windowResults"
+        )
+        scanActive = false
+        scanPhase = ScanPhase.STOPPED
+        traceCounter("IC_BLE_SCAN_ACTIVE", 0)
+        traceCounter("IC_BLE_SCAN_PHASE", ScanPhase.STOPPED.ordinal)
+    }
+
+    private fun scheduleScanRecovery(delayMs: Long, reason: String) {
+        scanRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val recovery = Runnable {
+            scanRecoveryRunnable = null
+            if (isActive) restartScanning(reason)
+        }
+        scanRecoveryRunnable = recovery
+        onBleDebug?.invoke("scanRecoveryScheduled", "reason=$reason delay=${delayMs}ms")
+        mainHandler.postDelayed(recovery, delayMs)
     }
 
     /**
@@ -1178,20 +1360,15 @@ class BleMeshService(private val context: Context) {
     private fun restartScanning(reason: String) {
         val now = System.currentTimeMillis()
         if (now - lastScanStartAttemptAt < minScanStartIntervalMs) {
-            Log.d(TAG, "restartScanning: rate limited (reason=$reason), skipping")
+            val delay = minScanStartIntervalMs - (now - lastScanStartAttemptAt)
+            Log.d(TAG, "restartScanning: rate limited (reason=$reason), delaying ${delay}ms")
+            scheduleScanRecovery(delay, reason)
             return
         }
-        lastScanStartAttemptAt = now
         scanRestartAttempts++
         Log.w(TAG, "restartScanning: forcing scan restart (reason=$reason, attempt=$scanRestartAttempts)")
-        try {
-            bleScanner.stopScan(scanCallback)
-        } catch (e: Exception) {
-            Log.d(TAG, "restartScanning: stopScan threw (ignoring): ${e.message}")
-        }
-        startScanning()
-        // 再起動した直後を基準にしないと、直後の次回ハートビートでまた
-        // 「古い」と判定されて無限リトライしてしまう
+        stopScanning("recovery:$reason")
+        startScanning(ScanPhase.DISCOVERY_BURST, "recovery:$reason")
         lastScanResultAt = System.currentTimeMillis()
     }
 
@@ -1211,7 +1388,7 @@ class BleMeshService(private val context: Context) {
     }
 
     // ============================================================
-    // スキャン生存確認 + watchdog（結果が止まっていたら強制再起動する）
+    // スキャン・接続状態の定期計測。正常時の無条件scan再起動は行わない。
     // ============================================================
 
     private fun scheduleScanHeartbeat() {
@@ -1228,33 +1405,29 @@ class BleMeshService(private val context: Context) {
                         retiredAddressUntil.remove(addr, retiredDeadline)
                     }
                 }
+                pruneUnknownFailureBudget(heartbeatNow)
                 val elapsed = System.currentTimeMillis() - lastScanResultAt
                 val queued = synchronized(connectQueueLock) { connectQueue.size }
+                val windowResults = (totalScanResultsSeen - scanWindowStartResultCount).coerceAtLeast(0)
+                traceCounter("IC_BLE_SCAN_RESULTS_WINDOW", windowResults)
                 val stateDetail = "connected=${connectedClients.size} " +
                     "ready=${readyClientAddresses.size} connecting=${connectionReservations.size} " +
                     "queued=$queued retryScheduled=${retryScheduledAddresses.size} " +
                     "cooldown=${retryCooldownUntil.size} retired=${retiredAddressUntil.size} " +
                     "physical=${deviceIdToAddress.size} server=${serverConnectedAddresses.size} " +
-                    "peers=${peerTable.size}"
+                    "peers=${peerTable.size} scanActive=$scanActive phase=${scanPhase.name} " +
+                    "window=$scanWindowId windowResults=$windowResults " +
+                    "connectSuppressed=$suppressedConnectAttempts"
                 Log.d(TAG, "scan heartbeat: ${elapsed}ms since last result, total=$totalScanResultsSeen $stateDetail")
                 onScanHeartbeat?.invoke(elapsed, totalScanResultsSeen)
                 onBleDebug?.invoke("connectionState", stateDetail)
                 emitConnectionMetrics("heartbeat")
 
-                // フィルタ付きスキャンでは「結果0件=相手不在(正常)」のため
-                // 結果の有無での生存判定はしない。時間経過で無条件に再起動する。
-                if (System.currentTimeMillis() - lastScanStartAttemptAt > scanPeriodicRestartMs) {
-                    restartScanning("periodic refresh (${scanPeriodicRestartMs / 1000}s)")
-                    scanRestartAttempts = 0
-                    // ★ 2026-07-19: 広告もスタック静死し得る(相手のスキャンに
-                    // 映らなくなる)ため、スキャンと同じ周期で再起動する。
-                    try { bleAdvertiser.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
-                    startAdvertising()
-                    // GATTサーバーが死んでいたら復旧
-                    if (gattServer == null) {
-                        Log.w(TAG, "watchdog: gattServer is null — restarting")
-                        startGattServer()
-                    }
+                // フィルタ付きでは「結果0件=相手不在(正常)」。従来の3分ごとの
+                // stop/startは開始頻度制限と余計な無線起動を招くため廃止し、
+                // onScanFailedまたは明確な停止状態だけを復旧する。
+                if (isActive && !scanActive && scanRecoveryRunnable == null) {
+                    scheduleScanRecovery(minScanStartIntervalMs, "heartbeat_scan_inactive")
                 }
 
                 scanHeartbeatRunnable = this
