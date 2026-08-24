@@ -153,11 +153,8 @@ export class BleService {
       debugLogger.error('BLE', `scanFailed code=${event.errorCode}`, event.reason ?? '')
     })
 
-    // ★ 追加: スキャン生存確認。AndroidはonScanFailedすら呼ばずにスキャンを
-    // 黙って止めることがあるため、「最後に結果を受け取ってから何ms経過したか」を
-    // 定期的に記録する。90秒を超えたらネイティブ側(BleMeshService)が自動的に
-    // スキャンを再起動する(bitchat参考のwatchdog)。ここではその結果をログに
-    // 残すだけ。
+    // スキャン状態の定期記録。フィルタ付きLOW_POWERでは相手不在なら結果0件が
+    // 正常なので、最終結果からの経過時間だけで異常判定や再起動はしない。
     // BLE接続チェーンの段階別デバッグイベント(2026-07-18追加)
     // scan→connect→mtu→services→announceReadのどこで死んでいるかを
     // デバッグログのエクスポートで特定できるようにする。
@@ -173,11 +170,7 @@ export class BleService {
 
     ;(BleMesh as any).addListener?.('scanHeartbeat', (event: any) => {
       const sec = Math.round((event.msSinceLastResult ?? 0) / 1000)
-      if (sec > 90) {
-        debugLogger.warn('BLE', `scanHeartbeat: ${sec}s since last scan result`, `total=${event.totalResultsSeen}`)
-      } else {
-        debugLogger.debug('BLE', `scanHeartbeat: ${sec}s since last scan result`, `total=${event.totalResultsSeen}`)
-      }
+      debugLogger.debug('BLE', `scanHeartbeat: ${sec}s since last scan result`, `total=${event.totalResultsSeen}`)
     })
 
     await BleMesh.addListener('peerLost', (event) => {
