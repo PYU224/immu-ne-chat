@@ -224,6 +224,10 @@ class BleMeshService(private val context: Context) {
     private var scanHeartbeatRunnable: Runnable? = null
     private var scanModeTransitionRunnable: Runnable? = null
     private var scanRecoveryRunnable: Runnable? = null
+    /** 接続喪失時の再探索。scan failure用の復旧タイマーとは所有者を分ける。 */
+    private var linkLossDiscoveryRunnable: Runnable? = null
+    /** READY接続が一定時間安定した時だけ再探索バックオフを初期化する。 */
+    private val stableConnectionRunnables = ConcurrentHashMap<String, Runnable>()
     /**
      * WebView の reload は Capacitor のネイティブ Plugin/Service を破棄しない。
      * JS が再初期化されるたび start() を呼ぶと GATT server/service が多重登録され、
@@ -247,6 +251,11 @@ class BleMeshService(private val context: Context) {
     // Android 9+で「30秒間に5回起動で頻度制限」が入ることがあるため、
     // 復旧のための再起動自体がその制限を誘発しないよう間隔を空ける
     private val minScanStartIntervalMs = 5_000L
+    private val linkLossBurstInitialBackoffMs = 15_000L
+    private val linkLossBurstMaxBackoffMs = 2 * 60_000L
+    private val stableConnectionResetMs = 45_000L
+    private var linkLossBurstBackoffMs = linkLossBurstInitialBackoffMs
+    private var lastLinkLossBurstAt = 0L
 
     /** 未解決端末の接続失敗を端末横断で制限し、混雑環境でGATTを使い切らない。 */
     private val recentUnknownConnectFailures = ArrayDeque<Long>()
@@ -380,6 +389,12 @@ class BleMeshService(private val context: Context) {
         scanModeTransitionRunnable = null
         scanRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
         scanRecoveryRunnable = null
+        linkLossDiscoveryRunnable?.let { mainHandler.removeCallbacks(it) }
+        linkLossDiscoveryRunnable = null
+        stableConnectionRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        stableConnectionRunnables.clear()
+        linkLossBurstBackoffMs = linkLossBurstInitialBackoffMs
+        lastLinkLossBurstAt = 0L
         stopScanning("service_stop")
         BleWakeReceiver.unregisterBackgroundScan(context)
         try { bleAdvertiser.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
@@ -706,6 +721,21 @@ class BleMeshService(private val context: Context) {
         connectingClients.remove(address, gatt)
         connectionReservations.remove(address)
         if (ready) readyClientAddresses.add(address) else readyClientAddresses.remove(address)
+        stableConnectionRunnables.remove(address)?.let { mainHandler.removeCallbacks(it) }
+        if (ready) {
+            val stable = Runnable {
+                stableConnectionRunnables.remove(address)
+                if (readyClientAddresses.contains(address)) {
+                    linkLossBurstBackoffMs = linkLossBurstInitialBackoffMs
+                    onBleDebug?.invoke(
+                        "connectionStable",
+                        "addr=$address stableFor=${stableConnectionResetMs}ms linkLossBackoffReset=true"
+                    )
+                }
+            }
+            stableConnectionRunnables[address] = stable
+            mainHandler.postDelayed(stable, stableConnectionResetMs)
+        }
         emitConnectionMetrics(if (ready) "setup_ready" else "setup_finished")
         drainConnectQueue()
     }
@@ -716,11 +746,51 @@ class BleMeshService(private val context: Context) {
         if (deviceId != null) deviceIdToAddress.remove(deviceId, address)
         addressToPubkey.remove(address)
         lastRssiEmit.remove(address)
+        stableConnectionRunnables.remove(address)?.let { mainHandler.removeCallbacks(it) }
         for ((pubkey, addresses) in pubkeyToAddresses) {
             addresses.remove(address)
             if (addresses.isEmpty()) pubkeyToAddresses.remove(pubkey, addresses)
         }
         if (notifyLost && peer != null) onPeerLost?.invoke(address, peer.pubkey)
+    }
+
+    /**
+     * 切断のたび常時LOW_LATENCYへ戻すと、混雑環境ではスキャン開始頻度制限と
+     * 電池消費を自分で作る。最初の喪失だけ即時、その後は15→30→60→120秒で
+     * バックオフし、10秒間のDISCOVERY_BURSTだけを再実行する。
+     */
+    private fun scheduleLinkLossDiscoveryBurst(reason: String) {
+        if (!isActive) return
+        if (scanPhase == ScanPhase.DISCOVERY_BURST) {
+            onBleDebug?.invoke("linkLossBurstSkipped", "reason=$reason already_in_discovery_burst")
+            return
+        }
+        if (linkLossDiscoveryRunnable != null) {
+            onBleDebug?.invoke("linkLossBurstDedup", "reason=$reason already_scheduled")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val earliest = if (lastLinkLossBurstAt == 0L) now else lastLinkLossBurstAt + linkLossBurstBackoffMs
+        val delay = (earliest - now).coerceAtLeast(0L)
+        val recovery = Runnable {
+            linkLossDiscoveryRunnable = null
+            if (!isActive) return@Runnable
+            lastLinkLossBurstAt = System.currentTimeMillis()
+            val usedBackoff = linkLossBurstBackoffMs
+            linkLossBurstBackoffMs = (linkLossBurstBackoffMs * 2)
+                .coerceAtMost(linkLossBurstMaxBackoffMs)
+            onBleDebug?.invoke(
+                "linkLossBurstStart",
+                "reason=$reason previousBackoff=${usedBackoff}ms nextBackoff=${linkLossBurstBackoffMs}ms"
+            )
+            restartScanning("link_loss:$reason")
+        }
+        linkLossDiscoveryRunnable = recovery
+        onBleDebug?.invoke(
+            "linkLossBurstScheduled",
+            "reason=$reason delay=${delay}ms backoff=${linkLossBurstBackoffMs}ms"
+        )
+        mainHandler.postDelayed(recovery, delay)
     }
 
     /** 現在のregistryから1アドレス分を原子的に退役させ、遅延callbackを無害化する。 */
@@ -870,6 +940,7 @@ class BleMeshService(private val context: Context) {
                     if (hadPubkey) {
                         removeAddressFromRouting(device.address, notifyLost = true)
                         connectAttempts.remove(device.address)
+                        scheduleLinkLossDiscoveryBurst("client_disconnect_status_$status")
                     } else {
                         // announce未取得での切断(status=133等) → バックオフ再接続
                         maybeRetryConnect(device)
@@ -1517,6 +1588,19 @@ class BleMeshService(private val context: Context) {
             val hopCount = maxHops - msg.ttl
             val isRelayed = hopCount > 0
 
+            // GATTサーバー側で受けたannounceの送信元アドレスは「こちらから書ける
+            // client GATT」ではない。これをpubkey→送信先へ登録すると、受信はできる
+            // のにACKだけ死んだアドレスへ送る非対称障害になる。送信経路として公開
+            // するのは、こちらのclient registryに存在するアドレスだけ。
+            val outboundRoutable = connectedClients.containsKey(fromAddress)
+            if (!outboundRoutable) {
+                onBleDebug?.invoke(
+                    "inboundIdentityObserved",
+                    "addr=$fromAddress pubkey=${pubkey.take(12)} device=${deviceId.take(8)} routePublished=false"
+                )
+                return true
+            }
+
             // 物理端末とアドレスの一意性を保証できるのは直接announceだけ。
             // リレーannounceのfromAddressは次ホップなのでdeviceIdへ結び付けない。
             if (!isRelayed) {
@@ -1738,17 +1822,19 @@ class BleMeshService(private val context: Context) {
             // 古い接続を破棄して次に再接続できるようにする。
             Log.w(TAG, "sendToAddress: write failed, discarding possibly-stale connection to $deviceAddress")
             resetManagedConnection(deviceAddress, "write_failed")
-            try {
-                connectToDevice(bluetoothAdapter.getRemoteDevice(deviceAddress))
-            } catch (e: Exception) {
-                Log.w(TAG, "reconnect attempt after stale connection failed: ${e.message}")
-            }
+            // 同じMACへ即再接続すると、ランダムアドレス更新済み端末に対して
+            // 失敗を繰り返す。送信経路から外し、広告を再探索して新しいMACを得る。
+            removeAddressFromRouting(deviceAddress, notifyLost = true)
+            connectAttempts.remove(deviceAddress)
+            scheduleLinkLossDiscoveryBurst("write_failed")
         }
         return ok
     }
 
     fun sendToPubkey(dstPubkey: String, msg: MeshMessage): Boolean {
-        val addresses = pubkeyToAddresses[dstPubkey]?.toList() ?: return false
+        val addresses = pubkeyToAddresses[dstPubkey]
+            ?.filter { readyClientAddresses.contains(it) }
+            ?: return false
         var anyOk = false
         for (addr in addresses) {
             if (sendToAddress(addr, msg)) anyOk = true
@@ -1758,7 +1844,9 @@ class BleMeshService(private val context: Context) {
 
     /** pubkeyに対応する全デバイスアドレスを返す（JS側からの多対1送信用） */
     fun getAllAddressesForPubkey(pubkey: String): List<String> {
-        return pubkeyToAddresses[pubkey]?.toList() ?: emptyList()
+        return pubkeyToAddresses[pubkey]
+            ?.filter { readyClientAddresses.contains(it) }
+            ?: emptyList()
     }
 
     fun broadcast(msg: MeshMessage) {
