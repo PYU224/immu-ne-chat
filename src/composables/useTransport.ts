@@ -259,17 +259,34 @@ export function setTransportFailureHandler(cb: (mid: string, dstPubkey: string) 
  *  返しており、これがBLE送信失敗の直接原因だった。 */
 function _resolveBleAddress(dstPubkey: string, fallback?: string): string | undefined {
   const cap = _peerCapabilities.get(dstPubkey)
+  // ネイティブ側がREADYと判定しているアドレスだけを送信候補にする。
+  // capability mapはUI/経路相関用のキャッシュであり、peerLostイベントがBridge上で
+  // 遅延している間は古いMACを含み得るため、単独では生存判定に使わない。
+  const liveAddresses = bleService.getAllDeviceAddressesByPubkey(dstPubkey)
+  const liveSet = new Set(liveAddresses)
   let newest: string | undefined
   if (cap && cap.bleAddresses.size > 0) {
     _pruneBleAddresses(cap, Date.now())
+    let removed = 0
+    for (const addr of cap.bleAddresses.keys()) {
+      if (!liveSet.has(addr)) {
+        cap.bleAddresses.delete(addr)
+        removed++
+      }
+    }
+    if (removed > 0) {
+      debugLogger.debug('TRANSPORT',
+        `peerCap[${dstPubkey.slice(0, 8)}] 非READY BLEアドレスを除去`,
+        `removed=${removed} live=${liveAddresses.length}`)
+    }
     let newestSeen = -1
     for (const [addr, info] of cap.bleAddresses) {
       if (info.lastSeen > newestSeen) { newestSeen = info.lastSeen; newest = addr }
     }
   }
   return newest
-    ?? fallback
-    ?? bleService.getDeviceAddressByPubkey(dstPubkey)
+    ?? (fallback && liveSet.has(fallback) ? fallback : undefined)
+    ?? liveAddresses[0]
     ?? undefined
 }
 
@@ -581,8 +598,9 @@ function _sendToBleOnlyDevices(dstPubkey: string, content: string, mid: string):
   const cap = _peerCapabilities.get(dstPubkey)
   if (!cap || cap.bleAddresses.size === 0) return
   _pruneBleAddresses(cap, Date.now())
+  const liveSet = new Set(bleService.getAllDeviceAddressesByPubkey(dstPubkey))
   const bleOnly = [...cap.bleAddresses.entries()]
-    .filter(([, info]) => !info.wifiAwareCapable)
+    .filter(([addr, info]) => liveSet.has(addr) && !info.wifiAwareCapable)
     // 新しい順。同一端末のローテーション後アドレスが複数残っていても、
     // 総当たり送信をせず最新1件だけに送る。
     .sort((a, b) => b[1].lastSeen - a[1].lastSeen)
