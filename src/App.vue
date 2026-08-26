@@ -320,6 +320,12 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
     debugLogger.debug('APP', `blocked peer discovery ignored: ${peer.pubkey.slice(0,16)}`)
     return
   }
+  // 生存経路の更新とACK再送は、プロフィール処理やpubkey単位のデバウンスより
+  // 先に行う。MACローテーション直後の新アドレスを10秒間捨てないため。
+  if (peer.deviceAddress) {
+    updatePeerBle(peer.pubkey, peer.deviceAddress)
+    retryPendingDeliveryAcks(peer.pubkey, peer.deviceAddress)
+  }
   // プロフィール保存はACK再送のデバウンスより前に行う。NAN SSIから得た名前を
   // BLEの直前イベントに遮られて捨てないため。
   if (peer.displayName || peer.handle) {
@@ -337,9 +343,10 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   }
   // デバウンス: 同一ピアを10秒以内に複数回発火してもACKリトライは1回だけ実行
   const now = Date.now()
-  const lastSeen = peerFoundDebounce.get(peer.pubkey) ?? 0
+  const debounceKey = `${peer.pubkey}:${peer.deviceAddress ?? ''}`
+  const lastSeen = peerFoundDebounce.get(debounceKey) ?? 0
   if (now - lastSeen < PEER_FOUND_DEBOUNCE_MS) return
-  peerFoundDebounce.set(peer.pubkey, now)
+  peerFoundDebounce.set(debounceKey, now)
 
   // 同一アカウント端末へのソーシャル同期
   const myPubkey = accountStore.account?.publicKey
@@ -370,8 +377,6 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   //       .catch((e: any) => debugLogger.warn('APP', `wd_invite failed: \${e?.message}`))
   //   }
   // }
-  // Capability マップ更新（BLEアドレスを登録）
-  if (peer.deviceAddress) updatePeerBle(peer.pubkey, peer.deviceAddress)
   // Outboxの再送所有者はretryAckWaitingだけ。二重キューは使わない。
   await conversationsStore.retryAckWaiting(peer.pubkey)
 }
@@ -398,25 +403,74 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
 // 1チャンクに収まるようになった。
 const ackPayload = (mid: string) => JSON.stringify({ type: 'ack', mid })
 
-/** ACKの重複送信を抑える。同じmidが複数経路(aware/ble)で同時に届くと
- *  ACKを2本送ってしまい、1本あたり5〜17秒かかるため無駄が大きい。 */
-const _recentAcks = new Map<string, number>()
-const ACK_DEDUP_MS = 30_000
-function _shouldSendAck(peerId: string, mid: string): boolean {
-  const key = `${peerId}:${mid}`
-  const now = Date.now()
-  for (const [k, t] of _recentAcks) if (now - t > ACK_DEDUP_MS) _recentAcks.delete(k)
-  const last = _recentAcks.get(key)
-  if (last !== undefined && now - last < ACK_DEDUP_MS) return false
-  _recentAcks.set(key, now)
-  return true
+/**
+ * ACKは「送信を試した時」ではなく「送信成功時」に重複排除へ入れる。
+ * 旧実装は切断と同時に失敗したACKまで30秒間送信済み扱いにしていたため、
+ * 相手が数秒後に再発見されても受信済み表示へ進めなかった。
+ */
+interface PendingDeliveryAck {
+  key: string
+  peerId: string
+  originalMsgId: string
+  preferredAddress?: string
+  createdAt: number
+  attempt: number
+  inFlight: boolean
+  timer?: ReturnType<typeof setTimeout>
 }
 
-async function sendDeliveryAck(peerId: string, originalMsgId: string) {
-  if (!_shouldSendAck(peerId, originalMsgId)) {
-    debugLogger.debug('APP', `ack skipped (duplicate within ${ACK_DEDUP_MS/1000}s) for ${originalMsgId.slice(0,16)}`)
+const _sentDeliveryAcks = new Map<string, number>()
+const _pendingDeliveryAcks = new Map<string, PendingDeliveryAck>()
+const ACK_SUCCESS_DEDUP_MS = 5 * 60_000
+const ACK_PENDING_TTL_MS = 5 * 60_000
+const ACK_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000, 60_000]
+
+function _pruneDeliveryAcks(now = Date.now()) {
+  for (const [key, sentAt] of _sentDeliveryAcks) {
+    if (now - sentAt > ACK_SUCCESS_DEDUP_MS) _sentDeliveryAcks.delete(key)
+  }
+}
+
+function _completeDeliveryAck(entry: PendingDeliveryAck, via: string) {
+  if (entry.timer) clearTimeout(entry.timer)
+  _pendingDeliveryAcks.delete(entry.key)
+  _sentDeliveryAcks.set(entry.key, Date.now())
+  debugLogger.debug('APP',
+    `ack sent (${via}) for ${entry.originalMsgId.slice(0,16)}`,
+    `attempt=${entry.attempt}`)
+}
+
+function _scheduleDeliveryAckRetry(entry: PendingDeliveryAck, reason: string) {
+  if (!_pendingDeliveryAcks.has(entry.key)) return
+  const age = Date.now() - entry.createdAt
+  if (age >= ACK_PENDING_TTL_MS) {
+    _pendingDeliveryAcks.delete(entry.key)
+    debugLogger.warn('APP',
+      `ack expired for ${entry.originalMsgId.slice(0,16)}`,
+      `attempts=${entry.attempt} age=${age}ms reason=${reason}`)
     return
   }
+  const delay = ACK_RETRY_DELAYS_MS[
+    Math.min(Math.max(entry.attempt - 1, 0), ACK_RETRY_DELAYS_MS.length - 1)
+  ]
+  if (entry.timer) clearTimeout(entry.timer)
+  entry.timer = setTimeout(() => {
+    entry.timer = undefined
+    void _attemptDeliveryAck(entry)
+  }, delay)
+  debugLogger.info('APP',
+    `ack queued for retry ${entry.originalMsgId.slice(0,16)}`,
+    `attempt=${entry.attempt} delay=${delay}ms reason=${reason}`)
+}
+
+async function _attemptDeliveryAck(entry: PendingDeliveryAck) {
+  if (entry.inFlight || !_pendingDeliveryAcks.has(entry.key)) return
+  entry.inFlight = true
+  entry.attempt++
+  let failureReason = 'no_ready_route'
+  try {
+    const peerId = entry.peerId
+    const originalMsgId = entry.originalMsgId
   const cap = getPeerCapabilities().get(peerId)
   if (cap?.wifiAware && transportPolicy.isAllowed('aware')) {
     try {
@@ -426,45 +480,88 @@ async function sendDeliveryAck(peerId: string, originalMsgId: string) {
         peerId, sealed, `ak_${Math.random().toString(36).slice(2, 10)}`, { control: true },
       )
       debugLogger.debug('WIFI', `ack sent (aware) for ${originalMsgId.slice(0,16)}`)
+      _completeDeliveryAck(entry, 'aware')
       return
     } catch (e) {
       // ACKは制御メッセージなので、Aware失敗後もBLE経路を必ず試す。
       debugLogger.warn('WIFI', `ack send failed (aware) — trying BLE: ${e}`)
     }
   }
-  try {
-    const bleAddr = transportPolicy.isAllowed('ble')
-      ? bleService.getDeviceAddressByPubkey(peerId) : undefined
+    const liveAddresses = transportPolicy.isAllowed('ble')
+      ? bleService.getAllDeviceAddressesByPubkey(peerId) : []
+    const bleAddr = entry.preferredAddress && liveAddresses.includes(entry.preferredAddress)
+      ? entry.preferredAddress : liveAddresses[0]
     if (bleAddr) {
       // BLE: t:'ack' パケット(ネイティブ通知の対象外)
       const sent = await bleMessaging.sendAck(bleAddr, peerId, originalMsgId)
       if (sent) {
         debugLogger.debug('BLE', `ack sent (ble) for ${originalMsgId.slice(0,16)}`)
+        _completeDeliveryAck(entry, 'ble')
         return
       }
-      debugLogger.warn('BLE', `ack send failed (ble) — trying Nostr`)
+      failureReason = 'ble_send_failed'
+      debugLogger.warn('BLE', `ack send failed (ble) — checking Nostr policy`)
     }
-    // ローカル経路が無くてもNostrでアプリレベルACKを返す。
-    // transportSend単体はOutboxへ登録しないため、ACK-of-ACKループは発生しない。
-    const ackMid = `ack_${originalMsgId}_${Math.random().toString(36).slice(2, 8)}`
-    const via = await transportSend(
-      peerId,
-      ackPayload(originalMsgId),
-      ackMid,
-      { allowNostr: true, preferNostr: true },
-    )
-    if (via) {
-      debugLogger.debug('APP', `ack sent (${via}) for ${originalMsgId.slice(0,16)}`)
-      return
+    // BLE-only時にtransportSendへ戻すと、同じ死んだBLE経路を即座にもう一度
+    // 試す。Nostrが許可されている時だけNostr優先の統一経路へ渡す。
+    if (transportPolicy.isAllowed('nostr')) {
+      const ackMid = `ack_${originalMsgId}_${Math.random().toString(36).slice(2, 8)}`
+      const via = await transportSend(
+        peerId,
+        ackPayload(originalMsgId),
+        ackMid,
+        { allowNostr: true, preferNostr: true, nostrOnlyOnPreferredFailure: true },
+      )
+      if (via) {
+        _completeDeliveryAck(entry, via)
+        return
+      }
+      failureReason = 'nostr_send_failed'
     }
-    debugLogger.warn('APP', `ack send failed (no route) for ${originalMsgId.slice(0,16)}`)
   } catch (e) {
-    debugLogger.warn('APP', `sendDeliveryAck failed: ${e}`)
+    failureReason = String(e)
+    debugLogger.warn('APP', `delivery ACK attempt failed: ${e}`)
+  } finally {
+    entry.inFlight = false
+  }
+  _scheduleDeliveryAckRetry(entry, failureReason)
+}
+
+function sendDeliveryAck(peerId: string, originalMsgId: string, preferredAddress?: string) {
+  const key = `${peerId}:${originalMsgId}`
+  _pruneDeliveryAcks()
+  if (_sentDeliveryAcks.has(key)) {
+    debugLogger.debug('APP', `ack skipped (already delivered) for ${originalMsgId.slice(0,16)}`)
+    return
+  }
+  const existing = _pendingDeliveryAcks.get(key)
+  if (existing) {
+    if (preferredAddress) existing.preferredAddress = preferredAddress
+    debugLogger.debug('APP', `ack already pending for ${originalMsgId.slice(0,16)}`)
+    return
+  }
+  const entry: PendingDeliveryAck = {
+    key, peerId, originalMsgId, preferredAddress,
+    createdAt: Date.now(), attempt: 0, inFlight: false,
+  }
+  _pendingDeliveryAcks.set(key, entry)
+  void _attemptDeliveryAck(entry)
+}
+
+function retryPendingDeliveryAcks(peerId: string, preferredAddress?: string) {
+  for (const entry of _pendingDeliveryAcks.values()) {
+    if (entry.peerId !== peerId || entry.inFlight) continue
+    if (preferredAddress) entry.preferredAddress = preferredAddress
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.timer = undefined
+    debugLogger.debug('APP',
+      `peer ready — retrying queued ACK ${entry.originalMsgId.slice(0,16)}`)
+    void _attemptDeliveryAck(entry)
   }
 }
 
 // ── BLE経由チャットメッセージ受信 ──
-async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
+async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
   const route = msg.transport === 'nostr' ? 'nostr'
     : msg.transport === 'wifiaware' ? 'aware' : 'ble'
   if (!transportPolicy.guard(route, 'receive_message', msg.mid ? `rx:${msg.mid}` : undefined, msg.fromPubkey)) return
@@ -531,7 +628,7 @@ async function handleBleMessage(msg: { fromPubkey: string; content: string; ts: 
   const bleMessageId = msg.mid ?? `ble-${msg.fromPubkey.slice(0, 16)}-${msg.ts}`
   // 配達ACKはisNew判定の「前」に送る: 重複受信=送信側の再送=初回ACKが
   // 届いていない可能性が高いため、重複にも必ず再ACKする。
-  void sendDeliveryAck(msg.fromPubkey, bleMessageId)
+  sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   const isNew = await conversationsStore.addMessage(conv.id, {
     id: bleMessageId,
     senderPubkey: msg.fromPubkey,
