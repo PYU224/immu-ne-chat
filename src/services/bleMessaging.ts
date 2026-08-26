@@ -66,6 +66,8 @@ export interface IncomingBleRequest {
 
 export interface IncomingBleMessage {
   fromPubkey: string
+  /** 受信時点のGATT送信元。ACK経路のヒントに使うが、READY確認なしでは送らない。 */
+  fromDeviceAddress: string
   /** 復号済みコンテンツ */
   content: string
   transport: 'ble'
@@ -148,6 +150,7 @@ export class BleMessagingService {
       case 'msg':
         this.onMessage?.({
           fromPubkey: msg.srcPubkey,
+          fromDeviceAddress: fromAddress,
           content: plain,
           transport: 'ble',
           ts: Date.now(),
