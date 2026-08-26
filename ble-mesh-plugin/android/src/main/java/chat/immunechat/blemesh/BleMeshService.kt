@@ -48,6 +48,8 @@ private const val RSSI_MIN_INTERVAL_MS = 10_000L
 class BleMeshService(private val context: Context) {
 
     companion object {
+        private val ownerLock = Any()
+        @Volatile private var activeOwner: BleMeshService? = null
         // プロセスが生きていて既にBLEメッシュが動いている間は、BleWakeReceiverが
         // 同じスキャン結果を重複して受け取ってもアプリを前面に起こさないようにする
         // ためのフラグ。プロセスが完全終了すればこの値は自動的にfalseへ戻る
@@ -143,6 +145,9 @@ class BleMeshService(private val context: Context) {
     private val connectionReservations = ConcurrentHashMap.newKeySet<String>()
     /** MTU・service discovery・announce readまで完了した送信可能な接続。 */
     private val readyClientAddresses = ConcurrentHashMap.newKeySet<String>()
+    /** announce read後、CCCD write完了を待っているGATT。ここが空になるまで送信可能ではない。 */
+    private val pendingReadyDescriptors =
+        ConcurrentHashMap<BluetoothGatt, BluetoothGattDescriptor>()
     /** GATTセットアップを一度に1台へ限定する。複数同時connectGattはOEMスタックを詰まらせる。 */
     private val connectQueue = ArrayDeque<BluetoothDevice>()
     private val queuedAddresses = ConcurrentHashMap.newKeySet<String>()
@@ -218,8 +223,8 @@ class BleMeshService(private val context: Context) {
      * announce取得前に失敗したアドレスへの基本冷却時間。
      * 広告は数百msごとに届くため、短い冷却では失敗端末へ延々connectGattしてしまう。
      */
-    private val gattRetryCooldownBaseMs = 2 * 60_000L
-    private val gattRetryCooldownMaxMs = 15 * 60_000L
+    private val gattRetryCooldownBaseMs = 15_000L
+    private val gattRetryCooldownMaxMs = 2 * 60_000L
     private var announceRunnable: Runnable? = null
     private var scanHeartbeatRunnable: Runnable? = null
     private var scanModeTransitionRunnable: Runnable? = null
@@ -235,6 +240,10 @@ class BleMeshService(private val context: Context) {
      * 読み続ける。start/stop をネイティブ側でも冪等にする。
      */
     @Volatile private var started = false
+    private val engineId = Integer.toHexString(System.identityHashCode(this))
+
+    /** このインスタンスがプロセス内で唯一のBLEエンジン所有者か。 */
+    private fun ownsBleEngine(): Boolean = started && activeOwner === this
     private enum class ScanPhase { STOPPED, DISCOVERY_BURST, LOW_POWER }
     @Volatile private var scanActive = false
     @Volatile private var scanPhase = ScanPhase.STOPPED
@@ -261,6 +270,7 @@ class BleMeshService(private val context: Context) {
     private val recentUnknownConnectFailures = ArrayDeque<Long>()
     private val unknownFailureLock = Any()
     private val unknownFailureBudgetWindowMs = 60_000L
+    private val unknownFailureBudgetBackoffMs = 15_000L
     private val maxUnknownFailuresPerWindow = 4
     private val connectFailureStreak = ConcurrentHashMap<String, Int>()
     private var suppressedConnectAttempts = 0
@@ -294,6 +304,7 @@ class BleMeshService(private val context: Context) {
         traceCounter("IC_BLE_SERVER_CONNECTED", serverConnectedAddresses.size)
         traceCounter("IC_BLE_PHYSICAL_DEVICES", deviceIdToAddress.size)
         traceCounter("IC_BLE_PENDING_WRITES", pendingGattWrites.size)
+        traceCounter("IC_BLE_SETUP_OPS", pendingReadyDescriptors.size)
         traceCounter("IC_BLE_SCAN_ACTIVE", if (scanActive) 1 else 0)
         traceCounter("IC_BLE_SCAN_PHASE", scanPhase.ordinal)
         traceCounter("IC_BLE_CONNECT_SUPPRESSED", suppressedConnectAttempts)
@@ -303,6 +314,7 @@ class BleMeshService(private val context: Context) {
                 "clientReady=${readyClientAddresses.size} connecting=${connectionReservations.size} " +
                 "queued=$queued serverConnected=${serverConnectedAddresses.size} " +
                 "physicalDevices=${deviceIdToAddress.size} pendingWrites=${pendingGattWrites.size} " +
+                "setupOps=${pendingReadyDescriptors.size} engine=$engineId owner=${ownsBleEngine()} " +
                 "scanActive=$scanActive scanPhase=${scanPhase.name} " +
                 "connectSuppressed=$suppressedConnectAttempts"
         )
@@ -346,16 +358,28 @@ class BleMeshService(private val context: Context) {
         // wifiDirectManager.requestOwnAddress()
     }
 
-    @Synchronized
     fun start(): Boolean {
         if (!bluetoothAdapter.isEnabled) return false
-        if (started) {
-            Log.d(TAG, "start() ignored: BLE mesh already active")
-            onBleDebug?.invoke("startSkipped", "already_active")
-            return true
+        val displacedOwner = synchronized(ownerLock) {
+            if (activeOwner === this && started) {
+                Log.d(TAG, "start() ignored: BLE mesh already active (engine=$engineId)")
+                onBleDebug?.invoke("startSkipped", "already_active engine=$engineId")
+                return true
+            }
+            val previous = activeOwner
+            activeOwner = this
+            isActive = true
+            previous
+        }
+        if (displacedOwner != null && displacedOwner !== this) {
+            onBleDebug?.invoke(
+                "engineOwnerReplaced",
+                "new=$engineId old=${displacedOwner.engineId}"
+            )
+            displacedOwner.stopInternal("owner_replaced_by_$engineId")
         }
         started = true
-        isActive = true
+        onBleDebug?.invoke("engineOwnerClaimed", "engine=$engineId")
         return try {
             lastScanResultAt = System.currentTimeMillis()
             totalScanResultsSeen = 0
@@ -371,16 +395,23 @@ class BleMeshService(private val context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "start() failed", e)
             onBleDebug?.invoke("startFail", e.javaClass.simpleName + ":" + (e.message ?: ""))
-            stop()
+            stopInternal("start_failed")
             false
         }
     }
 
+    fun stop() = stopInternal("explicit_stop")
+
     @Synchronized
-    fun stop() {
+    private fun stopInternal(reason: String) {
         val wasStarted = started
         started = false
-        isActive = false
+        synchronized(ownerLock) {
+            if (activeOwner === this) {
+                activeOwner = null
+                isActive = false
+            }
+        }
         announceRunnable?.let { mainHandler.removeCallbacks(it) }
         announceRunnable = null
         scanHeartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -410,6 +441,7 @@ class BleMeshService(private val context: Context) {
         connectingClients.clear()
         connectionReservations.clear()
         readyClientAddresses.clear()
+        pendingReadyDescriptors.clear()
         synchronized(connectQueueLock) { connectQueue.clear() }
         queuedAddresses.clear()
         serverConnectedAddresses.clear()
@@ -433,7 +465,10 @@ class BleMeshService(private val context: Context) {
         dedup.clear()
         chunkAssembler.clear()
         emitConnectionMetrics("stop")
-        onBleDebug?.invoke("stopped", "wasStarted=$wasStarted")
+        onBleDebug?.invoke(
+            "stopped",
+            "wasStarted=$wasStarted reason=$reason engine=$engineId ownerNow=${activeOwner?.engineId ?: "none"}"
+        )
     }
 
     // ============================================================
@@ -455,7 +490,7 @@ class BleMeshService(private val context: Context) {
             Log.e(TAG, "openGattServer returned null")
             onBleDebug?.invoke("gattServerFail", "openGattServer=null")
             mainHandler.postDelayed({
-                if (isActive && gattServer == null) {
+                if (ownsBleEngine() && gattServer == null) {
                     Log.w(TAG, "retrying openGattServer")
                     startGattServer()
                 }
@@ -615,6 +650,7 @@ class BleMeshService(private val context: Context) {
      * 同時セットアップは1本だけにし、GATT 133/147や登録リソース枯渇を抑える。
      */
     private fun connectToDevice(device: BluetoothDevice) {
+        if (!ownsBleEngine()) return
         val address = device.address
         if (connectedClients.containsKey(address) || connectionReservations.contains(address)) return
 
@@ -634,9 +670,12 @@ class BleMeshService(private val context: Context) {
         if (cooldownUntil != 0L) retryCooldownUntil.remove(address)
 
         if (peerTable[address]?.pubkey == null && unknownFailureBudgetExhausted(now)) {
-            val delay = unknownFailureBudgetWindowMs
+            // 失敗回数の観測窓は60秒のまま維持するが、1回の抑止で端末発見を
+            // 1分丸ごと失わない。短い冷却後に再探索burstへ戻す。
+            val delay = unknownFailureBudgetBackoffMs
             retryCooldownUntil[address] = now + delay
             recordConnectSuppressed(address, "global_failure_budget", delay)
+            scheduleLinkLossDiscoveryBurst("global_failure_budget")
             return
         }
 
@@ -651,9 +690,9 @@ class BleMeshService(private val context: Context) {
     }
 
     private fun drainConnectQueue() {
-        if (!isActive) return
+        if (!ownsBleEngine()) return
         mainHandler.post {
-            if (!isActive || connectionReservations.size >= maxConcurrentGattSetups) return@post
+            if (!ownsBleEngine() || connectionReservations.size >= maxConcurrentGattSetups) return@post
             val device = synchronized(connectQueueLock) {
                 if (connectQueue.isEmpty()) null else connectQueue.removeFirst()
             } ?: return@post
@@ -706,6 +745,7 @@ class BleMeshService(private val context: Context) {
                 connectingClients.remove(address, gatt)
                 connectedClients.remove(address, gatt)
                 connectionReservations.remove(address)
+                pendingReadyDescriptors.remove(gatt)
                 Log.w(TAG, "GATT setup timeout: $address attempt=$attempt")
                 onBleDebug?.invoke("connectTimeout", "addr=$address attempt=$attempt phase=setup")
                 try { gatt.disconnect() } catch (_: Exception) {}
@@ -720,7 +760,13 @@ class BleMeshService(private val context: Context) {
     private fun finishGattSetup(address: String, gatt: BluetoothGatt, ready: Boolean) {
         connectingClients.remove(address, gatt)
         connectionReservations.remove(address)
-        if (ready) readyClientAddresses.add(address) else readyClientAddresses.remove(address)
+        pendingReadyDescriptors.remove(gatt)
+        val becameReady = if (ready) {
+            readyClientAddresses.add(address)
+        } else {
+            readyClientAddresses.remove(address)
+            false
+        }
         stableConnectionRunnables.remove(address)?.let { mainHandler.removeCallbacks(it) }
         if (ready) {
             val stable = Runnable {
@@ -735,6 +781,18 @@ class BleMeshService(private val context: Context) {
             }
             stableConnectionRunnables[address] = stable
             mainHandler.postDelayed(stable, stableConnectionResetMs)
+        }
+        if (becameReady) {
+            peerTable[address]?.let { peer ->
+                val peerPubkey = peer.pubkey
+                if (peerPubkey != null && peerPubkey != myPubkey) {
+                    onPeerFound?.invoke(peer)
+                    onBleDebug?.invoke(
+                        "peerReadyPublished",
+                        "addr=$address pubkey=${peerPubkey.take(12)}"
+                    )
+                }
+            }
         }
         emitConnectionMetrics(if (ready) "setup_ready" else "setup_finished")
         drainConnectQueue()
@@ -760,7 +818,7 @@ class BleMeshService(private val context: Context) {
      * バックオフし、10秒間のDISCOVERY_BURSTだけを再実行する。
      */
     private fun scheduleLinkLossDiscoveryBurst(reason: String) {
-        if (!isActive) return
+        if (!ownsBleEngine()) return
         if (scanPhase == ScanPhase.DISCOVERY_BURST) {
             onBleDebug?.invoke("linkLossBurstSkipped", "reason=$reason already_in_discovery_burst")
             return
@@ -774,7 +832,7 @@ class BleMeshService(private val context: Context) {
         val delay = (earliest - now).coerceAtLeast(0L)
         val recovery = Runnable {
             linkLossDiscoveryRunnable = null
-            if (!isActive) return@Runnable
+            if (!ownsBleEngine()) return@Runnable
             lastLinkLossBurstAt = System.currentTimeMillis()
             val usedBackoff = linkLossBurstBackoffMs
             linkLossBurstBackoffMs = (linkLossBurstBackoffMs * 2)
@@ -805,6 +863,7 @@ class BleMeshService(private val context: Context) {
         synchronized(connectQueueLock) { connectQueue.removeAll { it.address == address } }
         gattWriteLocks.remove(address)
         gatts.forEach { gatt ->
+            pendingReadyDescriptors.remove(gatt)
             pendingGattWrites.remove(gatt)?.completed?.countDown()
             try { gatt.disconnect() } catch (_: Exception) {}
             try { gatt.close() } catch (_: Exception) {}
@@ -824,6 +883,7 @@ class BleMeshService(private val context: Context) {
         readyClientAddresses.remove(address)
         gattWriteLocks.remove(address)
         gatts.forEach { gatt ->
+            pendingReadyDescriptors.remove(gatt)
             pendingGattWrites.remove(gatt)?.completed?.countDown()
             try { gatt.disconnect() } catch (_: Exception) {}
             try { gatt.close() } catch (_: Exception) {}
@@ -836,7 +896,7 @@ class BleMeshService(private val context: Context) {
     /** announce未取得のまま切断された場合、バックオフ付きで再接続する。
      * Android実機ではstatus=133等で初回connectGattが失敗するのは日常茶飯事。 */
     private fun maybeRetryConnect(device: BluetoothDevice) {
-        if (!isActive) return
+        if (!ownsBleEngine()) return
         val addr = device.address
         val hasPubkey = peerTable[addr]?.pubkey != null
         val attempt = connectAttempts[addr] ?: 0
@@ -855,6 +915,7 @@ class BleMeshService(private val context: Context) {
                         "streak=${connectFailureStreak[addr] ?: 1}"
                 )
                 connectAttempts.remove(addr)
+                scheduleLinkLossDiscoveryBurst("initial_connect_exhausted")
             }
             retryScheduledAddresses.remove(addr)
             drainConnectQueue()
@@ -868,9 +929,10 @@ class BleMeshService(private val context: Context) {
         Log.d(TAG, "scheduling reconnect to $addr in ${delayMs}ms (attempt ${attempt + 1})")
         mainHandler.postDelayed({
             retryScheduledAddresses.remove(addr)
-            if (isActive && !connectedClients.containsKey(addr) &&
-                !connectionReservations.contains(addr) && !queuedAddresses.contains(addr) &&
-                peerTable.containsKey(addr)) {
+            if (ownsBleEngine() && !connectedClients.containsKey(addr) &&
+                !connectionReservations.contains(addr) && !queuedAddresses.contains(addr)) {
+                // announce未取得の失敗こそpeerTableにはまだ存在しない。
+                // ここでpeerTableを必須にすると、予定した2回目の接続が永久に走らない。
                 connectToDevice(device)
             }
         }, delayMs)
@@ -903,6 +965,7 @@ class BleMeshService(private val context: Context) {
                     val previous = connectedClients.put(address, gatt)
                     if (previous != null && previous !== gatt) {
                         // 遅延した2本目が成立してもregistryには常に1本だけ残す。
+                        pendingReadyDescriptors.remove(previous)
                         pendingGattWrites.remove(previous)?.completed?.countDown()
                         try { previous.disconnect() } catch (_: Exception) {}
                         try { previous.close() } catch (_: Exception) {}
@@ -923,6 +986,7 @@ class BleMeshService(private val context: Context) {
                     val wasSettingUp = connectingClients.remove(address, gatt)
                     if (wasSettingUp) connectionReservations.remove(address)
                     if (wasCurrent) readyClientAddresses.remove(address)
+                    pendingReadyDescriptors.remove(gatt)
                     pendingGattWrites.remove(gatt)?.completed?.countDown()
                     if (wasCurrent) gattWriteLocks.remove(address)
                     gatt.close()
@@ -1064,33 +1128,92 @@ class BleMeshService(private val context: Context) {
                 val msg = MeshMessage.fromBytes(value ?: return) ?: return
                 if (msg.type == MeshMessageType.ANNOUNCE) {
                     onBleDebug?.invoke("announceRead", "addr=${gatt.device.address} pubkey=${msg.srcPubkey.take(12)}")
-                    connectAttempts.remove(gatt.device.address)  // 成功: リトライカウンタをリセット
-                    connectFailureStreak.remove(gatt.device.address)
-                    retryCooldownUntil.remove(gatt.device.address)
-                    retryScheduledAddresses.remove(gatt.device.address)
                     if (!handleAnnounce(msg, gatt.device.address, -80)) return
-                    finishGattSetup(gatt.device.address, gatt, ready = true)
                 }
 
-                // ★ Step 2: Read完了後にNotify登録 (直列化)
+                // ★ Step 2: Read完了後にNotify登録 (直列化)。CCCD writeの成功callbackを
+                // 受けるまではREADYにしない。ここでpeerFoundを出すと直後のメッセージ
+                // writeがdescriptor writeと競合し、ERROR_GATT_WRITE_REQUEST_BUSYになる。
                 // 成功したreadと同じcharacteristicを使う。UUIDで再検索すると、
                 // 重複サービスの先頭（古いインスタンス）へ戻ってしまう。
                 val char = characteristic
-                gatt.setCharacteristicNotification(char, true)
-                val desc = char.getDescriptor(BleUuids.DESCRIPTOR_CCCD) ?: return
+                if (!gatt.setCharacteristicNotification(char, true)) {
+                    onBleDebug?.invoke("descriptorWriteFail",
+                        "addr=${gatt.device.address} reason=notification_registration_rejected")
+                    gatt.disconnect()
+                    return
+                }
+                val desc = char.getDescriptor(BleUuids.DESCRIPTOR_CCCD)
+                if (desc == null) {
+                    onBleDebug?.invoke("descriptorWriteFail",
+                        "addr=${gatt.device.address} reason=cccd_missing")
+                    gatt.disconnect()
+                    return
+                }
+                pendingReadyDescriptors[gatt] = desc
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val enqueued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     // Android 13+ 新API
-                    gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    gatt.writeDescriptor(
+                        desc,
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    ) == BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
                     desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     gatt.writeDescriptor(desc)
                 }
-
-                // ★ Step 3: RSSI polling開始
-                startRssiPolling(gatt)
+                onBleDebug?.invoke(
+                    "descriptorWriteQueued",
+                    "addr=${gatt.device.address} accepted=$enqueued"
+                )
+                emitConnectionMetrics("descriptor_write_queued")
+                if (!enqueued) {
+                    pendingReadyDescriptors.remove(gatt, desc)
+                    onBleDebug?.invoke("descriptorWriteFail",
+                        "addr=${gatt.device.address} reason=enqueue_rejected")
+                    gatt.disconnect()
+                }
             }
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            val address = gatt.device.address
+            if (connectedClients[address] !== gatt) {
+                pendingReadyDescriptors.remove(gatt)
+                onBleDebug?.invoke(
+                    "staleGattCallbackIgnored",
+                    "addr=$address callback=descriptor status=$status"
+                )
+                return
+            }
+            val expected = pendingReadyDescriptors.remove(gatt)
+            if (expected !== descriptor || descriptor.uuid != BleUuids.DESCRIPTOR_CCCD) {
+                onBleDebug?.invoke(
+                    "descriptorWriteIgnored",
+                    "addr=$address status=$status expected=${expected != null} uuid=${descriptor.uuid}"
+                )
+                return
+            }
+            traceCounter("IC_BLE_SETUP_OPS", pendingReadyDescriptors.size)
+            onBleDebug?.invoke("descriptorWrite", "addr=$address status=$status")
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                onBleDebug?.invoke("descriptorWriteFail", "addr=$address status=$status")
+                gatt.disconnect()
+                return
+            }
+
+            // announce取得とCCCD設定の両方が完了して、ここで初めて送信可能。
+            connectAttempts.remove(address)
+            connectFailureStreak.remove(address)
+            retryCooldownUntil.remove(address)
+            retryScheduledAddresses.remove(address)
+            finishGattSetup(address, gatt, ready = true)
+            startRssiPolling(gatt)
         }
 
         override fun onCharacteristicChanged(
@@ -1186,7 +1309,7 @@ class BleMeshService(private val context: Context) {
                 val cb = this
                 mainHandler.postDelayed({
                     advertiseRetryScheduled = false
-                    if (isActive) {
+                    if (ownsBleEngine()) {
                         Log.w(TAG, "retrying advertising after failure ($reason)")
                         try { bleAdvertiser.stopAdvertising(cb) } catch (_: Exception) {}
                         startAdvertising()
@@ -1378,7 +1501,7 @@ class BleMeshService(private val context: Context) {
 
         if (phase == ScanPhase.DISCOVERY_BURST) {
             val transition = Runnable {
-                if (isActive && scanPhase == ScanPhase.DISCOVERY_BURST) {
+                if (ownsBleEngine() && scanPhase == ScanPhase.DISCOVERY_BURST) {
                     try {
                         startScanning(ScanPhase.LOW_POWER, "discovery_burst_complete")
                     } catch (e: Exception) {
@@ -1416,7 +1539,7 @@ class BleMeshService(private val context: Context) {
         scanRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
         val recovery = Runnable {
             scanRecoveryRunnable = null
-            if (isActive) restartScanning(reason)
+            if (ownsBleEngine()) restartScanning(reason)
         }
         scanRecoveryRunnable = recovery
         onBleDebug?.invoke("scanRecoveryScheduled", "reason=$reason delay=${delayMs}ms")
@@ -1497,7 +1620,7 @@ class BleMeshService(private val context: Context) {
                 // フィルタ付きでは「結果0件=相手不在(正常)」。従来の3分ごとの
                 // stop/startは開始頻度制限と余計な無線起動を招くため廃止し、
                 // onScanFailedまたは明確な停止状態だけを復旧する。
-                if (isActive && !scanActive && scanRecoveryRunnable == null) {
+                if (ownsBleEngine() && !scanActive && scanRecoveryRunnable == null) {
                     scheduleScanRecovery(minScanStartIntervalMs, "heartbeat_scan_inactive")
                 }
 
@@ -1647,7 +1770,12 @@ class BleMeshService(private val context: Context) {
                 "device=${deviceId.take(8)} self=$isSelfDevice relayed=$isRelayed")
             onBleDebug?.invoke("identityBound",
                 "addr=$fromAddress device=${deviceId.take(8)} pubkey=${pubkey.take(12)} relayed=$isRelayed")
-            if (!isSelfDevice) {
+            if (!isSelfDevice && !readyClientAddresses.contains(fromAddress)) {
+                onBleDebug?.invoke(
+                    "identityAwaitingReady",
+                    "addr=$fromAddress pubkey=${pubkey.take(12)}"
+                )
+            } else if (!isSelfDevice) {
                 onPeerFound?.invoke(peer)
             }
             emitConnectionMetrics("announce_bound")

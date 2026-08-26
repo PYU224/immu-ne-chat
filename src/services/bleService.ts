@@ -49,6 +49,24 @@ export class BleService {
   /** discoverAndConnect デバウンス: 同一ピアへの再試行を30秒間抑制 */
   private wdConnectAttemptAt = new Map<string, number>()
 
+  private _upsertPeer(p: DiscoveredPeer, source: 'event' | 'snapshot'): NearbyBLEPeer {
+    const distance = rssiToDistance(p.rssi)
+    const wasKnown = this.peerMap.has(p.deviceAddress)
+    const peer: NearbyBLEPeer = {
+      deviceAddress: p.deviceAddress,
+      pubkey: p.pubkey,
+      handle: p.handle,
+      displayName: p.displayName,
+      rssi: p.rssi,
+      distanceMeters: distance,
+      reachability: p.reachability as 'direct' | 'relayed',
+      discoveredAt: p.discoveredAt,
+    }
+    this.peerMap.set(p.deviceAddress, peer)
+    if (source === 'event' || !wasKnown) this.onPeerFound?.(peer)
+    return peer
+  }
+
   async startForeground(): Promise<void> {
     try {
       await BleMesh.startForegroundService()
@@ -132,18 +150,7 @@ export class BleService {
       const distance = rssiToDistance(p.rssi)
       debugLogger.success('BLE', `peerFound: ${p.handle ?? p.deviceAddress}`,
         `pubkey=${p.pubkey?.slice(0,16) ?? 'none'} rssi=${p.rssi} dist=${distance.toFixed(1)}m reach=${p.reachability}`)
-      this.peerMap.set(p.deviceAddress, {
-        deviceAddress: p.deviceAddress,
-        pubkey: p.pubkey,
-        handle: p.handle,
-        displayName: p.displayName,
-        rssi: p.rssi,
-        distanceMeters: distance,
-        reachability: p.reachability as 'direct' | 'relayed',
-        discoveredAt: p.discoveredAt,
-      })
-      const foundPeer = this.peerMap.get(p.deviceAddress)
-      if (foundPeer) this.onPeerFound?.(foundPeer)
+      this._upsertPeer(p, 'event')
       this.onPeersChanged?.(this._getSorted())
     })
 
@@ -284,6 +291,29 @@ export class BleService {
   }
 
   getPeersSortedByDistance(): NearbyBLEPeer[] { return this._getSorted() }
+
+  /**
+   * WebViewの再生成前からネイティブ側でREADYだったピアをJSへ復元する。
+   * peerFoundイベントは過去イベントなので再配信されないため、明示的snapshotが必要。
+   */
+  async refreshConnectedPeers(): Promise<NearbyBLEPeer[]> {
+    if (!this.initialized || !transportPolicy.isAllowed('ble')) return this._getSorted()
+    try {
+      const { peers } = await BleMesh.getConnectedPeers()
+      const liveAddresses = new Set(peers.map(peer => peer.deviceAddress))
+      for (const address of this.peerMap.keys()) {
+        if (!liveAddresses.has(address)) this.peerMap.delete(address)
+      }
+      for (const peer of peers) this._upsertPeer(peer, 'snapshot')
+      const current = this._getSorted()
+      this.onPeersChanged?.(current)
+      debugLogger.info('BLE', 'Connected peer snapshot restored', `count=${current.length}`)
+      return current
+    } catch (e: any) {
+      debugLogger.warn('BLE', 'Connected peer snapshot failed', e?.message ?? String(e))
+      return this._getSorted()
+    }
+  }
 
   private _getSorted(): NearbyBLEPeer[] {
     return Array.from(this.peerMap.values()).sort((a, b) => {

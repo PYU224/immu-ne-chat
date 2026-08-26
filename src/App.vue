@@ -66,6 +66,7 @@ import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, g
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
 import { transportPolicy } from '@/services/transportPolicy'
+import { BUILD_INFO } from '@/services/buildInfo'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -727,6 +728,11 @@ onMounted(async () => {
   })
   // 機種情報・権限状態をログ先頭に記録（ファイル名スラッグも生成）
   await debugLogger.collectEnvInfo()
+  debugLogger.info(
+    'APP',
+    `Build identity: ${BUILD_INFO.id}`,
+    `bleProtocol=${BUILD_INFO.bleProtocol}`,
+  )
   await settingsStore.load()
   const policy = transportPolicy.configure(settingsStore.settings.transportMode, 'startup')
   nostrService.setEnabled(policy.enabled.nostr, `startup:${policy.mode}`)
@@ -825,6 +831,9 @@ async function initializeWithAccount(acc: any) {
     bleService.onPeerLost = (pubkey?: string, address?: string) => {
       if (pubkey && address) removePeerBle(pubkey, address)
     }
+    // WebView reload前からネイティブ側でREADYだったピアはpeerFoundが再発火しない。
+    // callback登録後にsnapshotを取り直し、保留送信と経路表を復元する。
+    await bleService.refreshConnectedPeers()
 
     // ── 同一アカウント端末間のソーシャル同期 ──
     bleMessaging.onSyncMessage = async (payload: string) => {

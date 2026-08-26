@@ -8,12 +8,18 @@ export { normalizeTransportMode, routesForMode, type TransportRoute } from './tr
 
 export interface TransportPolicySnapshot {
   mode: TransportMode
+  configured: boolean
   changedAt: string
   enabled: Record<TransportRoute, boolean>
 }
 
 class TransportPolicy {
   private currentMode = ref<TransportMode>('auto')
+  private configured = false
+  private resolveConfigured!: () => void
+  private readonly configuredPromise = new Promise<void>((resolve) => {
+    this.resolveConfigured = resolve
+  })
   private changedAt = new Date().toISOString()
   readonly mode = readonly(this.currentMode)
 
@@ -21,6 +27,10 @@ class TransportPolicy {
     const mode = normalizeTransportMode(modeValue)
     const previous = this.currentMode.value
     this.currentMode.value = mode
+    if (!this.configured) {
+      this.configured = true
+      this.resolveConfigured()
+    }
     this.changedAt = new Date().toISOString()
     const snapshot = this.snapshot()
     debugLogger.info('POLICY', `TransportPolicy ${previous} -> ${mode}`,
@@ -36,7 +46,16 @@ class TransportPolicy {
   }
 
   isAllowed(route: TransportRoute): boolean {
-    return routesForMode(this.currentMode.value)[route]
+    // settingsStore.load()完了前の既定値(auto)を一瞬だけ採用すると、BLE-only
+    // 起動でもDiscoveryPageの子onMountedからNostr通信が先行してしまう。
+    return this.configured && routesForMode(this.currentMode.value)[route]
+  }
+
+  isConfigured(): boolean { return this.configured }
+
+  async whenConfigured(): Promise<void> {
+    if (this.configured) return
+    await this.configuredPromise
   }
 
   guard(route: TransportRoute, operation: string, traceId?: string, peerPubkey?: string): boolean {
@@ -56,6 +75,7 @@ class TransportPolicy {
   snapshot(): TransportPolicySnapshot {
     return {
       mode: this.currentMode.value,
+      configured: this.configured,
       changedAt: this.changedAt,
       enabled: routesForMode(this.currentMode.value),
     }
