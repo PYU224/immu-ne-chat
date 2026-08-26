@@ -510,6 +510,12 @@ async function blockPeer() {
 //  近い範囲から順に結果を表示
 // ════════════════════════════════════════════════
 async function scan() {
+  // 子コンポーネントのonMountedはApp.vueのsettings読み込み完了前に走り得る。
+  // policy確定前は既定値autoでNostrへ出ず、ここで必ず起動設定を待つ。
+  if (!transportPolicy.isConfigured()) {
+    debugLogger.info('POLICY', 'Discovery scan waiting for startup policy')
+    await transportPolicy.whenConfigured()
+  }
   if (scanning.value) return
   scanning.value = true
   // BLEとWiFi Awareのピアは継続、Nostrピアのみクリア
@@ -608,6 +614,7 @@ async function scan() {
     }
     layerStatus.ble = 'scanning'
     debugLogger.info('BLE', 'Callbacks registered (BLE already running via App.vue)')
+    await bleService.refreshConnectedPeers()
   }
 
     // ── Layer 2: WiFi Aware（App.vue が管理するセッションからピアが流れてくる） ──
@@ -667,8 +674,9 @@ async function scanWithGeoRetry() {
   }
 }
 
-onMounted(() => {
-  scan()
+onMounted(async () => {
+  await transportPolicy.whenConfigured()
+  await scan()
   // 30秒ごとの定期スキャン（BLEピアの出入り・Nostr位置更新）
   autoScanTimer = setInterval(() => {
     if (!scanning.value) scan()
