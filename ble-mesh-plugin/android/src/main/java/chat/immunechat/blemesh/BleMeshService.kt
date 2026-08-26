@@ -358,6 +358,7 @@ class BleMeshService(private val context: Context) {
         // wifiDirectManager.requestOwnAddress()
     }
 
+    @Synchronized
     fun start(): Boolean {
         if (!bluetoothAdapter.isEnabled) return false
         val displacedOwner = synchronized(ownerLock) {
@@ -368,6 +369,7 @@ class BleMeshService(private val context: Context) {
             }
             val previous = activeOwner
             activeOwner = this
+            started = true
             isActive = true
             previous
         }
@@ -378,7 +380,6 @@ class BleMeshService(private val context: Context) {
             )
             displacedOwner.stopInternal("owner_replaced_by_$engineId")
         }
-        started = true
         onBleDebug?.invoke("engineOwnerClaimed", "engine=$engineId")
         return try {
             lastScanResultAt = System.currentTimeMillis()
