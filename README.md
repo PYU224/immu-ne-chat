@@ -2,11 +2,11 @@
 
 [日本語](#日本語) | [English](#english)
 
-<img src="sample.png" width="480">
+<img src="sample.jpg" width="480">
 
-<img src="sample2.png" width="480">
+<img src="sample2.jpg" width="480">
 
-<img src="sample3.png" width="480">
+<img src="sample3.jpg" width="480">
 
 ---
 
