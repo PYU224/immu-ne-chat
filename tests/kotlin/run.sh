@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# MeshProtocol の純ロジック単体テストを実行する (Linux / macOS / GitHub Actions)
+#
+# Gradle、Android SDK、エミュレータは不要。JVMだけで動きます。
+# 初回のみKotlinコンパイラを自動ダウンロードします。
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$script_dir/../.." && pwd)"
+work_dir="$script_dir/.work"
+kotlin_version="2.1.0"
+kotlin_home="$work_dir/kotlinc"
+kotlinc="$kotlin_home/bin/kotlinc"
+
+if [[ ! -x "$kotlinc" ]]; then
+  echo "Kotlin compilerを取得しています (初回のみ)..."
+  mkdir -p "$work_dir"
+  archive="$work_dir/kotlin-compiler.zip"
+  curl --fail --location --retry 3 \
+    "https://github.com/JetBrains/kotlin/releases/download/v${kotlin_version}/kotlin-compiler-${kotlin_version}.zip" \
+    --output "$archive"
+  unzip -q -o "$archive" -d "$work_dir"
+  rm -f -- "$archive"
+fi
+
+mesh_protocol="$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/MeshProtocol.kt"
+if [[ ! -f "$mesh_protocol" ]]; then
+  echo "MeshProtocol.ktが見つかりません: $mesh_protocol" >&2
+  exit 1
+fi
+
+shim_out="$work_dir/shimout"
+test_out="$work_dir/testout"
+stdlib="$kotlin_home/lib/kotlin-stdlib.jar"
+
+rm -rf -- "$shim_out" "$test_out"
+mkdir -p "$shim_out" "$test_out"
+
+echo "shimをコンパイル中..."
+"$kotlinc" -nowarn -d "$shim_out" \
+  "$script_dir/shim/AndroidShim.kt" \
+  "$script_dir/shim/JsonShim.kt"
+
+echo "MeshProtocolとテストをコンパイル中..."
+"$kotlinc" -classpath "$shim_out" -nowarn -d "$test_out" \
+  "$mesh_protocol" \
+  "$script_dir/MeshProtocolTest.kt" \
+  "$script_dir/shim/CapacitorShim.kt"
+
+echo "実行:"
+java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 \
+  -cp "$shim_out:$test_out:$stdlib" \
+  chat.immunechat.blemesh.MeshProtocolTestKt
