@@ -2,6 +2,8 @@
 
 [日本語](#日本語) | [English](#english)
 
+[![Transport core CI](https://github.com/PYU224/immu-ne-chat/actions/workflows/transport-core.yml/badge.svg?branch=main)](https://github.com/PYU224/immu-ne-chat/actions/workflows/transport-core.yml)
+
 <img src="sample.jpg" width="480">
 
 <img src="sample2.jpg" width="480">
@@ -17,6 +19,8 @@
 ImmuneChatは、インターネット接続が不安定または利用できない状況でも、近くにいるAndroid端末同士でメッセージを交換することを目指した実験的なP2Pメッセンジャーです。
 
 このAPKは、[オニオンケット11（2026年8月29日・30日）](https://onioncomic.market/)に合わせた期間限定のテスト公開版です。オニオンケット公式アプリではなく、主催者による保証・推奨を受けたものではありません。
+
+**現在のテスト版:** 0.1.0-alpha.1（Android versionCode 2） — [リリース情報](RELEASE_NOTES.md) / [変更履歴](CHANGELOG.md) / [不具合を報告](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)
 
 ### 通信方式
 
@@ -73,7 +77,7 @@ Google Pixel 6a（Android 17）とXiaomi XIG03（Android 15）の2台をBLEの�
 - 緊急通報、救命、防災、業務上必須の連絡など、失敗が人命・財産・権利に影響する用途には使用しないでください。
 - アンインストールすると、端末内のアカウント、会話、設定、ログが失われる場合があります。
 
-不具合を報告する場合は、端末名、Androidの版、選択した通信モード、発生時刻、再現手順を添えてください。デバッグログを送る場合は、個人情報や識別子が含まれていないか先に確認してください。
+[不具合報告フォーム](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)には、端末名、Androidの版、アプリ版、選択した通信モード、発生時刻とタイムゾーン、再現手順を記載してください。デバッグログを送る場合は、個人情報や識別子が含まれていないか先に確認し、秘密鍵は絶対に提出しないでください。
 
 ---
 
@@ -84,6 +88,8 @@ Google Pixel 6a（Android 17）とXiaomi XIG03（Android 15）の2台をBLEの�
 ImmuneChat is an experimental peer-to-peer messenger intended to exchange messages between nearby Android devices when Internet access is unreliable or unavailable.
 
 This APK is a temporary test release for [Onionket 11, held on August 29–30, 2026](https://onioncomic.market/). It is not an official Onionket app and is not guaranteed or endorsed by the event organizers.
+
+**Current test version:** 0.1.0-alpha.1 (Android versionCode 2) — [Release notes](RELEASE_NOTES.md) / [Changelog](CHANGELOG.md) / [Report a bug](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)
 
 ### Transports
 
@@ -140,4 +146,4 @@ In this test, radio discovery and connection completed within roughly two second
 - Do not rely on this app for emergency calls, life-safety use, disaster response, or any communication whose failure could affect life, property, or legal rights.
 - Uninstalling the app may remove local accounts, conversations, settings, and logs.
 
-When reporting a problem, include the device model, Android version, selected transport mode, approximate time, and reproduction steps. Before sharing a debug log, check it for personal information and identifiers.
+Use the [bug report form](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml) and include the device model, Android version, app version, selected transport mode, approximate time with time zone, and reproduction steps. Before sharing a debug log, check it for personal information and identifiers. Never submit a private key.
