@@ -4,7 +4,13 @@ on:
   pull_request:
   push:
     branches:
-      - agent/transport-delivery-core
+      - main
+      - review-chatgpt
+  workflow_dispatch:
+
+concurrency:
+  group: transport-core-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -21,7 +27,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      # android/gradle/gradle-daemon-jvm.properties が JetBrains JDK 21を指定する。
+      # android/gradle/gradle-daemon-jvm.propertiesがJetBrains JDK 21を指定する。
       - uses: actions/setup-java@v5
         with:
           distribution: jetbrains
@@ -31,8 +37,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run regression tests
+      - name: Run JavaScript regression tests
         run: npm test
+
+      - name: Cache Kotlin test compiler
+        uses: actions/cache@v4
+        with:
+          path: tests/kotlin/.work/kotlinc
+          key: kotlin-test-compiler-${{ runner.os }}-2.1.0
+
+      - name: Run Kotlin protocol tests
+        run: bash tests/kotlin/run.sh
 
       - name: Type-check and build web app
         run: npm run build
@@ -42,7 +57,7 @@ jobs:
 
       - name: Build debug APK
         working-directory: android
-        # Repository内のgradlewに実行bitが無い環境でも同じようにビルドする。
+        # Repository内のgradlewに実行bitがない環境でも同じようにビルドする。
         run: bash ./gradlew assembleDebug --stacktrace
 
       - name: Upload debug APK
