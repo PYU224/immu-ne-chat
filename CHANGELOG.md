@@ -1,0 +1,54 @@
+# Changelog
+
+このプロジェクトの利用者向け変更履歴です。開発上の判断と未解決事項は [HANDOFF.md](HANDOFF.md)、配布時の説明は [RELEASE_NOTES.md](RELEASE_NOTES.md) を参照してください。
+
+This file records user-facing changes. See [HANDOFF.md](HANDOFF.md) for engineering decisions and [RELEASE_NOTES.md](RELEASE_NOTES.md) for distribution notes.
+
+## [0.1.0-alpha.1] - 2026-08-29
+
+オニオンケット11期間中の公開試験に使用する、Android向け実験的プレリリースです。
+
+### Added
+
+- BLE、Wi-Fi Aware、Nostrを個別に許可・禁止できるTransportPolicy
+- 通信経路、セッション、接続状態を追跡する診断ログとPerfettoイベント
+- WebView再生成後にネイティブ側の接続済みBLEピアを復元する処理
+- 接続回復後に配送ACKを再試行する短期キュー
+- Social、TransportPolicy、BLE、Wi-Fi Aware、Kotlin、Android APKビルドを確認するGitHub Actions CI
+- 日本語・英語の試験公開README
+
+### Changed
+
+- BLEエンジンをプロセス内の単一所有へ変更
+- BLE送信先を、現在READYなGATTクライアント接続だけに限定
+- GATTのREADY公開をCCCD descriptor書き込み成功後へ変更
+- 起動直後は短時間の高速探索、その後は低電力探索へ移行
+- 接続喪失時の再探索を15秒から最大120秒までの段階的バックオフへ変更
+- Android版数を`versionName 0.1.0-alpha.1`、`versionCode 2`へ更新
+
+### Fixed
+
+- 切断済み・古いBLEランダムアドレスへ送信し続ける問題
+- 受信用GATTで観測したアドレスを送信用経路として公開する問題
+- CCCD設定中の送信による`WRITE_BUSY`
+- BLE-only設定の確定前にNostr探索が始まる起動順序競合
+- ACK送信失敗を成功扱いし、配達済みへ進まなくなる問題
+- BLEサービス／スキャナー／GATTサーバーが多重起動する問題
+
+### Verified
+
+2026年8月28日、Google Pixel 6a（Android 17）とXiaomi XIG03（Android 15）のBLE-only試験で次を確認しました。
+
+- 双方向の短文送信と配送ACK
+- 起動後の自動探索
+- 一方の再起動後の自動再発見
+- 画面消灯・スリープ後の再接続と受信
+
+### Known limitations
+
+- 実験的プレリリースであり、到達、保存、再接続は保証されません。
+- 長文、BLEチャンク、画像・ファイル転送、Wi-Fi Aware、Nostrは短文BLEほど検証されていません。
+- 多人数が密集する環境でのGATT接続数、電池消費、輻輳耐性は未検証です。
+- 無線上の発見後、画面のピア一覧へ反映されるまで数秒かかる場合があります。
+- Debug APKは正式なリリース署名版ではありません。
+- 緊急通報、救命、防災、業務上必須の連絡には使用しないでください。

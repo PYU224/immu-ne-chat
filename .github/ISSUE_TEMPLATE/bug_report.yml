@@ -1,0 +1,150 @@
+name: 不具合報告 / Bug report
+description: Android端末で発生した通信・表示・保存・再接続の問題を報告します
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        報告ありがとうございます。分かる範囲だけで構いません。
+        デバッグログには公開鍵、通信識別子、端末情報などが含まれる場合があります。添付前に内容を確認し、不要な個人情報を削除してください。**秘密鍵は絶対に提出しないでください。**
+
+  - type: input
+    id: app_version
+    attributes:
+      label: アプリのバージョン / App version
+      description: Androidのアプリ情報画面に表示されるバージョンです。
+      placeholder: "0.1.0-alpha.1 (versionCode 2)"
+    validations:
+      required: true
+
+  - type: input
+    id: build_identity
+    attributes:
+      label: ビルド識別情報 / Build identity
+      description: デバッグログにBuild identityやcommit SHAがあれば記載してください。
+      placeholder: "ble-engine-v5-20260826 / commit SHA / unknown"
+    validations:
+      required: false
+
+  - type: input
+    id: device
+    attributes:
+      label: 端末 / Device
+      placeholder: "Google Pixel 6a / Xiaomi XIG03"
+    validations:
+      required: true
+
+  - type: input
+    id: android_version
+    attributes:
+      label: Androidのバージョン / Android version
+      placeholder: "Android 15"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: 通信モード / Transport mode
+      options:
+        - BLEのみ / BLE only
+        - Wi-Fi Awareのみ / Wi-Fi Aware only
+        - Nostrのみ / Nostr only
+        - 自動・混在 / Auto or mixed
+        - 不明 / Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: app_state
+    attributes:
+      label: 発生時の状態 / App state
+      multiple: true
+      options:
+        - 起動直後 / Cold start
+        - 画面表示中 / Foreground
+        - バックグラウンド / Background
+        - 画面消灯・スリープ中 / Screen off or sleep
+        - 再起動・再接続後 / After restart or reconnect
+        - その他・不明 / Other or unknown
+    validations:
+      required: true
+
+  - type: input
+    id: occurred_at
+    attributes:
+      label: 発生時刻とタイムゾーン / Time and time zone
+      description: ログとの照合に使います。おおよその時刻でも構いません。
+      placeholder: "2026-08-29 20:39 JST"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 問題の概要 / Summary
+      description: 何が起きたかを短く記載してください。
+      placeholder: "相手は表示されたが、短文が送信済みのまま配達済みにならなかった。"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 再現手順 / Steps to reproduce
+      description: 操作を順番に記載してください。
+      placeholder: |
+        1. 両端末でBLEのみに設定
+        2. 一方を再起動
+        3. 相手が表示された後に短文を送信
+        4. 配達済みにならない
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した結果 / Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 実際の結果 / Actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: peer_device
+    attributes:
+      label: 相手側端末の情報 / Peer device
+      description: 分かれば、相手側の機種、Android版、アプリ版も記載してください。
+    validations:
+      required: false
+
+  - type: textarea
+    id: power_settings
+    attributes:
+      label: Bluetooth・権限・省電力設定 / Bluetooth, permissions, and battery settings
+      description: Bluetoothの状態、付近のデバイス権限、位置情報、アプリの電池最適化などを記載してください。
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: ログ・画像 / Logs and screenshots
+      description: 内容を確認・編集したデバッグログ、System Trace、スクリーンショットをここへドラッグしてください。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: 確認事項 / Confirmation
+      options:
+        - label: ログを添付する場合、秘密鍵や不要な個人情報が含まれていないことを確認しました。
+          required: true
+        - label: このアプリを緊急通報、救命、防災、その他失敗が重大な影響を与える連絡には使用していません。
+          required: true
