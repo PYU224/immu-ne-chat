@@ -1,6 +1,9 @@
 # HANDOFF.md — Immu(ne)Chat 開発引き継ぎ
 
-最終更新: 2026-08-17
+最終更新: 2026-08-29
+
+現行リリース候補: **0.1.0-alpha.1**（Android `versionCode 2`）
+基準: `main`（PR #9・#11・#12取込後）
 
 ---
 
@@ -55,6 +58,43 @@
 
 ---
 
+## 0.5 2026-08-29 現行ベースライン
+
+この節は、2026年8月25〜29日の実機ログとPR #9・#11・#12を反映した
+現在の入口です。古い調査記録と矛盾する場合は、この節、コード、自動テストの順で
+確認してください。
+
+- **配布状態**: 0.1.0-alpha.1はオニオンケット11向けの実験的プレリリース。
+  正式なストア署名版ではなく、CIが生成するのはDebug APK。
+- **実機確認**: 2026-08-28、Pixel 6a (Android 17) と
+  Xiaomi XIG03 (Android 15) のBLE-onlyで、双方向短文、配送ACK、起動後の
+  自動探索、片方の再起動後の再発見、画面消灯後の再接続・受信を確認。
+- **BLE所有権**: GATT server、advertiser、scannerをプロセス内の単一
+  `BleMeshService`が所有する。古いWebView／Plugin実体の`stop()`が
+  現在の所有者を停止してはならない。
+- **BLE READY境界**: announce readだけではREADYにしない。
+  CCCD descriptor writeが`GATT_SUCCESS`で完了した後にだけ
+  `peerReadyPublished`を出す。送信経路は`readyClientAddresses`に
+  含まれるGATTクライアント接続だけ。
+- **探索**: 起動直後は10秒の`DISCOVERY_BURST`、その後は
+  `LOW_POWER`＋5秒のreport delay。接続喪失時だけ15→30→60→120秒の
+  バックオフで短い高速探索へ戻し、READYが45秒安定すると初期化する。
+- **ACK**: 即時送信できない配送ACKは最大5分保持し、
+  2→5→10→30→60秒で再試行する。相手がREADYになった時も即時再試行する。
+- **TransportPolicy**: 設定を起動時の最初に確定し、許可されていない
+  BLE／WiFi Aware／Nostrの開始・送信・受信を`guard()`で拒否する。
+- **画面復元**: WebView再生成後はネイティブのREADYピア一覧を取得し直す。
+  LOW_POWERスキャンの次回通知だけを待たない。
+- **CI**: Pull Request、`main`／`review-chatgpt`へのpush、手動実行で、
+  JS回帰テスト、Kotlin純ロジック、型検査、Webビルド、Capacitor同期、
+  Android Debug APKビルドを行う。
+- **利用者報告**: アプリ版、端末、Android版、通信モード、発生時刻と
+  タイムゾーン、再現手順を必須情報とする。ログには公開鍵や通信識別子が
+  含まれ得るため、秘密鍵と不要な個人情報を除いてから共有する。
+
+配布説明は [RELEASE_NOTES.md](RELEASE_NOTES.md)、利用者向け変更履歴は
+[CHANGELOG.md](CHANGELOG.md) を参照してください。
+
 ## 1. 全体構成
 
 | 層 | ファイル | 役割 |
@@ -62,6 +102,7 @@
 | UI | `src/pages/chat/ChatPage.vue` | 会話画面。Markdown描画(DOMPurify)・OGP・添付 |
 | UI | `src/pages/discovery/DiscoveryPage.vue` | 近傍探索・接続リクエスト送信 |
 | 送信戦略 | `src/composables/useTransport.ts` | WiFi Aware → BLE → Nostr のフォールバック。**送信の唯一の入口** |
+| 経路制御 | `src/services/transportPolicy.ts` / `transportPolicyRules.ts` | 起動時モード確定・経路ごとの開始/送受信guard |
 | WiFi Aware | `src/composables/useWifiAware.ts` | NANチャンク分割/再組立・送信失敗通知 |
 | BLE | `src/services/bleMessaging.ts` | BLEプロトコルv3のペイロード組み立て |
 | BLE | `src/services/bleService.ts` | ネイティブBLEのラッパ・ピア表・アドレス解決 |
@@ -75,6 +116,8 @@
 | テスト | `tests/ble/` | BLE 1パケット予算 |
 | テスト | `tests/aware/` | WiFi Aware のチャンク数 |
 | テスト | `tests/kotlin/` | MeshProtocol の純ロジック（JVMで実行） |
+| テスト | `tests/transport-policy/` | 経路固定ルールとモード正規化 |
+| CI | `.github/workflows/transport-core.yml` | 全回帰テスト・Web/Androidビルド・Debug APK保存 |
 
 ### 1.1 データの流れ（送信）
 
@@ -182,6 +225,23 @@ ACKも遅れるため送信側のOutboxが再送を始め、重複受信 → 再
 過去に3系統に分裂し、暗号化なしの生送信・失敗の握り潰し（「所有者不明」による
 誤った送信済み表示）が発生しました（§5.2）。
 
+### I-7. BLE送信経路はREADYなGATTクライアントだけ
+
+> **受信用GATTサーバーで観測したアドレス、接続途中のアドレス、切断済みの
+> ランダムMACを送信経路として公開してはならない。**
+
+ネイティブの`readyClientAddresses`とJSの`getConnectedPeers()`を正とし、
+`useTransport`は非READYアドレスを能力マップからも除去します。
+READYはCCCD descriptor write成功後です。announce read直後ではありません。
+
+### I-8. TransportPolicy確定前に通信を開始しない ✅ルールテストあり
+
+> **起動時に保存済みモードを読み、`transportPolicy.configure()`を完了してから
+> BLE／WiFi Aware／Nostrを初期化する。**
+
+BLE-onlyでNostr探索が一瞬動く状態は、プライバシー設定違反です。
+各経路の入口でも`guard()`を残し、起動順序だけに依存しないでください。
+
 ---
 
 ## 3. 設計判断（変更前に理由を確認）
@@ -264,15 +324,23 @@ PSK は JS層(`getAwarePsk`)が NIP-44 会話鍵から導出するペア固有�
 ServerSocket は全インターフェースにバインドされるため、accept 側で
 リンクローカルIPv6以外を拒否しています。API 29+ 必須。
 
-### 3.6 BLEスキャンは「フィルタ付き + 3分毎の無条件再起動」
+### 3.6 BLEスキャンは「起動時バースト + 低電力 + 喪失時だけ再探索」
 
-- 旧方式「フィルタなし + 90秒無結果で再起動」は、HyperOS(Xiaomi)が
-  フィルタなしスキャン自体を絞め殺し（実測2分で8件）、生存検出の前提が崩壊。
-- フィルタ付きは省電力制限で優遇される代わりに「0件 = 相手不在(正常)」と
-  なり生存判定に使えないため、判定をやめ時間ベースにしました。
+サービスUUIDフィルタは維持します。現在の状態機械は次の通りです。
 
-**やってはいけないこと**: 「生存検出のためフィルタなしに戻す」（HyperOSで再死）、
-「定期再起動を消してすっきりさせる」（スタック静死からの回復手段が消える）。
+1. 起動直後は`DISCOVERY_BURST`（LOW_LATENCY）を10秒間実行
+2. その後は`LOW_POWER`へ移行し、5秒のreport delayで結果をまとめる
+3. 接続喪失・初回接続失敗時だけ探索バーストを予約
+4. 再探索間隔は15→30→60→120秒まで増加
+5. READY接続が45秒安定したらバックオフを15秒へ戻す
+
+Android 9+のスキャン開始頻度制限を避けるため、開始間隔は最低5秒です。
+LOW_POWER中は無線で発見済みでも画面反映が数秒遅れる場合があるため、
+WebView再生成時は`getConnectedPeers()`で既存READYピアを復元します。
+
+**やってはいけないこと**: 切断のたびに無条件でLOW_LATENCYを再開する、
+サービスUUIDフィルタを外す、画面復帰時にネイティブの既存ピアを捨てる。
+混雑環境ではスキャン頻度制限とGATT接続嵐を誘発します。
 
 ### 3.7 後方互換は原則として持たない
 
@@ -288,7 +356,7 @@ ServerSocket は全インターフェースにバインドされるため、acce
 
 ---
 
-## 4. 数値パラメータ（コードの写し・2026-08-15時点）
+## 4. 数値パラメータ（コードの写し・2026-08-29時点）
 
 ### 4.1 BLE
 
@@ -300,9 +368,14 @@ ServerSocket は全インターフェースにバインドされるため、acce
 | 書き込み完了待ち | `onCharacteristicWrite` を最大5秒 | `BleMeshService.kt` | 2026-08-16にリトライ方式から変更。GATT接続単位で直列化 |
 
 | ChunkAssembler上限 | 64chunks / 32groups / 512KB | `MeshProtocol.kt` | 不正パケットによるメモリ枯渇防止 |
-| GATT接続リトライ | 最大3回・2回目以降 autoConnect=true | `BleMeshService.kt` | status=133/147 対策 |
+| GATT接続試行 | 最大2回・2回目は5秒後かつ autoConnect=true | `BleMeshService.kt` | announce未取得・status=133等への対処 |
 | `BLE_ADDRESS_TTL_MS` | 90,000 | `useTransport.ts` | 能力マップ上のBLEアドレス有効期限 |
-| `MAX_BLE_FANOUT` | 2 | `useTransport.ts` | 同一pubkeyへ同時に送るアドレス数 |
+| `MAX_BLE_FANOUT` | 2 | `useTransport.ts` | 同一pubkeyへ同時に送るREADYアドレス数 |
+| 起動時探索バースト | 10,000ms | `BleMeshService.kt` | 起動直後だけLOW_LATENCY |
+| LOW_POWER report delay | 5,000ms | `BleMeshService.kt` | 結果をまとめて通知 |
+| 接続喪失時の探索バックオフ | 15→30→60→120秒 | `BleMeshService.kt` | 接続喪失のたびのスキャン嵐を防止 |
+| 安定接続リセット | 45,000ms | `BleMeshService.kt` | READYが継続した時だけバックオフ初期化 |
+| GATT失敗後のアドレス冷却 | 15→30→60→120秒 | `BleMeshService.kt` | 同じ死んだランダムMACへの連続接続を防止 |
 
 ### 4.2 WiFi Aware (NAN)
 
@@ -332,7 +405,9 @@ ServerSocket は全インターフェースにバインドされるため、acce
 |---|---|---|---|
 | `PENDING_TTL_MS` | 24h(既定) | `conversations.ts` | 保留キューの保持。設定で変更可 |
 | `ACK_TTL_MS` | 3h | `conversations.ts` | ACK待ちの保持 |
-| `ACK_QUEUE_MAX` | 5 | `conversations.ts` | ピアあたりのACK待ち件数 |
+| `ACK_QUEUE_MAX` | 5 | `conversations.ts` | ピアあたりのメッセージACK待ち件数 |
+| `ACK_PENDING_TTL_MS` | 300,000 | `App.vue` | 受信側が返せなかった配送ACKの保持 |
+| `ACK_RETRY_DELAYS_MS` | 2/5/10/30/60秒 | `App.vue` | 再接続までの配送ACK再試行 |
 | `RETRY_COOLDOWN_MS` | 120,000 | `conversations.ts` | 再送クールダウン |
 | `RETRY_MAX_PER_PEER` | 1 | `conversations.ts` | 1回の再送で送る件数 |
 | `LEGACY_SOCIAL_TS` | 1 | `conversations.ts` | 旧形式からの移行時刻。**`Date.now()`にしてはいけない**（端末ごとに違う値になりLWWが壊れる） |
@@ -539,34 +614,75 @@ pubkeyの解決は数ミリ秒あとの `peerDiscovered` で成立する。**
 **教訓: Nostrの購読は常に過去を引き直す。
 再配達されて困る処理には、すべて重複排除か有効期限が要る。**
 
+### 5.14 受信用アドレスと送信用経路を混同した（2026-08-25）
+
+GATTサーバーで受信した相手アドレスを、そのまま送信可能なアドレスとして
+JSへ公開していました。切断後も古いランダムMACが残り、本文は届いても
+配送ACKが死んだ経路へ向かう状態でした。
+
+現在は受信観測を`routePublished=false`として記録し、送信先はREADYな
+GATTクライアント接続だけです。切断時は対応表から除去します。
+
+**教訓: 「相手から受信できた」と「こちらからそのアドレスへ書ける」は別状態。**
+
+### 5.15 CCCD完了前にREADYを公開した（2026-08-26）
+
+announce read直後に`peerFound`を出していたため、Outbox再送とdescriptor writeが
+競合し`WRITE_BUSY`になりました。またWebView／Pluginの再生成でBLEエンジンが
+多重化し、同一サービスUUIDが複数見える事象も発生しました。
+
+現在はプロセス内所有者を1つにし、
+`descriptorWriteQueued → descriptorWrite status=0 → peerReadyPublished`
+の順でのみREADYを公開します。
+
+**教訓: 非同期GATT操作の開始は完了ではない。READYはcallback成功後に立てる。**
+
+### 5.16 APK世代をログだけで識別できなかった（2026-08-26）
+
+修正後の試験として提出されたログに、新実装固有のイベントが無く、
+別世代APKの可能性を排除できませんでした。0.1.0-alpha.1から
+`versionName`と`versionCode`をプレリリース単位で更新します。
+
+**教訓: 不具合報告にはアプリ版、Build identity、発生時刻を必ず含める。**
+
 ## 6. テスト
 
 ### 6.1 自動テスト
 
+通常は次の2コマンドで確認します。
+
 ```bash
-# フォロー/ブロックの永続化・LWW同期
-node tests/social/build.mjs
-node tests/social/social.test.mjs      # → PASS 23
-
-# BLE 1パケット予算
-node tests/ble/wire.test.mjs           # → PASS 15
-
-# WiFi Aware のチャンク数
-node tests/aware/chunks.test.mjs       # → PASS 12
-
-# MeshProtocol の純ロジック(Kotlin・JVMのみで動く)
-powershell -ExecutionPolicy Bypass -File tests\kotlin\run.ps1   # → PASS 22
-
-# 型・ビルド
-npm run build                          # vue-tsc --noEmit + vite build
+npm ci
+npm test        # Social 32 / TransportPolicy 6 / BLE 15 / Aware 18
+npm run build   # vue-tsc --noEmit + vite build
 ```
 
-`tests/social/bundle.mjs` は生成物です（`.gitignore` 済み）。
+Kotlin純ロジックはOS別ランナーがあります。
 
-**テストを変更するときは「旧実装で落ちるか」も必ず確認してください。**
+```bash
+# Linux / macOS / GitHub Actions
+bash tests/kotlin/run.sh                 # PASS 22
+
+# Windows / PowerShell
+powershell -ExecutionPolicy Bypass -File tests\kotlin\run.ps1   # PASS 22
+```
+
+Android全体は次で確認します。
+
+```bash
+npx cap sync android
+cd android
+bash ./gradlew assembleDebug --stacktrace
+```
+
+GitHub Actionsの`Transport core`は、Pull Request、
+`main`／`review-chatgpt`へのpush、手動実行で上記を自動化し、
+成功時に`immunechat-debug-apk`を保存します。2026-08-28のCIでは
+全テスト、Webビルド、Android `assembleDebug`が成功しています。
+
+`tests/social/bundle.mjs`と`tests/transport-policy/bundle.mjs`は生成物です。
+**テストを変更するときは「旧実装で落ちるか」も確認してください。**
 落ちないテストはバグを守っていません。
-社会テストは修正前のコードに対して 23件中8件、
-BLEテストは W1/W2 が落ちることを確認済みです。
 
 ### 6.2 実機での受け入れ確認
 
@@ -613,14 +729,18 @@ BLEテストは W1/W2 が落ちることを確認済みです。
 
 #### 死点の切り分け
 
-11. **BLE接続チェーン** — `chain:` イベント
-    (scanResult→connecting→connected→mtu→servicesDiscovered→announceRead)。
-    途中で止まればそこが死点。
-12. **BLE書き込み** — `chain:writeEnqueued` → `chain:writeAcked` が揃うこと。
-    `writeEnqueued` だけなら**送信成功と表示されているのに届いていない**。
-    `chain:writeFail reason=...` が失敗理由。
-    ※ このイベントは `KOTLIN_PATCH.md` P-2 適用後に出ます。
-13. **スキャン生存** — `scanHeartbeat` の total が増え続けること。
+11. **BLE接続チェーン** — `chain:`イベントが
+    scanResult→connecting→connected→mtu→servicesDiscovered→announceReadへ進むこと。
+12. **READY境界** — `identityAwaitingReady`の後に
+    `descriptorWriteQueued`→`descriptorWrite status=0`→
+    `peerReadyPublished`となること。公開前に送信が始まってはいけない。
+13. **BLE書き込み** — `chain:writeEnqueued`→`chain:writeAcked`が揃うこと。
+    `chain:writeFail reason=...`が失敗理由。
+14. **再探索** — 切断後に`linkLossBurstScheduled`→
+    `linkLossBurstStart`が出ること。短時間に連続開始してはいけない。
+15. **ACK回復** — 即時送信できなければ`ack queued for retry`、
+    再接続後に`peer ready — retrying queued ACK`が出ること。
+16. **スキャン生存** — `scanHeartbeat`のtotalとphaseを確認する。
 
 ---
 
@@ -642,12 +762,13 @@ BLEテストは W1/W2 が落ちることを確認済みです。
 `subscribeMany` に配列を渡していたことが原因だった（§5.9）。
 2026-08-16の修正で解決を実機確認済み。
 
-### B. BLE: チャンク経路が動作しない
+### B. BLE: チャンク経路は未検証
 
-実機で一度も成功していません。3回リトライしてすべて失敗します。
-**失敗理由がログに残らない**ため未確定です。
-`KOTLIN_PATCH.md` P-2 の計装を入れて `chain:writeFail reason=` を取得すれば
-確定します（`WRITE_BUSY` なら書き込みの直列化、`DEVICE_NOT_BONDED` なら別の話）。
+短文の単発GATT書き込みは実機確認済みですが、509Bを超えるBLEチャンク経路は
+信頼できる成功例がありません。現在は`chain:writeFail reason=`まで記録できるため、
+再現時は「何チャンク目」「write enqueue/ack/fail」「切断status」を揃えてください。
+
+修正確認が終わるまで、長文や添付がBLEだけで確実に届くとは扱いません。
 
 ### C. `wifiAwareReady` が画面遷移で上書きされる
 
@@ -704,6 +825,26 @@ zero-import で確認済み（`stores/contacts.ts` は2026-08-15に削除済み�
 **import がゼロの Pinia ストアや Vue コンポーネントは到達不能が確定**します。
 判断は作者に委ねます。
 
+### J. 多人数・混雑環境の上限が未検証
+
+同時に多数の広告が見える状況で、GATT接続キュー、接続上限、スキャン頻度制限、
+CPU・電池消費がどう変化するかは未検証です。オニオンケット11の利用者ログでは、
+同時に見えたピア数と端末の省電力設定も記録してください。
+
+### K. 無線接続と画面表示の間に遅延がある
+
+2026-08-28の最終試験では、無線上の発見・READYはおおむね2秒以内でしたが、
+画面のピア一覧はさらに数秒遅れる場合がありました。まずログで
+scanResult／peerReadyPublishedの時刻を確認し、無線探索、GATT準備、JS復元、
+UI更新のどこが遅いかを分けてください。
+
+### L. 配布工程はDebug APK段階
+
+CIはDebug APKを生成しますが、正式なリリース署名、タグ、長期保管、
+再現可能ビルド、APKのSHA-256公開はまだ自動化していません。
+GitHub Releaseへ添付する際は、対象commitと同じCI artifactを使用し、
+SHA-256をRelease本文へ記録してください。
+
 ---
 
 ## 8. 環境
@@ -711,8 +852,10 @@ zero-import で確認済み（`stores/contacts.ts` は2026-08-15に削除済み�
 - **テスト端末**: Redmi 12 5G (XIG03, Android 15) / Pixel 6a (Android 17)。
   どちらも WiFi Aware 対応確認済。Headwolf Hpad5 は未確認。
 - **ビルド**: `npm run build` → `npx cap sync android` → Android Studio
-- **Kotlin はCI/自動検証なし**。変更したら必ず実機ビルドで確認してください。
-  AIに依頼した場合、Kotlin部分は**コンパイル検証されていません**。
+- **CI**: JS回帰テスト、Kotlin純ロジック、型検査、Webビルド、Capacitor同期、
+  Android `assembleDebug`を自動実行。CI成功は実機通信成功を保証しないため、
+  BLE状態機械の変更後はPixel/Xiaomiの実機確認も行う。
 - **デバッグログ**: アプリ内のデバッグ画面からエクスポート。
-  `_env` / `_diagnostics` / `logs` を含むJSON。
-  セッションが複数含まれるので `sessionId` で絞ること。
+  `_env` / `_diagnostics` / `logs` を含むJSON。アプリ版、Build identity、端末、
+  Android版、通信モード、発生時刻とタイムゾーンを報告に添える。
+  セッションが複数含まれるので `sessionId` で絞ること。秘密鍵は提出しない。
