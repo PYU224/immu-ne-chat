@@ -1,0 +1,180 @@
+name: Signed Android release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: signed-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish signed APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Confirm tag belongs to main
+        shell: bash
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Release tag must point to a commit contained in main." >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: jetbrains
+          java-version: '21'
+          cache: gradle
+
+      - name: Confirm release version
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          const tag = process.env.GITHUB_REF_NAME;
+          const packageVersion = require('./package.json').version;
+          const gradle = fs.readFileSync('android/app/build.gradle', 'utf8');
+          const match = gradle.match(/versionName\s+["']([^"']+)["']/);
+
+          if (!match) {
+            throw new Error('versionName was not found in android/app/build.gradle');
+          }
+
+          const androidVersion = match[1];
+          const expectedTag = `v${androidVersion}`;
+          if (tag !== expectedTag || packageVersion !== androidVersion) {
+            throw new Error(
+              `Version mismatch: tag=${tag}, Android=${androidVersion}, package.json=${packageVersion}`
+            );
+          }
+          NODE
+
+      - name: Restore release keystore and verify alias
+        shell: bash
+        env:
+          IMMUNECHAT_KEYSTORE_BASE64: ${{ secrets.IMMUNECHAT_KEYSTORE_BASE64 }}
+          IMMUNECHAT_KEYSTORE_PASSWORD: ${{ secrets.IMMUNECHAT_KEYSTORE_PASSWORD }}
+          IMMUNECHAT_KEY_ALIAS: ${{ secrets.IMMUNECHAT_KEY_ALIAS }}
+          IMMUNECHAT_KEY_PASSWORD: ${{ secrets.IMMUNECHAT_KEY_PASSWORD }}
+        run: |
+          : "${IMMUNECHAT_KEYSTORE_BASE64:?Missing IMMUNECHAT_KEYSTORE_BASE64}"
+          : "${IMMUNECHAT_KEYSTORE_PASSWORD:?Missing IMMUNECHAT_KEYSTORE_PASSWORD}"
+          : "${IMMUNECHAT_KEY_ALIAS:?Missing IMMUNECHAT_KEY_ALIAS}"
+          : "${IMMUNECHAT_KEY_PASSWORD:?Missing IMMUNECHAT_KEY_PASSWORD}"
+
+          export KEYSTORE_PATH="$RUNNER_TEMP/immunechat-release.p12"
+          python - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          encoded = ''.join(os.environ['IMMUNECHAT_KEYSTORE_BASE64'].split())
+          Path(os.environ['KEYSTORE_PATH']).write_bytes(base64.b64decode(encoded, validate=True))
+          PY
+          chmod 600 "$KEYSTORE_PATH"
+
+          keytool -list \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$IMMUNECHAT_KEYSTORE_PASSWORD" \
+            -alias "$IMMUNECHAT_KEY_ALIAS" >/dev/null
+
+          echo "IMMUNECHAT_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run regression tests
+        run: npm test
+
+      - name: Type-check and build web app
+        run: npm run build
+
+      - name: Synchronize Capacitor Android project
+        run: npx cap sync android
+
+      - name: Build signed release APK
+        working-directory: android
+        env:
+          IMMUNECHAT_KEYSTORE_PASSWORD: ${{ secrets.IMMUNECHAT_KEYSTORE_PASSWORD }}
+          IMMUNECHAT_KEY_ALIAS: ${{ secrets.IMMUNECHAT_KEY_ALIAS }}
+          IMMUNECHAT_KEY_PASSWORD: ${{ secrets.IMMUNECHAT_KEY_PASSWORD }}
+        run: bash ./gradlew assembleRelease --stacktrace
+
+      - name: Verify and package signed APK
+        id: package
+        shell: bash
+        run: |
+          SOURCE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$SOURCE_APK" ]]; then
+            echo "Signed release APK was not generated." >&2
+            exit 1
+          fi
+
+          mapfile -t APK_SIGNERS < <(find "$ANDROID_SDK_ROOT/build-tools" -type f -name apksigner | sort -V)
+          if (( ${#APK_SIGNERS[@]} == 0 )); then
+            echo "apksigner was not found." >&2
+            exit 1
+          fi
+          APK_SIGNER="${APK_SIGNERS[${#APK_SIGNERS[@]}-1]}"
+          "$APK_SIGNER" verify --verbose --print-certs "$SOURCE_APK"
+
+          mkdir -p release
+          RELEASE_APK="release/ImmuneChat-${GITHUB_REF_NAME}.apk"
+          cp "$SOURCE_APK" "$RELEASE_APK"
+          sha256sum "$RELEASE_APK" > "${RELEASE_APK}.sha256"
+          echo "apk=$RELEASE_APK" >> "$GITHUB_OUTPUT"
+          echo "checksum=${RELEASE_APK}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: immunechat-${{ github.ref_name }}-signed
+          path: |
+            ${{ steps.package.outputs.apk }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_APK: ${{ steps.package.outputs.apk }}
+          RELEASE_CHECKSUM: ${{ steps.package.outputs.checksum }}
+        run: |
+          args=(
+            release create "$GITHUB_REF_NAME"
+            "$RELEASE_APK"
+            "$RELEASE_CHECKSUM"
+            --verify-tag
+            --generate-notes
+            --title "ImmuneChat $GITHUB_REF_NAME"
+          )
+
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+
+          gh "${args[@]}"
