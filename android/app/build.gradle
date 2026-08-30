@@ -1,6 +1,19 @@
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
 
+// Release signing values are supplied by GitHub Actions or the local shell.
+// No keystore path or password is stored in the repository.
+def releaseKeystorePath = System.getenv('IMMUNECHAT_KEYSTORE_PATH')
+def releaseKeystorePassword = System.getenv('IMMUNECHAT_KEYSTORE_PASSWORD')
+def releaseKeyAlias = System.getenv('IMMUNECHAT_KEY_ALIAS')
+def releaseKeyPassword = System.getenv('IMMUNECHAT_KEY_PASSWORD')
+def releaseSigningConfigured = [
+    releaseKeystorePath,
+    releaseKeystorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+].every { value -> value != null && !value.trim().isEmpty() }
+
 android {
     namespace = "chat.immunechat.app"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -20,8 +33,21 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            release {
+                storeFile file(releaseKeystorePath)
+                storePassword releaseKeystorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
