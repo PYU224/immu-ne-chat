@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 concurrency:
   group: signed-release-${{ github.ref }}
@@ -25,7 +26,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Confirm tag belongs to main
+      - name: Confirm source belongs to main
         shell: bash
         run: |
           git fetch origin main
@@ -48,10 +49,12 @@ jobs:
           cache: gradle
 
       - name: Confirm release version
+        id: version
         shell: bash
         run: |
           node <<'NODE'
           const fs = require('fs');
+          const event = process.env.GITHUB_EVENT_NAME;
           const tag = process.env.GITHUB_REF_NAME;
           const packageVersion = require('./package.json').version;
           const gradle = fs.readFileSync('android/app/build.gradle', 'utf8');
@@ -63,11 +66,13 @@ jobs:
 
           const androidVersion = match[1];
           const expectedTag = `v${androidVersion}`;
-          if (tag !== expectedTag || packageVersion !== androidVersion) {
+          if (packageVersion !== androidVersion || (event === 'push' && tag !== expectedTag)) {
             throw new Error(
               `Version mismatch: tag=${tag}, Android=${androidVersion}, package.json=${packageVersion}`
             );
           }
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${androidVersion}\n`);
           NODE
 
       - name: Restore release keystore and verify alias
@@ -124,6 +129,8 @@ jobs:
       - name: Verify and package signed APK
         id: package
         shell: bash
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           SOURCE_APK="android/app/build/outputs/apk/release/app-release.apk"
           if [[ ! -f "$SOURCE_APK" ]]; then
@@ -140,7 +147,12 @@ jobs:
           "$APK_SIGNER" verify --verbose --print-certs "$SOURCE_APK"
 
           mkdir -p release
-          RELEASE_APK="release/ImmuneChat-${GITHUB_REF_NAME}.apk"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            RELEASE_LABEL="$GITHUB_REF_NAME"
+          else
+            RELEASE_LABEL="v${APP_VERSION}-dry-run-${GITHUB_RUN_NUMBER}"
+          fi
+          RELEASE_APK="release/ImmuneChat-${RELEASE_LABEL}.apk"
           cp "$SOURCE_APK" "$RELEASE_APK"
           sha256sum "$RELEASE_APK" > "${RELEASE_APK}.sha256"
           echo "apk=$RELEASE_APK" >> "$GITHUB_OUTPUT"
@@ -156,6 +168,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub release
+        if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
