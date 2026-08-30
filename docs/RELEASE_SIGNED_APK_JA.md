@@ -41,6 +41,8 @@ git push origin v0.1.0-alpha.2
 
 `-alpha`や`-beta`などを含むタグはPre-releaseとして公開し、それ以外はLatest releaseとして公開します。
 
+初回確認やSecrets変更後は、GitHubの`Actions`から`Signed Android release`を選び、`Run workflow`で手動実行できます。手動実行では署名済みAPKをActions artifactとして生成しますが、タグやGitHub Releaseは作成しません。
+
 ## 安全装置
 
 - `main`に含まれないコミットへのタグでは公開しません。
