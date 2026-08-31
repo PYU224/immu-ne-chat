@@ -55,10 +55,11 @@ jobs:
       - name: Synchronize Capacitor Android project
         run: npx cap sync android
 
-      - name: Build debug APK
+      - name: Build debug and unsigned release APKs
         working-directory: android
+        # Releaseも組み立て、署名付きRelease workflowより前にManifest・resource問題を検出する。
         # Repository内のgradlewに実行bitがない環境でも同じようにビルドする。
-        run: bash ./gradlew assembleDebug --stacktrace
+        run: bash ./gradlew assembleDebug assembleRelease --stacktrace
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
