@@ -1,8 +1,9 @@
-# ImmuneChat — オニオンケット11期間限定テスト公開
+# ImmuneChat — 実験的P2P Androidメッセンジャー
 
 [日本語](#日本語) | [English](#english)
 
 [![Transport core CI](https://github.com/PYU224/immu-ne-chat/actions/workflows/transport-core.yml/badge.svg?branch=main)](https://github.com/PYU224/immu-ne-chat/actions/workflows/transport-core.yml)
+[![Signed Android release](https://github.com/PYU224/immu-ne-chat/actions/workflows/signed-release.yml/badge.svg)](https://github.com/PYU224/immu-ne-chat/actions/workflows/signed-release.yml)
 
 <img src="sample.jpg" width="480">
 
@@ -16,68 +17,81 @@
 
 ### 概要
 
-ImmuneChatは、インターネット接続が不安定または利用できない状況でも、近くにいるAndroid端末同士でメッセージを交換することを目指した実験的なP2Pメッセンジャーです。
+ImmuneChatは、インターネット接続が不安定または利用できない状況でも、近くにいるAndroid端末同士でメッセージ交換を試みる実験的なP2Pメッセンジャーです。遠隔地との通信にはNostrリレーとインターネット接続を使用します。
 
-このAPKは、[オニオンケット11（2026年8月29日・30日）](https://onioncomic.market/)に合わせた期間限定のテスト公開版です。オニオンケット公式アプリではなく、主催者による保証・推奨を受けたものではありません。
+2026年8月29日・30日のオニオンケット11に合わせて最初の公開試験を行いました。イベント公式アプリではなく、主催者による保証・推奨を受けたものではありません。イベント終了後も一般的な実験版として開発を継続しています。
 
-**現在のテスト版:** 0.1.0-alpha.1（Android versionCode 2） — [リリース情報](RELEASE_NOTES.md) / [変更履歴](CHANGELOG.md) / [不具合を報告](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)
+**現在のテスト版:** 0.1.0-alpha.1（Android versionCode 2）
+
+- [リリース情報](RELEASE_NOTES.md)
+- [変更履歴](CHANGELOG.md)
+- [ロードマップ](ROADMAP.md)
+- [サポート範囲](SUPPORT.md)
+- [プライバシー](PRIVACY.md)
+- [セキュリティ](SECURITY.md)
+- [不具合を報告](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)
 
 ### 通信方式
 
-- **Bluetooth Low Energy（BLE）**：近くの端末の発見と短いメッセージの送受信
-- **Wi-Fi Aware（NAN）**：対応端末間の近距離通信。端末・OSによっては利用できません
-- **Nostr**：インターネットとリレーを利用する遠距離通信
+- **Bluetooth Low Energy（BLE）**：近くの端末の発見、短いメッセージ、制御情報
+- **Wi-Fi Aware（NAN）**：対応端末間の近距離通信。アクセスポイントは不要ですが、端末・OSの対応が必要です
+- **Nostr**：インターネットとリレーを使用する遠距離・非同期通信
 
-近距離通信を試す場合は、両方の端末で同じ通信モードを選んでください。BLEやWi-Fi Awareは、オンラインイベント上の離れた参加者同士を直接接続するものではありません。離れた場所との通信にはNostrとインターネット接続が必要です。
+近距離試験では両端末で同じ通信モードを選んでください。BLEやWi-Fi Awareは、離れた場所の端末を直接接続するものではありません。
 
-### 2026年8月28日時点で確認できたこと
+### 確認済みの範囲
 
-Google Pixel 6a（Android 17）とXiaomi XIG03（Android 15）の2台をBLEのみの設定で試験し、次を確認しています。
+2026年8月28日、Google Pixel 6a（Android 17）とXiaomi XIG03（Android 15）のBLE-only試験で次を確認しました。
 
-- 双方向の短文送信と受信確認
-- アプリ起動後の自動スキャンと相手の発見
-- 片方の端末を再起動した後の自動再発見
-- 画面消灯・スリープ後の再接続とメッセージ受信
+- 双方向の短文送信と配送ACK
+- 起動後の自動探索
+- 一方の端末を再起動した後の再発見
+- 画面消灯・スリープ後の再接続と受信
 
-今回のログではBLEの電波上の発見と接続はおおむね2秒以内に完了しましたが、画面への反映には数秒以上かかる場合があります。特にメーカー独自の省電力制御がある端末では挙動が異なる可能性があります。
+無線上の発見・READYはおおむね2秒以内でしたが、画面のピア一覧への反映にはさらに時間がかかる場合があります。メーカー独自の省電力制御によって挙動は変わります。
 
-### インストールと試し方
+### インストール
 
-1. このページからAPKをAndroid端末へダウンロードします。
-2. Androidの案内に従い、この配布元からのAPKインストールを一時的に許可します。
-3. ImmuneChatを起動し、Bluetooth、付近のデバイス、通知など、表示された必要権限を許可します。端末やAndroidの版によっては位置情報またはWi-Fi関連の権限も必要です。
-4. アカウントを作成または読み込みます。秘密鍵や復旧情報が表示された場合は、他人へ送らず安全に保管してください。
-5. 近くの2台で試す場合は、両方で同じ通信モード（最初は「BLEのみ」を推奨）を選びます。
-6. 相手が表示されるまで数秒待ち、接続・フォロー操作を行ってから短い文章を送ります。
-7. 「受信済み」などの配送状態を確認します。表示されない場合、相手が再接続した後に再送されることがあります。
+現在、ストア配布は行っていません。試験する場合は[GitHub Releases](https://github.com/PYU224/immu-ne-chat/releases)に添付された署名済みAPKを使用し、同時に公開されるSHA-256ファイルと照合してください。Actionsの一時artifactや第三者が再配布したAPKは、通常の利用者向け配布物ではありません。
 
-### うまく発見できない場合
+1. 通信する全端末を同じバージョンへ更新します。
+2. Androidの案内に従い、APKをインストールします。
+3. Bluetooth、付近のデバイス、通知、必要に応じてWi-Fi／位置情報の権限を許可します。
+4. アカウントを作成または読み込み、秘密鍵・復旧情報を安全に保管します。
+5. 最初の近距離試験では両端末を「BLEのみ」にします。
+6. 相手が表示された後、短い文章を送り、配送状態を確認します。
 
-- 両端末でBluetoothがオンになっているか確認してください。
-- 両端末で同じ通信モードが選ばれているか確認してください。
-- アプリを前面に表示したまま10〜30秒ほど待ってください。
-- Androidの「付近のデバイス」などの権限が拒否されていないか確認してください。
-- Xiaomi／HyperOSなどでバックグラウンド動作が止められる場合は、端末のアプリ別省電力設定を確認してください。
-- 改善しない場合は、アプリを終了して再度起動してください。データを残したい場合は、アンインストールしないでください。
-
-### セキュリティとプライバシー
-
-- メッセージ本文は各通信経路で共通のNIP-44暗号化層を通します。
-- ただし、この試験版は独立した第三者によるセキュリティ監査を受けていません。高い機密性が必要な用途には使用しないでください。
-- ImmuneChatはTor、VPN、OnionShareの代わりではなく、インターネット通信を自動的に匿名化するものでもありません。
-- BLEを有効にすると、近くの機器から端末の存在を観測される可能性があります。Nostr利用時は、リレーなどに通信時刻や接続元に関するメタデータが見える可能性があります。
-- デバッグログには端末機種、OS、権限状態、アカウント名・公開鍵、通信識別子などが含まれる場合があります。公開または他人へ送る前に内容を確認してください。
+アンインストールやアプリデータ消去を行うと、端末内のアカウント、会話、設定、ログが失われる場合があります。
 
 ### 既知の制限
 
-- 開発中の試験版であり、メッセージの到達、保存、再接続を保証しません。
-- 現在の実機確認は上記2機種が中心で、Android端末ごとの差が大きくあります。
-- 長文、画像、ファイル転送、Wi-Fi Aware、Nostr、複数人が密集した環境での負荷は、短文のBLE通信ほど十分に検証されていません。
-- 初回起動、アプリの完全終了後、画面復帰後には相手の表示まで時間がかかる場合があります。
-- 緊急通報、救命、防災、業務上必須の連絡など、失敗が人命・財産・権利に影響する用途には使用しないでください。
-- アンインストールすると、端末内のアカウント、会話、設定、ログが失われる場合があります。
+- 開発中のプレリリースであり、到達、保存、再接続を保証しません。
+- 長文、BLEチャンク、画像・ファイル転送、Wi-Fi Aware、Nostrは短文BLEほど検証されていません。
+- 日本語33文字を超えるAwareテキストが重いファイル転送経路へ回る問題を追跡中です。
+- 画像は現在Base64を含む本文として扱うため、大きく膨らみます。
+- 多人数が密集した環境の接続上限、輻輳、電池消費は未検証です。
+- BLEやWi-Fi Awareは端末の存在を近隣機器へ示す可能性があります。
+- Nostrリレーやネットワーク提供者から、通信時刻などのメタデータが見える可能性があります。
+- 独立した第三者セキュリティ監査を受けていません。
+- Tor、VPN、OnionShareの代わりにはなりません。
+- 緊急通報、救命、防災、その他失敗が重大な影響を与える通信には使用しないでください。
 
-[不具合報告フォーム](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)には、端末名、Androidの版、アプリ版、選択した通信モード、発生時刻とタイムゾーン、再現手順を記載してください。デバッグログを送る場合は、個人情報や識別子が含まれていないか先に確認し、秘密鍵は絶対に提出しないでください。
+### 開発
+
+必要環境はNode.js 24、JDK 21、Android SDKです。
+
+```bash
+npm ci
+npm test
+npm run build
+npx cap sync android
+cd android
+./gradlew assembleDebug assembleRelease
+```
+
+Pull Requestと`main`へのpushでは、回帰テスト、Kotlin純ロジック、型検査、Webビルド、Capacitor同期、Debug／unsigned Release APKビルドを実行します。手動実行または`v*`タグでは、登録済みのリリース鍵を使って署名済みAPKとSHA-256を生成します。
+
+プロジェクトのライセンスと公開配布方針は現在検討中です。決定は[Issue #26](https://github.com/PYU224/immu-ne-chat/issues/26)で追跡します。
 
 ---
 
@@ -85,65 +99,38 @@ Google Pixel 6a（Android 17）とXiaomi XIG03（Android 15）の2台をBLEの�
 
 ### Overview
 
-ImmuneChat is an experimental peer-to-peer messenger intended to exchange messages between nearby Android devices when Internet access is unreliable or unavailable.
+ImmuneChat is an experimental peer-to-peer Android messenger intended to exchange messages between nearby devices when Internet access is unreliable or unavailable. Remote communication uses Nostr relays and requires Internet access.
 
-This APK is a temporary test release for [Onionket 11, held on August 29–30, 2026](https://onioncomic.market/). It is not an official Onionket app and is not guaranteed or endorsed by the event organizers.
+The first public test was held around Onionket 11 on August 29–30, 2026. ImmuneChat was not an official event app and was not endorsed by the organizers. Development continues as a general experimental pre-release after the event.
 
-**Current test version:** 0.1.0-alpha.1 (Android versionCode 2) — [Release notes](RELEASE_NOTES.md) / [Changelog](CHANGELOG.md) / [Report a bug](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)
+**Current test version:** 0.1.0-alpha.1 (Android versionCode 2)
+
+See the [release notes](RELEASE_NOTES.md), [changelog](CHANGELOG.md), [roadmap](ROADMAP.md), [support policy](SUPPORT.md), [privacy notice](PRIVACY.md), and [security policy](SECURITY.md).
 
 ### Transports
 
-- **Bluetooth Low Energy (BLE):** nearby peer discovery and short messages
-- **Wi-Fi Aware (NAN):** nearby communication between supported devices; availability depends on the device and OS
-- **Nostr:** long-distance communication through Internet relays
+- **Bluetooth Low Energy (BLE):** nearby discovery, short messages, and control data
+- **Wi-Fi Aware (NAN):** nearby communication without an access point on supported Android devices
+- **Nostr:** remote and asynchronous communication over Internet relays
 
-For nearby testing, select the same transport mode on both devices. BLE and Wi-Fi Aware do not connect physically distant participants merely because they are attending the same online event. Remote communication requires Nostr and an Internet connection.
+Use the same transport mode on both devices for nearby testing.
 
-### Verified as of August 28, 2026
+### Verified baseline
 
-The following were tested in BLE-only mode between a Google Pixel 6a running Android 17 and a Xiaomi XIG03 running Android 15:
+On August 28, 2026, bidirectional short-text delivery, delivery acknowledgements, automatic discovery, rediscovery after restarting one device, and reconnection after screen-off were verified between a Google Pixel 6a running Android 17 and a Xiaomi XIG03 running Android 15 in BLE-only mode.
 
-- Bidirectional short-text delivery and delivery acknowledgements
-- Automatic scanning and peer discovery after launch
-- Automatic rediscovery after restarting one device
-- Reconnection and message reception after screen-off/sleep
+### Installation
 
-In this test, radio discovery and connection completed within roughly two seconds, but the peer list may take several more seconds to update on screen. Behavior may differ on devices with aggressive vendor-specific power management.
+There is no app-store distribution yet. Testers should use a signed APK attached to [GitHub Releases](https://github.com/PYU224/immu-ne-chat/releases) and compare it with the published SHA-256 file. Temporary Actions artifacts and third-party APK mirrors are not normal user releases.
 
-### Install and try it
+Update every participating device to the same version, grant the requested Android permissions, and use BLE-only mode for the first nearby test. Uninstalling or clearing app data may remove local identities, conversations, settings, and logs.
 
-1. Download the APK from this page to an Android device.
-2. Follow Android's prompt to temporarily allow APK installation from this source.
-3. Launch ImmuneChat and grant the requested Bluetooth, Nearby devices, and notification permissions. Depending on the device and Android version, location or Wi-Fi permissions may also be required.
-4. Create or import an account. If a private key or recovery information is shown, keep it private and store it safely.
-5. For a nearby two-device test, select the same transport mode on both devices. **BLE only** is recommended for the first test.
-6. Wait a few seconds for the peer to appear, complete the connection/follow step, and send a short text message.
-7. Check the delivery state. If acknowledgement is delayed, the app may retry after the peer reconnects.
+### Limitations
 
-### If peers are not discovered
+ImmuneChat is an unaudited experimental pre-release. Long messages, attachments, Wi-Fi Aware, Nostr, dense environments, congestion, and battery use require more testing. It is not a replacement for Tor, a VPN, OnionShare, emergency communications, or any system whose failure could affect life, property, or legal rights.
 
-- Confirm that Bluetooth is enabled on both devices.
-- Confirm that both devices use the same transport mode.
-- Keep the app in the foreground and wait 10–30 seconds.
-- Check that Android's Nearby devices and related permissions have not been denied.
-- If Xiaomi/HyperOS or another vendor stops background activity, review the per-app battery settings.
-- If the problem continues, close and relaunch the app. Do not uninstall it if you need to preserve local data.
+### Development
 
-### Security and privacy
+Node.js 24 and JDK 21 are required. CI runs regression tests, Kotlin protocol tests, the web build, Capacitor synchronization, and Android Debug/Release builds. The signed-release workflow creates a signed APK and SHA-256 file for manual dry-runs or `v*` tags.
 
-- Message content passes through a shared NIP-44 encryption layer on every transport.
-- This test build has not received an independent third-party security audit. Do not use it for highly sensitive communication.
-- ImmuneChat is not a replacement for Tor, a VPN, or OnionShare, and it does not automatically anonymize Internet traffic.
-- Enabling BLE may reveal the presence of a nearby device. When using Nostr, relays and network providers may observe metadata such as timing and connection information.
-- Debug logs may contain the device model, OS version, permission state, account name/public key, and communication identifiers. Review logs before publishing or sharing them.
-
-### Known limitations
-
-- This is an experimental pre-release build. Message delivery, storage, and reconnection are not guaranteed.
-- Most physical-device testing currently uses the two models listed above; Android behavior varies significantly by device.
-- Long messages, images, file transfer, Wi-Fi Aware, Nostr, and dense multi-user environments have not been tested as thoroughly as short BLE messages.
-- Initial launch, a full app restart, or wake from screen-off may delay peer display.
-- Do not rely on this app for emergency calls, life-safety use, disaster response, or any communication whose failure could affect life, property, or legal rights.
-- Uninstalling the app may remove local accounts, conversations, settings, and logs.
-
-Use the [bug report form](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml) and include the device model, Android version, app version, selected transport mode, approximate time with time zone, and reproduction steps. Before sharing a debug log, check it for personal information and identifiers. Never submit a private key.
+Licensing and public distribution are being decided in [Issue #26](https://github.com/PYU224/immu-ne-chat/issues/26).
