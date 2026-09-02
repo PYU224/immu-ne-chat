@@ -4,6 +4,20 @@
 
 This file records user-facing changes. See [HANDOFF.md](HANDOFF.md) for engineering decisions and [RELEASE_NOTES.md](RELEASE_NOTES.md) for distribution notes.
 
+## [Unreleased] - 2026-09-02
+
+### Added
+
+- 一般公開後の開発段階とIssue優先順位を示すROADMAP
+- SECURITY、PRIVACY、SUPPORTの各方針文書
+- HANDOFFの未解決事項を追跡するGitHub Issues
+
+### Changed
+
+- READMEとRelease Notesを、オニオンケット11期間限定版から継続開発中の実験版へ更新
+- HANDOFFへNode.js 24、署名済みRelease APK、SHA-256、タグ連動GitHub Releaseの現行工程を反映
+- HANDOFF §7をGitHub Issuesへの設計背景・索引として整理
+
 ## [0.1.0-alpha.1] - 2026-08-29
 
 オニオンケット11期間中の公開試験に使用する、Android向け実験的プレリリースです。

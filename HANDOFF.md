@@ -1,6 +1,6 @@
 # HANDOFF.md — Immu(ne)Chat 開発引き継ぎ
 
-最終更新: 2026-08-29
+最終更新: 2026-09-02
 
 現行リリース候補: **0.1.0-alpha.1**（Android `versionCode 2`）
 基準: `main`（2026-08-25以降のBLE経路・エンジン修正とCI拡張を反映）
@@ -58,14 +58,18 @@
 
 ---
 
-## 0.5 2026-08-29 現行ベースライン
+## 0.5 2026-09-02 現行ベースライン
 
-この節は、2026年8月25〜29日の実機ログと現行`main`を反映した
+この節は、2026年8月25〜31日の実機ログ、署名済みRelease工程、現行`main`を反映した
 現在の入口です。古い調査記録と矛盾する場合は、この節、コード、自動テストの順で
 確認してください。
 
-- **配布状態**: 0.1.0-alpha.1はオニオンケット11向けの実験的プレリリース。
-  正式なストア署名版ではなく、CIが生成するのはDebug APK。
+- **配布状態**: 0.1.0-alpha.1はオニオンケット11で最初の公開試験を行った
+  実験的プレリリース。イベント終了後も一般的な開発版として継続する。
+  Pull RequestではDebug／unsigned Release APKを組み立て、`Signed Android release`
+  は登録済み鍵による署名済みAPKとSHA-256を生成する。2026-08-31にmanual
+  dry-run成功。対応する`v*`タグではGitHub Releaseを自動作成する。
+  ストア配布は未開始。
 - **実機確認**: 2026-08-28、Pixel 6a (Android 17) と
   Xiaomi XIG03 (Android 15) のBLE-onlyで、双方向短文、配送ACK、起動後の
   自動探索、片方の再起動後の再発見、画面消灯後の再接続・受信を確認。
@@ -85,15 +89,20 @@
   BLE／WiFi Aware／Nostrの開始・送信・受信を`guard()`で拒否する。
 - **画面復元**: WebView再生成後はネイティブのREADYピア一覧を取得し直す。
   LOW_POWERスキャンの次回通知だけを待たない。
-- **CI**: Pull Request、`main`／`review-chatgpt`へのpush、手動実行で、
-  JS回帰テスト、Kotlin純ロジック、型検査、Webビルド、Capacitor同期、
-  Android Debug APKビルドを行う。
+- **CI**: Node.js 24／JDK 21を使用する。`transport-core.yml`はPull Request、
+  `main`／`review-chatgpt`へのpush、手動実行で、JS回帰テスト、Kotlin純ロジック、
+  型検査、Webビルド、Capacitor同期、Android Debug／unsigned Release APKビルドを行う。
+  `signed-release.yml`はrelease environmentのSecretsを使い、署名検証、APK、
+  SHA-256、タグ連動GitHub Releaseを扱う。
 - **利用者報告**: アプリ版、端末、Android版、通信モード、発生時刻と
   タイムゾーン、再現手順を必須情報とする。ログには公開鍵や通信識別子が
   含まれ得るため、秘密鍵と不要な個人情報を除いてから共有する。
 
 配布説明は [RELEASE_NOTES.md](RELEASE_NOTES.md)、利用者向け変更履歴は
-[CHANGELOG.md](CHANGELOG.md) を参照してください。
+[CHANGELOG.md](CHANGELOG.md)、現在の作業順は [ROADMAP.md](ROADMAP.md) と
+[GitHub Issues](https://github.com/PYU224/immu-ne-chat/issues) を参照してください。
+利用者向け方針は [SUPPORT.md](SUPPORT.md)、[PRIVACY.md](PRIVACY.md)、
+[SECURITY.md](SECURITY.md) に分離しています。
 
 ## 1. 全体構成
 
@@ -746,7 +755,15 @@ GitHub Actionsの`Transport core`は、Pull Request、
 
 ## 7. 未解決の課題
 
+実際の作業状態、優先度、完了条件はGitHub Issuesを正とします。この節は設計背景と
+実機記録を残すための要約です。Phase 1の順序は #18 → #17 → #21 → #20 です。
+
+- ストア提出、公開範囲、ライセンス: [#26](https://github.com/PYU224/immu-ne-chat/issues/26)
+
+
 ### A. WiFi Aware: 通常テキストが TCP DataPath に落ちる（I-2違反）
+
+追跡: [#21](https://github.com/PYU224/immu-ne-chat/issues/21)
 
 `AWARE_MAX_SEALED_BYTES = 256` と `MAX_DATA_FOLLOWUP_CHUNKS = 2` により、
 **日本語33文字超の通常テキストがファイル転送経路に回されています。**
@@ -764,6 +781,8 @@ GitHub Actionsの`Transport core`は、Pull Request、
 
 ### B. BLE: チャンク経路は未検証
 
+追跡: [#19](https://github.com/PYU224/immu-ne-chat/issues/19)
+
 短文の単発GATT書き込みは実機確認済みですが、509Bを超えるBLEチャンク経路は
 信頼できる成功例がありません。現在は`chain:writeFail reason=`まで記録できるため、
 再現時は「何チャンク目」「write enqueue/ack/fail」「切断status」を揃えてください。
@@ -772,11 +791,15 @@ GitHub Actionsの`Transport core`は、Pull Request、
 
 ### C. `wifiAwareReady` が画面遷移で上書きされる
 
+追跡: [#18](https://github.com/PYU224/immu-ne-chat/issues/18)
+
 `ChatPage.onMounted` が毎回 `initTransport()` を呼び、`checkAwareAvailability()`
 の結果を代入します。Xiaomi の「起動直後だけ unavailable」事象と噛み合うと
 aware 経路が黙って無効化されえます（§3.1）。
 
 ### D. 相互フォローが成立しない
+
+追跡: [#17](https://github.com/PYU224/immu-ne-chat/issues/17)
 
 - `DiscoveryPage.sendRequest()` は `follow()` を**呼んでいません**。
   申請側が相手をフォローするのは、承認パケット(`ca`)が返ってきた時だけです。
@@ -798,12 +821,16 @@ B' を参照。
 
 ### H. Outboxの再送が止まらない相手がいる
 
+追跡: [#20](https://github.com/PYU224/immu-ne-chat/issues/20)
+
 ACKを返さない相手（旧クライアント等）宛のメッセージは、期限（既定24時間）まで
 2分ごとに再送され続けます。受信側は重複排除するので実害は薄いですが、
 トラフィックは増えます。ブロック時のACK返し（§5.11）は、この性質を
 逆手に取った対処です。
 
 ### I. 画像がBase64のままメッセージ本文に載っている
+
+追跡: [#22](https://github.com/PYU224/immu-ne-chat/issues/22)
 
 89KBの画像が、画像Base64(119KB) → 暗号文の文字列表現(159KB) →
 Capacitor Bridge用に再Base64(212KB) と膨らみます。
@@ -814,6 +841,8 @@ Capacitor Bridge用に再Base64(212KB) と膨らみます。
 Outboxにはファイル本体ではなくURIと状態だけを持たせます。
 
 ### G. 到達不能なコードが残っている
+
+追跡: [#25](https://github.com/PYU224/immu-ne-chat/issues/25)
 
 zero-import で確認済み（`stores/contacts.ts` は2026-08-15に削除済み）。
 残り: `stores/nearby.ts`、`services/bleEncryption.ts`、`services/bluetooth.ts`、
@@ -827,23 +856,31 @@ zero-import で確認済み（`stores/contacts.ts` は2026-08-15に削除済み�
 
 ### J. 多人数・混雑環境の上限が未検証
 
+追跡: [#24](https://github.com/PYU224/immu-ne-chat/issues/24)
+
 同時に多数の広告が見える状況で、GATT接続キュー、接続上限、スキャン頻度制限、
 CPU・電池消費がどう変化するかは未検証です。オニオンケット11の利用者ログでは、
 同時に見えたピア数と端末の省電力設定も記録してください。
 
 ### K. 無線接続と画面表示の間に遅延がある
 
+追跡: [#23](https://github.com/PYU224/immu-ne-chat/issues/23)
+
 2026-08-28の最終試験では、無線上の発見・READYはおおむね2秒以内でしたが、
 画面のピア一覧はさらに数秒遅れる場合がありました。まずログで
 scanResult／peerReadyPublishedの時刻を確認し、無線探索、GATT準備、JS復元、
 UI更新のどこが遅いかを分けてください。
 
-### L. 配布工程はDebug APK段階
+### L. 【解決済み】署名済みRelease工程
 
-CIはDebug APKを生成しますが、正式なリリース署名、タグ、長期保管、
-再現可能ビルド、APKのSHA-256公開はまだ自動化していません。
-GitHub Releaseへ添付する際は、対象commitと同じCI artifactを使用し、
-SHA-256をRelease本文へ記録してください。
+`.github/workflows/signed-release.yml`が、release environmentのSecretsから
+PKCS12鍵を復元し、`assembleRelease`、`apksigner verify`、APKとSHA-256の
+artifact保存を行う。2026-08-31にmanual dry-run成功。対応する`v<versionName>`
+タグではGitHub ReleaseへAPKとチェックサムを自動添付する。
+
+未完了なのはストア提出、リポジトリ公開範囲、ライセンス、Fastlane metadata、
+容量ゲート、再現可能ビルドであり、[#26](https://github.com/PYU224/immu-ne-chat/issues/26)
+で追跡する。
 
 ---
 
@@ -852,9 +889,11 @@ SHA-256をRelease本文へ記録してください。
 - **テスト端末**: Redmi 12 5G (XIG03, Android 15) / Pixel 6a (Android 17)。
   どちらも WiFi Aware 対応確認済。Headwolf Hpad5 は未確認。
 - **ビルド**: `npm run build` → `npx cap sync android` → Android Studio
-- **CI**: JS回帰テスト、Kotlin純ロジック、型検査、Webビルド、Capacitor同期、
-  Android `assembleDebug`を自動実行。CI成功は実機通信成功を保証しないため、
-  BLE状態機械の変更後はPixel/Xiaomiの実機確認も行う。
+- **CI**: Node.js 24／JDK 21。JS回帰テスト、Kotlin純ロジック、型検査、
+  Webビルド、Capacitor同期、Android `assembleDebug assembleRelease`を自動実行。
+  `signed-release.yml`は署名済みRelease APKとSHA-256を生成する。
+  CI成功は実機通信成功を保証しないため、BLE／Aware状態機械の変更後は
+  Pixel/Xiaomiの実機確認も行う。
 - **デバッグログ**: アプリ内のデバッグ画面からエクスポート。
   `_env` / `_diagnostics` / `logs` を含むJSON。アプリ版、Build identity、端末、
   Android版、通信モード、発生時刻とタイムゾーンを報告に添える。
