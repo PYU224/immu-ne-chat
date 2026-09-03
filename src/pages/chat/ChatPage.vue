@@ -807,21 +807,12 @@ watch(displayMessages, (newMsgs, oldMsgs) => {
 
 onUnmounted(() => {
   window.dispatchEvent(new CustomEvent('immunechat:closed', { detail: { pubkey: peerPubkey.value } }))
-  // WiFi Aware セッション停止
-  transport.stopTransport()
   // bleMessaging.onMessage は App.vue が管理しているため、ここでは変更しない
   // （undefined にすると App.vue の handleBleMessage チェーンが切れる）
 })
 
 onMounted(async () => {
   window.dispatchEvent(new CustomEvent('immunechat:opened', { detail: { pubkey: peerPubkey.value } }))
-
-  // ── useTransport 初期化 ────────────────────────────────────────
-  // pubkey を peerId として WiFi Aware Publish/Subscribe を起動
-  // 非対応機は自動で BLE フォールバック
-  if (accountStore.account?.publicKey) {
-    await transport.initTransport(accountStore.account.publicKey)
-  }
 
   // NOTE: bleMessaging.onMessage はApp.vueが一元管理する。
   // ここでonMessageを上書きするとonUnmounted時に undefined になり、

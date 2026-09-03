@@ -20,7 +20,7 @@
 
 import { ref, reactive, computed } from 'vue'
 import {
-  sendChunkedAwareMessage, registerAwareSendFailed, checkAwareAvailability, waitForAwarePeerIdle,
+  sendChunkedAwareMessage, registerAwareSendFailed, waitForAwarePeerIdle,
   cancelAwareRecovery,
 } from '@/composables/useWifiAware'
 import { WifiAware } from '@/plugins/WifiAware'
@@ -672,24 +672,12 @@ export function useTransport() {
   const transportLabel = computed(() =>
     wifiAwareReady.value ? 'WiFi Aware + BLE' : 'BLE')
 
-  /** 端末のWiFi Aware対応チェック(セッション管理はApp.vue担当) */
+  /** 送信者IDだけを設定する。セッションと可用性はApp.vueの単一状態機械が所有する。 */
   async function initTransport(myPubkey: string): Promise<void> {
     _myPubkey = myPubkey
-    if (!transportPolicy.isAllowed('aware')) {
-      wifiAwareReady.value = false
-      activeTransport.value = transportPolicy.isAllowed('ble') ? 'ble' : 'nostr'
-      debugLogger.info('POLICY', 'WiFi Aware availability check skipped',
-        `mode=${transportPolicy.snapshot().mode}`)
-      return
-    }
-    const r = await checkAwareAvailability()
-    wifiAwareReady.value = r.available
-    activeTransport.value = r.available ? 'aware' : 'ble'
-    if (r.available) {
-      debugLogger.success('TRANSPORT', 'WiFi Aware ready — session managed by App.vue')
-    } else {
-      debugLogger.info('TRANSPORT', `WiFi Aware unavailable (${r.reason}) — BLE/Nostr only`)
-    }
+    activeTransport.value = wifiAwareReady.value
+      ? 'aware'
+      : (transportPolicy.isAllowed('ble') ? 'ble' : 'nostr')
   }
 
   async function sendMessage(opts: SendOptions): Promise<TransportKind | null> {

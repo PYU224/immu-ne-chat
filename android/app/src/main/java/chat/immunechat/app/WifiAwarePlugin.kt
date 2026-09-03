@@ -1,6 +1,9 @@
 package chat.immunechat.app
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -38,6 +41,13 @@ class WifiAwarePlugin : Plugin() {
 
     // ── セッション管理 ──────────────────────────────────────────────
     private var awareManager:    WifiAwareManager?        = null
+    private var awareStateReceiverRegistered = false
+    private val awareStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(receiverContext: Context?, intent: Intent?) {
+            if (intent?.action != WifiAwareManager.ACTION_WIFI_AWARE_STATE_CHANGED) return
+            handleAwareAvailabilityChanged("state_changed")
+        }
+    }
     private var awareSession:    WifiAwareSession?        = null
     private var publishSession:  PublishDiscoverySession?  = null
     private val publishStarting = AtomicBoolean(false)
@@ -617,12 +627,63 @@ class WifiAwarePlugin : Plugin() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // ── 初期化 ──────────────────────────────────────────────────────
+    /**
+     * Android公式の推奨順序どおり、可用性を照会する前に
+     * ACTION_WIFI_AWARE_STATE_CHANGED を登録する。
+     */
     override fun load() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             Log.w(TAG, "WiFi Aware requires API 26+")
             return
         }
         awareManager = context.getSystemService(Context.WIFI_AWARE_SERVICE) as? WifiAwareManager
+        try {
+            context.registerReceiver(
+                awareStateReceiver,
+                IntentFilter(WifiAwareManager.ACTION_WIFI_AWARE_STATE_CHANGED),
+            )
+            awareStateReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "WiFi Aware state receiver registration failed: ${e.message}")
+        }
+    }
+
+    /**
+     * 可用性が失われた時点で、Androidの仕様上すべて無効になった
+     * Session/PeerHandleを一括破棄する。復帰後のattachはJS側の単一所有者が行う。
+     */
+    private fun discardAwareStateForAvailabilityLoss() {
+        releaseAllTransfers()
+        publishStarting.set(false)
+        subscribeStarting.set(false)
+
+        val oldPublish = publishSession
+        val oldSubscribe = subscribeSession
+        val oldAware = awareSession
+        publishSession = null
+        subscribeSession = null
+        awareSession = null
+        oldPublish?.close()
+        oldSubscribe?.close()
+        oldAware?.close()
+
+        peerHandles.clear()
+        peerDiscoveredDebounce.clear()
+        pendingMsgTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
+        pendingMsgTimeouts.clear()
+        pendingMsgTokens.clear()
+        rediscoveryPending = null
+        sessionRestartInProgress = false
+    }
+
+    private fun handleAwareAvailabilityChanged(reason: String) {
+        val available = awareManager?.isAvailable == true
+        Log.i(TAG, "WiFi Aware availability changed: available=$available reason=$reason")
+        if (!available) discardAwareStateForAvailabilityLoss()
+        notifyListeners(
+            "availabilityChanged",
+            JSObject().put("available", available).put("reason", reason),
+        )
     }
 
     // ── isAvailable ─────────────────────────────────────────────────
@@ -658,6 +719,7 @@ class WifiAwarePlugin : Plugin() {
             .put("capturedAt", System.currentTimeMillis())
             .put("elapsedRealtimeMs", now)
             .put("awareAvailable", awareManager?.isAvailable == true)
+            .put("awareStateReceiverRegistered", awareStateReceiverRegistered)
             .put("awareAttached", awareSession != null)
             .put("publishActive", publishSession != null)
             .put("subscribeActive", subscribeSession != null)
@@ -2188,6 +2250,14 @@ class WifiAwarePlugin : Plugin() {
         publishSession?.close()
         subscribeSession?.close()
         awareSession?.close()
+        if (awareStateReceiverRegistered) {
+            try {
+                context.unregisterReceiver(awareStateReceiver)
+            } catch (e: Exception) {
+                Log.w(TAG, "WiFi Aware state receiver unregister failed: ${e.message}")
+            }
+            awareStateReceiverRegistered = false
+        }
         ioExecutor.shutdownNow()
         super.handleOnDestroy()
     }
