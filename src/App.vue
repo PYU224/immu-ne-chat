@@ -67,6 +67,7 @@ import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, rese
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
 import { transportPolicy } from '@/services/transportPolicy'
 import { BUILD_INFO } from '@/services/buildInfo'
+import { WifiAwareLifecycleController } from '@/services/wifiAwareLifecycle'
 
 const router = useRouter()
 const accountStore = useAccountStore()
@@ -89,6 +90,7 @@ const showConnectDialog = ref(false)
 const activeChatPubkey = ref<string | null>(null)
 const incomingRequest = ref<IncomingRequestState | null>(null)
 let initializedAccountPubkey = ''
+let awareLifecycle: WifiAwareLifecycleController | null = null
 
 // ── 承認 ──
 async function acceptRequest() {
@@ -916,33 +918,29 @@ async function initializeWithAccount(acc: any) {
 
     if (transportPolicy.isAllowed('aware')) try {
       const myPeerId = acc.publicKey
-      let awareSessionsStarted = false
-
-      /** セッション開始(成功でwifiAwareReadyを即時セット)。
-       * ★ 2026-07-19: 以前はwifiAwareReadyがChatPageを開いた時の
-       * initTransport()でしか立たず、起動直後のflushPendingQueueが
-       * awareを使えずNostrに流れていた。App.vueがセッションを開始した
-       * 瞬間に立てる。 */
-      const startAwareSessions = async (): Promise<boolean> => {
-        if (!transportPolicy.isAllowed('aware')) return false
-        try {
-          const r = await WifiAware.isAvailable()
-          if (!r.available) return false
+      awareLifecycle?.stop()
+      awareLifecycle = new WifiAwareLifecycleController({
+        isAllowed: () => transportPolicy.isAllowed('aware'),
+        isAvailable: async () => (await WifiAware.isAvailable()).available,
+        startSessions: async () => {
           await WifiAware.startPublish({
             peerId: myPeerId,
             handle: acc.handle,
             displayName: acc.displayName,
           })
           await WifiAware.startSubscribe({ peerId: myPeerId })
+        },
+        onReady: () => {
           wifiAwareReady.value = true
-          awareSessionsStarted = true
           debugLogger.success('WIFI', 'WiFi Aware started: publish + subscribe')
-          return true
-        } catch (e: any) {
-          debugLogger.warn('WIFI', 'WiFi Aware session start failed', e?.message)
-          return false
-        }
-      }
+        },
+        onUnavailable: (reason) => {
+          wifiAwareReady.value = false
+          clearAllWifiAware()
+          debugLogger.info('WIFI', `WiFi Aware unavailable: ${reason}`)
+        },
+        log: message => debugLogger.debug('WIFI', `aware lifecycle: ${message}`),
+      })
 
       // ★ 2026-07-19構造変更: リスナー登録を可用性チェックの「前」に無条件で行う。
       // 以前はavailable分岐の内側だったため、起動直後にNANがunavailableを返すと
@@ -1175,45 +1173,25 @@ async function initializeWithAccount(acc: any) {
           updatePeerWifiAware(peerId, false)
         })
 
-        await WifiAware.addListener('sessionTerminated', async () => {
+        // Android公式仕様どおり、可用性変更時は既存Session/PeerHandleを
+        // 無効として扱う。trueへ戻った通知を受けた時だけ、App.vueの
+        // 単一状態機械がPublish+Subscribeを張り直す。
+        await WifiAware.addListener('availabilityChanged', (data) => {
+          debugLogger.info('WIFI', `availabilityChanged: ${data.available}`,
+            data.reason ?? '')
+          awareLifecycle?.availabilityChanged(data.available)
+        })
+
+        await WifiAware.addListener('sessionTerminated', () => {
           if (!transportPolicy.isAllowed('aware')) return
-          debugLogger.warn('WIFI', 'session terminated — ensuring Publish+Subscribe...')
-          // Capability マップのWiFi Awareフラグをリセット（PeerHandleが無効化されるため）
-          clearAllWifiAware()
-          // 2026-07-18: 以前はPublishのみ再起動しSubscribeは放置されていた。
-          // Subscribe側ハンドルが死ぬと相手を再発見できず"Peer not found"が続く。
-          try {
-            await WifiAware.startPublish({
-              peerId: myPeerId,
-              handle: acc.handle,
-              displayName: acc.displayName,
-            })
-            debugLogger.success('WIFI', 'Publish session is ready after termination')
-          } catch (e: any) {
-            debugLogger.warn('WIFI', 'Publish restart failed', e?.message)
-          }
-          try {
-            await WifiAware.startSubscribe({ peerId: myPeerId })
-            debugLogger.success('WIFI', 'Subscribe session is ready after termination')
-          } catch (e: any) {
-            debugLogger.warn('WIFI', 'Subscribe restart failed', e?.message)
-          }
+          debugLogger.warn('WIFI', 'session terminated — scheduling owned recovery')
+          awareLifecycle?.sessionTerminated()
         })
       }
 
-      // セッション開始。起動直後はNANがunavailableを返すことがある
-      // (実機Xiaomi XIG03で確認。その1回の判定で二度と開始されず、
-      // aware送受信不能のままNostr頼みになっていた)ため、
-      // 失敗時は20秒間隔で最大15回(5分)リトライする。
-      if (!(await startAwareSessions())) {
-        debugLogger.info('WIFI', 'WiFi Aware not yet available — retrying up to 5min')
-        let retries = 0
-        const retryTimer = setInterval(async () => {
-          if (awareSessionsStarted || ++retries > 15) { clearInterval(retryTimer); return }
-          debugLogger.debug('WIFI', `aware availability retry ${retries}/15`)
-          if (await startAwareSessions()) clearInterval(retryTimer)
-        }, 20_000)
-      }
+      // リスナー登録後に初回確認する。起動直後の一時的なunavailableは
+      // 2→5→10→20→30秒（以後30秒）の単一タイマーで自動回復する。
+      await awareLifecycle.start()
 
       // ── 再発見ウォッチドッグ: 無効化 (2026-08-08) ──────────────────
       // 2026-08-07に「片側だけアプリ再起動すると再会できない」問題の対策として

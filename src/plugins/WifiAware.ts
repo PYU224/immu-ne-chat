@@ -7,6 +7,8 @@ export interface WifiAwareAvailableResult {
   reason?: string
 }
 
+export interface WifiAwareAvailabilityChangedEvent extends WifiAwareAvailableResult {}
+
 export interface WifiAwareStatusResult {
   status: 'publishing' | 'subscribing' | 'requesting' | 'stopped' | 'sent'
   port?: number
@@ -221,6 +223,12 @@ export interface WifiAwarePlugin {
   addListener(
     event: 'sessionTerminated',
     listenerFunc: () => void
+  ): Promise<{ remove: () => void }>
+
+  /** OSによるWi-Fi Aware可用性の変化。false時は既存Session/PeerHandleが無効。 */
+  addListener(
+    event: 'availabilityChanged',
+    listenerFunc: (data: WifiAwareAvailabilityChangedEvent) => void
   ): Promise<{ remove: () => void }>
 
   /** WiFi Aware メッセージ送信失敗（サイレント失敗の検出） */
