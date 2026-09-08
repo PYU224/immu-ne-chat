@@ -11,7 +11,7 @@ import { ref, computed } from 'vue'
 import { Preferences } from '@capacitor/preferences'
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import { marked } from 'marked'
-import type { Conversation, Message, PeerProfile, ExportFormat } from '@/types'
+import type { Attachment, Conversation, Message, PeerProfile, ExportFormat } from '@/types'
 import { nostrService } from '@/services/nostrService'
 import { bleService } from '@/services/bleService'
 import { transportSend } from '@/composables/useTransport'
@@ -343,6 +343,66 @@ export const useConversationsStore = defineStore('conversations', () => {
     await _saveAckWaiting()
 
     return messageId
+  }
+
+  /**
+   * Phase 2添付のローカル表示を作る。本文は表示用の短いメタデータだけで、
+   * ファイル本体はcontent:// URIに残すためPreferences/SQLiteへBase64を保存しない。
+   */
+  async function createAttachmentMessage(
+    peerPublicKey: string,
+    attachment: Attachment,
+  ): Promise<string> {
+    if (!peerPublicKey || peerPublicKey.length < 16) return ''
+    const conv = getOrCreateConversation(peerPublicKey)
+    const messageId = attachment.transferId || `msg_${Date.now()}_${Math.random().toString(36).slice(2)}`
+    attachment.transferId = messageId
+    const message: Message = {
+      id: messageId,
+      senderPubkey: '',
+      senderPublicKey: '',
+      recipientPubkey: peerPublicKey,
+      recipientPublicKey: peerPublicKey,
+      conversationId: conv.id,
+      content: `📎 ${attachment.fileName}`,
+      attachments: [attachment],
+      read: true,
+      status: 'sending',
+      transport: 'wifiaware',
+      createdAt: Date.now(),
+    }
+    await addMessage(conv.id, message)
+    return messageId
+  }
+
+  /** gidで送受信メッセージを探し、進捗・確定パス・失敗理由を永続化する。 */
+  async function updateAttachmentTransfer(
+    transferId: string,
+    patch: Partial<Attachment>,
+    messageStatus?: Message['status'],
+  ): Promise<boolean> {
+    for (const [conversationId, list] of messages.value.entries()) {
+      const index = list.findIndex(msg =>
+        msg.id === transferId || msg.attachments?.some(att => att.transferId === transferId))
+      if (index < 0) continue
+      const current = list[index]
+      const nextAttachments = (current.attachments ?? []).map(att =>
+        att.transferId === transferId || current.id === transferId ? { ...att, ...patch } : att)
+      const updated = {
+        ...current,
+        attachments: nextAttachments,
+        status: messageStatus ?? current.status,
+      }
+      const nextList = [...list]
+      nextList[index] = updated
+      messages.value.set(conversationId, nextList)
+      const conv = conversations.value.get(conversationId)
+      if (conv?.lastMessage?.id === current.id) conv.lastMessage = updated
+      await _saveMessages(conversationId, nextList)
+      await _saveConversations()
+      return true
+    }
+    return false
   }
 
 
@@ -879,6 +939,8 @@ export const useConversationsStore = defineStore('conversations', () => {
     markAsRead,
     getMessages,
     sendMessage,
+    createAttachmentMessage,
+    updateAttachmentTransfer,
     markSent,
     markSendFailed,
     flushPendingQueue,

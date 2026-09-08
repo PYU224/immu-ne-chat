@@ -74,8 +74,13 @@ export interface FileReceivedEvent {
   fileName: string
   mimeType: string
   size: number
-  /** base64(生バイト列)。E2EE経路ではsealされた文字列のバイト列 */
-  data: string
+  /** v1互換経路のみ。v2添付はファイル本体をBridgeへ渡さない。 */
+  data?: string
+  /** v2: Androidアプリ内に確定保存された検証済みファイル */
+  localPath?: string
+  contentUri?: string
+  sha256?: string
+  protocolVersion?: number
 }
 
 /** file_meta受信(受信側がacceptFileを呼ぶとハンドシェイクが進む) */
@@ -86,6 +91,16 @@ export interface FileOfferEvent {
   fileName: string
   mimeType: string
   size: number
+  sha256?: string
+  protocolVersion?: number
+}
+
+export interface PickedAttachment {
+  uri: string
+  fileName: string
+  mimeType: string
+  size: number
+  sha256: string
 }
 
 export interface FileSentEvent {
@@ -171,6 +186,33 @@ export interface WifiAwarePlugin {
     data: string
   }): Promise<WifiAwareStatusResult>
 
+  /** Androidのファイル選択UIを開き、URIとメタデータだけを返す。 */
+  pickAttachment(): Promise<PickedAttachment>
+
+  /**
+   * Phase 2添付。ファイル本体はcontent:// URIからNativeで読み、
+   * AES-256-GCMで暗号化してTCPへストリーミングする。
+   */
+  sendAttachment(options: {
+    peerId: string
+    gid: string
+    uri: string
+    fileName: string
+    mimeType: string
+    size: number
+    sha256: string
+    psk: string
+    fileKey: string
+    srcPubkey: string
+  }): Promise<WifiAwareStatusResult>
+
+  /** 検証済み受信ファイルを利用者が選んだ場所へ保存する。 */
+  saveReceivedFile(options: {
+    localPath: string
+    fileName: string
+    mimeType: string
+  }): Promise<{ uri: string }>
+
   /** Native側のセッション・キュー・転送状態をログへ添付する。 */
   getDiagnostics(): Promise<Record<string, unknown>>
 
@@ -184,6 +226,12 @@ export interface WifiAwarePlugin {
     messageId: string
     psk: string
     expectedSize: number
+    attachmentV2?: boolean
+    fileName?: string
+    mimeType?: string
+    sha256?: string
+    fileKey?: string
+    srcPubkey?: string
   }): Promise<WifiAwareStatusResult>
 
   /** 受信できないfileOfferへ理由を即時返し、送信側の45秒待ちを解除する。 */
@@ -280,6 +328,7 @@ export interface WifiAwarePlugin {
     event: 'fileProgress',
     listenerFunc: (data: {
       gid: string; peerId: string; stage: string; detail?: string
+      transferred?: number; total?: number
     }) => void
   ): Promise<{ remove: () => void }>
 
@@ -303,6 +352,9 @@ export const WifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
     rejectFile: async (options: any) => ({ status: 'rejected', gid: options?.gid ?? '' }),
     sendMessage: async () => { throw new Error('WiFi Aware is not available on web') },
     sendFile: async () => { throw new Error('WiFi Aware is not available on web') },
+    pickAttachment: async () => { throw new Error('Native file picker is not available on web') },
+    sendAttachment: async () => { throw new Error('WiFi Aware is not available on web') },
+    saveReceivedFile: async () => { throw new Error('Native file save is not available on web') },
     acceptFile: async () => { throw new Error('WiFi Aware is not available on web') },
     cancelFile: async () => { throw new Error('WiFi Aware is not available on web') },
     stopSession: async () => ({ status: 'stopped' }),

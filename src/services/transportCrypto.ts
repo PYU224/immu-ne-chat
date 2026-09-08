@@ -66,6 +66,13 @@ export async function getAwarePsk(peerPubkey: string): Promise<string> {
   return deriveAwarePsk(_myPrivkey, peerPubkey)
 }
 
+/** WiFi Aware添付用の転送単位AES-256鍵(base64)。 */
+export async function getAwareFileKey(peerPubkey: string, gid: string): Promise<string> {
+  if (!hasTransportKeys()) throw new Error('transport keys not set')
+  const { deriveAwareFileKey } = await import('./crypto')
+  return deriveAwareFileKey(_myPrivkey, peerPubkey, gid)
+}
+
 /** データが本モジュールの暗号化形式かどうか */
 export function isSealed(data: string): boolean {
   return data.startsWith(ENC_PREFIX) || data.startsWith(ENC_PREFIX_L)

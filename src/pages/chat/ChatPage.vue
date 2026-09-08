@@ -97,13 +97,27 @@
               <!-- 添付ファイル -->
               <div v-if="(msg.attachments?.length ?? 0) > 0" class="attachments">
                 <div v-for="att in msg.attachments" :key="att.id" class="attachment-item">
-                  <img v-if="att.mimeType.startsWith('image/')" :src="att.uri ?? att.localPath"
-                    class="image-preview" @click="viewImage(att.uri ?? att.localPath)" />
-                  <video v-else-if="att.mimeType.startsWith('video/')" :src="att.uri ?? att.localPath"
+                  <img v-if="att.mimeType.startsWith('image/') && attachmentPreviewUrl(att)"
+                    :src="attachmentPreviewUrl(att)"
+                    class="image-preview" @click="viewImage(attachmentPreviewUrl(att))" />
+                  <video v-else-if="att.mimeType.startsWith('video/') && attachmentPreviewUrl(att)"
+                    :src="attachmentPreviewUrl(att)"
                     controls class="video-preview" />
                   <div v-else class="file-chip">
                     <ion-icon :icon="documentOutline" />
-                    <span>{{ att.name }}</span>
+                    <span>{{ att.name ?? att.fileName }}</span>
+                  </div>
+                  <ion-progress-bar
+                    v-if="att.transferState === 'offered' || att.transferState === 'accepted' || att.transferState === 'transferring'"
+                    :value="(att.progress ?? 0) / 100"
+                    :type="att.progress == null ? 'indeterminate' : 'determinate'"
+                  />
+                  <div class="attachment-actions">
+                    <small>{{ attachmentStateLabel(att) }}</small>
+                    <ion-button v-if="att.transferState === 'complete' && isReceivedAttachment(att)"
+                      size="small" fill="clear" @click.stop="saveAttachment(att)">保存</ion-button>
+                    <ion-button v-if="['offered','accepted','transferring'].includes(att.transferState ?? '')"
+                      size="small" fill="clear" color="danger" @click.stop="cancelAttachment(att)">中断</ion-button>
                   </div>
                 </div>
               </div>
@@ -162,6 +176,12 @@
       :buttons="exportButtons"
       @didDismiss="showExportMenu = false"
     />
+
+    <ion-modal :is-open="!!previewImage" @didDismiss="previewImage = ''" class="image-viewer-modal">
+      <ion-content class="ion-padding" @click="previewImage = ''">
+        <div class="image-viewer"><img v-if="previewImage" :src="previewImage" /></div>
+      </ion-content>
+    </ion-modal>
   </ion-page>
 </template>
 
@@ -169,7 +189,8 @@
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonFooter,
   IonButtons, IonButton, IonBackButton, IonTextarea, IonChip,
-  IonIcon, IonLabel, IonAvatar, IonActionSheet, toastController, actionSheetController, alertController,
+  IonIcon, IonLabel, IonAvatar, IonActionSheet, IonModal, IonProgressBar,
+  toastController, actionSheetController, alertController,
 } from '@ionic/vue'
 import {
   sendOutline, attachOutline, downloadOutline,
@@ -184,7 +205,7 @@ import DOMPurify from 'dompurify'
 import OgpPreview from '@/components/OgpPreview.vue'
 import { useAccountStore } from '@/stores/account'
 import { useConversationsStore } from '@/stores/conversations'
-import type { Message, MessageTransport } from '@/types'
+import type { Attachment, Message, MessageTransport } from '@/types'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
 import { debugLogger } from '@/services/debugLogger'
@@ -194,6 +215,8 @@ import { Filesystem, Directory } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
 import { useSettingsStore } from '@/stores/settings'
 import { Clipboard } from '@capacitor/clipboard'
+import { WifiAware } from '@/plugins/WifiAware'
+import { getAwareFileKey, getAwarePsk, getTransportPubkey } from '@/services/transportCrypto'
 
 const props = defineProps<{ publicKey?: string }>()
 const route = useRoute()
@@ -207,6 +230,7 @@ const settingsStore = useSettingsStore()
 const contentRef = ref()
 const inputText = ref('')
 const showExportMenu = ref(false)
+const previewImage = ref('')
 
 const shortKey = computed(() => peerPubkey.value.slice(0, 12) + '...')
 const conversation = computed(() => conversationsStore.getOrCreateConversation(peerPubkey.value))
@@ -494,6 +518,90 @@ async function scrollToBottom(smooth = true) {
 }
 
 async function attachFile() {
+  if (Capacitor.getPlatform() !== 'android') {
+    ;(await toastController.create({
+      message: '新しいファイル転送は現在Android版のみ対応しています。',
+      duration: 3000, color: 'warning', position: 'top',
+    })).present()
+    return
+  }
+  if (!isAwareConnected.value) {
+    ;(await toastController.create({
+      message: 'ファイル送信には相手とのWi‑Fi Aware高速接続が必要です。BLEのみでは送信しません。',
+      duration: 4000, color: 'warning', position: 'top',
+    })).present()
+    return
+  }
+
+  let messageId = ''
+  try {
+    const picked = await WifiAware.pickAttachment()
+    const maxUiBytes = 5 * 1024 * 1024
+    if (picked.size <= 0 || picked.size > maxUiBytes) {
+      throw new Error(`ファイルは5MB以下にしてください（選択: ${(picked.size / 1024 / 1024).toFixed(1)}MB）`)
+    }
+    if (!/^[0-9a-f]{64}$/i.test(picked.sha256)) throw new Error('ファイル検証情報を取得できませんでした')
+
+    messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const attachment: Attachment = {
+      id: `att_${messageId}`,
+      transferId: messageId,
+      type: picked.mimeType.startsWith('image/') ? 'image'
+        : picked.mimeType.startsWith('video/') ? 'video' : 'file',
+      localPath: picked.uri,
+      sourceUri: picked.uri,
+      fileName: picked.fileName,
+      name: picked.fileName,
+      mimeType: picked.mimeType,
+      size: picked.size,
+      sha256: picked.sha256,
+      transferState: 'offered',
+      progress: 0,
+    }
+    await conversationsStore.createAttachmentMessage(peerPubkey.value, attachment)
+    const [psk, fileKey] = await Promise.all([
+      getAwarePsk(peerPubkey.value),
+      getAwareFileKey(peerPubkey.value, messageId),
+    ])
+    await WifiAware.sendAttachment({
+      peerId: peerPubkey.value,
+      gid: messageId,
+      uri: picked.uri,
+      fileName: picked.fileName,
+      mimeType: picked.mimeType,
+      size: picked.size,
+      sha256: picked.sha256,
+      psk,
+      fileKey,
+      srcPubkey: getTransportPubkey(),
+    })
+    await conversationsStore.updateAttachmentTransfer(messageId, {
+      transferState: 'complete', progress: 100, error: undefined,
+    }, 'sent')
+    ;(await toastController.create({
+      message: `${picked.fileName} を送信しました`, duration: 1800,
+      color: 'success', position: 'top',
+    })).present()
+  } catch (err: any) {
+    const reason = err?.message ?? String(err)
+    if (messageId) {
+      await conversationsStore.updateAttachmentTransfer(messageId, {
+        transferState: /cancel/i.test(reason) ? 'cancelled' : 'failed',
+        error: /cancel/i.test(reason) ? undefined : reason,
+      }, 'failed')
+    }
+    // ファイル選択のキャンセルはエラー色で騒がせない。
+    if (!/cancel/i.test(reason)) {
+      ;(await toastController.create({
+        message: `添付を送信できませんでした: ${reason}`,
+        duration: 4500, color: 'danger', position: 'top',
+      })).present()
+    }
+  }
+}
+
+/** Phase 1以前のWebView/Base64経路。移行確認中の参照用で、新規送信からは呼ばない。 */
+async function attachFileLegacy() {
   // WiFi Aware または Nostr が使える時のみ添付可能（BLEは容量制限で不可）
   if (!isAwareConnected.value) {
     // Nostrリレーへの接続確認（fallback可能かチェック）
@@ -659,8 +767,61 @@ async function attachFile() {
   }, 500)
 }
 
+function attachmentPreviewUrl(att: Attachment): string {
+  if (att.transferState !== 'complete') return ''
+  if (att.uri?.startsWith('data:image/')) return att.uri
+  const path = att.localPath
+  if (!path || path.startsWith('content://')) return ''
+  const fileUrl = path.startsWith('file://') ? path : `file://${path}`
+  return Capacitor.convertFileSrc(fileUrl)
+}
+
 function viewImage(uri: string) {
-  // TODO: フルスクリーン表示
+  if (uri) previewImage.value = uri
+}
+
+function isReceivedAttachment(att: Attachment): boolean {
+  return !!att.localPath && !att.sourceUri && !att.localPath.startsWith('content://')
+}
+
+function attachmentStateLabel(att: Attachment): string {
+  if (!att.transferState) return ''
+  const labels: Record<string, string> = {
+    offered: '承認待ち', accepted: '接続中', transferring: `転送中 ${att.progress ?? 0}%`,
+    complete: '検証済み', failed: `失敗${att.error ? `: ${att.error}` : ''}`,
+    cancelled: '中断済み',
+  }
+  return labels[att.transferState] ?? att.transferState
+}
+
+async function cancelAttachment(att: Attachment) {
+  if (!att.transferId) return
+  await WifiAware.cancelFile({ gid: att.transferId, reason: 'cancelled_by_user' }).catch(() => {})
+  await conversationsStore.updateAttachmentTransfer(att.transferId, {
+    transferState: 'cancelled', error: undefined,
+  }, 'failed')
+}
+
+async function saveAttachment(att: Attachment) {
+  if (!isReceivedAttachment(att)) return
+  try {
+    await WifiAware.saveReceivedFile({
+      localPath: att.localPath,
+      fileName: att.fileName,
+      mimeType: att.mimeType,
+    })
+    ;(await toastController.create({
+      message: `${att.fileName} を保存しました`, duration: 2000,
+      color: 'success', position: 'top',
+    })).present()
+  } catch (e: any) {
+    if (!/cancel/i.test(e?.message ?? '')) {
+      ;(await toastController.create({
+        message: `保存できませんでした: ${e?.message ?? e}`,
+        duration: 3500, color: 'danger', position: 'top',
+      })).present()
+    }
+  }
 }
 
 function openPeerProfile() {
@@ -1032,6 +1193,16 @@ onMounted(async () => {
   padding: 5px 9px;
   background: rgba(0,0,0,0.06); border-radius: 8px; font-size: 0.83rem;
 }
+.attachment-actions {
+  display: flex; align-items: center; justify-content: space-between;
+  min-height: 28px; margin-top: 4px; gap: 8px;
+}
+.attachment-actions small { font-size: 0.72rem; opacity: 0.72; overflow-wrap: anywhere; }
+.image-viewer {
+  min-height: 100%; display: flex; align-items: center; justify-content: center;
+  background: #050505;
+}
+.image-viewer img { max-width: 100%; max-height: 90vh; object-fit: contain; }
 
 /* ── 取り消し済みメッセージ ── */
 .message-bubble.retry-btn { font-size: 0.72rem; color: var(--ion-color-warning); cursor: pointer; margin-left: 4px; }
