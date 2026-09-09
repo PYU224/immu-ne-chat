@@ -1,20 +1,22 @@
 {
   "name": "immunechat",
-  "version": "1.0.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "scripts": {
     "dev": "vite",
     "build": "node node_modules/vue-tsc/bin/vue-tsc.js --noEmit && node node_modules/vite/bin/vite.js build",
     "preview": "vite preview",
-    "test": "npm run test:social && npm run test:transport-policy && npm run test:aware-lifecycle && npm run test:attachment-crypto",
+    "test": "npm run test:social && npm run test:transport-policy && npm run test:ble && npm run test:aware && npm run test:aware-lifecycle && npm run test:attachment-crypto",
     "test:social": "node tests/social/build.mjs && node tests/social/social.test.mjs",
     "test:transport-policy": "node tests/transport-policy/build.mjs && node tests/transport-policy/transportPolicy.test.mjs",
-    "test:aware-lifecycle": "node tests/aware-lifecycle/build.mjs && node tests/aware-lifecycle/wifiAwareLifecycle.test.mjs",
-    "test:attachment-crypto": "node tests/attachment-crypto/build.mjs && node tests/attachment-crypto/attachmentCrypto.test.mjs",
     "lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix --ignore-path .gitignore",
     "cap:sync": "npx cap sync android",
     "cap:open": "npx cap open android",
-    "android:release": "cd android && ./gradlew assembleRelease"
+    "android:release": "cd android && ./gradlew assembleRelease",
+    "test:ble": "node tests/ble/wire.test.mjs",
+    "test:aware": "node tests/aware/chunks.test.mjs",
+    "test:aware-lifecycle": "node tests/aware-lifecycle/build.mjs && node tests/aware-lifecycle/wifiAwareLifecycle.test.mjs",
+    "test:attachment-crypto": "node tests/attachment-crypto/build.mjs && node tests/attachment-crypto/attachmentCrypto.test.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^8.0.0",
@@ -67,7 +69,7 @@
     "eslint": "^8.57.0"
   },
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=24.0.0"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
