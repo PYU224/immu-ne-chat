@@ -99,6 +99,29 @@ export async function deriveAwarePsk(myPrivkeyHex: string, peerPubkeyHex: string
     .map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32)
 }
 
+/**
+ * Phase 2添付用の転送単位AES-256鍵。
+ * NIP-44会話鍵を基点に、DataPath用PSKとは別ドメインかつgidごとに導出する。
+ * 秘密鍵そのものはNativeへ渡さず、この使い捨て鍵だけを両端のNativeへ渡す。
+ */
+export async function deriveAwareFileKey(
+  myPrivkeyHex: string,
+  peerPubkeyHex: string,
+  gid: string,
+): Promise<string> {
+  if (!/^[A-Za-z0-9_.:-]{1,48}$/.test(gid)) throw new Error('invalid attachment gid')
+  const sk = hexToBytes(myPrivkeyHex)
+  const conversationKey = nip44.v2.utils.getConversationKey(sk, peerPubkeyHex)
+  const context = new TextEncoder().encode(`immunechat-aware-file-v2:${gid}`)
+  const material = new Uint8Array(conversationKey.length + context.length)
+  material.set(conversationKey, 0)
+  material.set(context, conversationKey.length)
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', material))
+  let binary = ''
+  for (const value of digest) binary += String.fromCharCode(value)
+  return btoa(binary)
+}
+
 // ============================================================
 // ローカルストレージ暗号化（libsodium secretbox）
 // WiFi Directで送受信するデータのバイナリ暗号化

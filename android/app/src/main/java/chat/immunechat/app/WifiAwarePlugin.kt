@@ -1,9 +1,11 @@
 package chat.immunechat.app
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -14,11 +16,15 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
+import androidx.activity.result.ActivityResult
 import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import chat.immunechat.blemesh.MessageNotifier
 import com.getcapacitor.*
+import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import org.json.JSONObject
 import java.io.*
@@ -29,6 +35,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 private const val TAG          = "WifiAwarePlugin"
 private const val SERVICE_NAME = "immunechat"
@@ -332,6 +343,11 @@ class WifiAwarePlugin : Plugin() {
                 ps.mid.removePrefix("fileready_") to "ready_send_succeeded"
             ps.mid.startsWith("filereject_") ->
                 ps.mid.removePrefix("filereject_") to "reject_send_succeeded"
+            ps.mid.startsWith("fileabort_") -> {
+                fileDiagnostic(ps.mid.removePrefix("fileabort_"), ps.peerId,
+                    "abort_send_succeeded", "control", "attempt=${ps.attempt}")
+                return
+            }
             else -> return
         }
         notifyListeners("fileProgress", JSObject()
@@ -435,8 +451,17 @@ class WifiAwarePlugin : Plugin() {
     private data class OutgoingFile(
         val gid: String, val messageId: String, val peerId: String,
         val fileName: String, val mimeType: String,
-        val bytes: ByteArray, val psk: String, val call: PluginCall,
+        /** v1互換経路だけが保持する。v2添付ではnullでURIから直接読む。 */
+        val bytes: ByteArray?, val psk: String, val call: PluginCall,
+        val plainSize: Int,
+        val sourceUri: Uri? = null,
+        val expectedSha256: String? = null,
+        val fileKey: ByteArray? = null,
+        val protocolVersion: Int = 1,
+        /** 診断用の平文処理量。相手での検証・保存完了を意味しない。 */
+        @Volatile var diagnosticPlainBytes: Int = 0,
         var serverSocket: ServerSocket? = null,
+        var clientSocket: Socket? = null,
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
     )
@@ -448,6 +473,10 @@ class WifiAwarePlugin : Plugin() {
         val gid: String, val messageId: String, val peerId: String,
         val fileName: String, val mimeType: String, val expectedSize: Int,
         val psk: String, val prepareCall: PluginCall,
+        val sourceUri: Uri? = null,
+        val expectedSha256: String? = null,
+        val fileKey: ByteArray? = null,
+        val protocolVersion: Int = 1,
         @Volatile var acceptedSession: DiscoverySession? = null,
         @Volatile var acceptedHandle: PeerHandle? = null,
         @Volatile var accepted: Boolean = false,
@@ -456,6 +485,13 @@ class WifiAwarePlugin : Plugin() {
     private data class IncomingFile(
         val gid: String, val messageId: String, val peerId: String,
         val expectedSize: Int, val psk: String,
+        val fileName: String? = null,
+        val mimeType: String? = null,
+        val expectedSha256: String? = null,
+        val fileKey: ByteArray? = null,
+        val protocolVersion: Int = 1,
+        var clientSocket: Socket? = null,
+        @Volatile var diagnosticPlainBytes: Int = 0,
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
         @Volatile var connecting: Boolean = false,
@@ -464,6 +500,23 @@ class WifiAwarePlugin : Plugin() {
     private val preparedFiles = ConcurrentHashMap<String, PreparedFile>()
     private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
     private val ioExecutor = Executors.newCachedThreadPool()
+
+    /** 観測専用。発生元で時刻を採り、Bridge到着時刻と区別する。
+     * fileProgressとは分離し、診断イベントでJSの転送状態を変えない。 */
+    private fun fileDiagnostic(
+        gid: String, peerId: String, stage: String, direction: String, detail: String = "",
+    ) {
+        try {
+            notifyListeners("fileDiagnostic", JSObject()
+                .put("gid", gid).put("peerId", peerId).put("stage", stage)
+                .put("direction", direction).put("detail", detail)
+                .put("nativeTs", System.currentTimeMillis())
+                .put("nativeElapsedMs", SystemClock.elapsedRealtime()))
+        } catch (e: Exception) {
+            // 診断の失敗を送受信の失敗にしない。鍵・URI・本文は記録しない。
+            Log.w(TAG, "fileDiagnostic unavailable: ${e.javaClass.simpleName}")
+        }
+    }
 
     /** file_metaの無線送達が確認できてからaccept待ちを開始する。
      * enqueue時点から数えると、端末キュー滞留だけで猶予を消費してしまう。 */
@@ -593,6 +646,12 @@ class WifiAwarePlugin : Plugin() {
         const val MAX_FILE_BYTES = 20 * 1024 * 1024
         const val MAX_NAME_BYTES = 512
         const val MAX_MIME_BYTES = 256
+        const val FILE_MAGIC_V2 = 0x49434632 // "ICF2"
+        const val STREAM_BUFFER_BYTES = 64 * 1024
+        const val GCM_IV_BYTES = 12
+        const val GCM_TAG_BYTES = 16
+        const val GCM_TAG_BITS = GCM_TAG_BYTES * 8
+        const val PROGRESS_INTERVAL_MS = 250L
         // ── タイムアウト値 (2026-08-08 見直し) ────────────────────────
         // 実測(2026-08-08 00:19:58→00:20:27)で、requestNetwork から
         // DataPath 確立まで29秒かかるケースを確認した。
@@ -700,6 +759,150 @@ class WifiAwarePlugin : Plugin() {
         }
         call.resolve(JSObject().put("available", mgr.isAvailable))
     }
+
+    // ── Phase 2: Storage Access Framework ───────────────────────────
+    // ファイル本体をWebViewへ渡さず、content:// URIと検証用メタデータだけを返す。
+    @PluginMethod
+    fun pickAttachment(call: PluginCall) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                "image/*", "application/pdf", "text/plain", "text/markdown",
+                "application/zip", "application/octet-stream",
+            ))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        startActivityForResult(call, intent, "pickAttachmentResult")
+    }
+
+    @ActivityCallback
+    private fun pickAttachmentResult(call: PluginCall, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK) {
+            call.reject("file selection cancelled")
+            return
+        }
+        val intent = result.data
+        val uri = intent?.data ?: run { call.reject("selected file URI missing"); return }
+        try {
+            val takeFlags = (intent.flags and
+                (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+            context.contentResolver.takePersistableUriPermission(uri, takeFlags)
+        } catch (e: SecurityException) {
+            // 一部のDocumentProviderは永続権限を提供しない。現在のgrantで処理は続ける。
+            Log.w(TAG, "persistable URI permission unavailable: ${e.message}")
+        }
+
+        ioExecutor.execute {
+            try {
+                var displayName = "attachment"
+                var declaredSize = -1L
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null, null, null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameColumn >= 0) displayName = cursor.getString(nameColumn) ?: displayName
+                        if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) declaredSize = cursor.getLong(sizeColumn)
+                    }
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                var actualSize = 0L
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        actualSize += read
+                        if (actualSize > MAX_FILE_BYTES) throw IOException("file too large")
+                        digest.update(buffer, 0, read)
+                    }
+                } ?: throw IOException("cannot open selected file")
+                if (actualSize <= 0L || actualSize > MAX_FILE_BYTES) {
+                    throw IOException("invalid file size: $actualSize")
+                }
+                if (declaredSize >= 0 && declaredSize != actualSize) {
+                    Log.w(TAG, "provider size differs: declared=$declaredSize actual=$actualSize")
+                }
+                val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                val resultObject = JSObject()
+                    .put("uri", uri.toString())
+                    .put("fileName", sanitizeFileName(displayName))
+                    .put("mimeType", mime.take(MAX_MIME_BYTES))
+                    .put("size", actualSize)
+                    .put("sha256", digest.digest().toHex())
+                mainHandler.post { call.resolve(resultObject) }
+            } catch (e: Exception) {
+                mainHandler.post { call.reject("file inspection failed: ${e.message}") }
+            }
+        }
+    }
+
+    /** 検証済み受信ファイルを利用者が選んだ場所へコピーする。 */
+    @PluginMethod
+    fun saveReceivedFile(call: PluginCall) {
+        val source = validatedReceivedFile(call.getString("localPath"))
+            ?: run { call.reject("invalid received file path"); return }
+        val fileName = sanitizeFileName(call.getString("fileName") ?: source.name)
+        val mimeType = call.getString("mimeType")?.take(MAX_MIME_BYTES)
+            ?: "application/octet-stream"
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimeType
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        startActivityForResult(call, intent, "saveReceivedFileResult")
+    }
+
+    @ActivityCallback
+    private fun saveReceivedFileResult(call: PluginCall, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK) {
+            call.reject("save cancelled")
+            return
+        }
+        val target = result.data?.data ?: run { call.reject("save destination missing"); return }
+        val source = validatedReceivedFile(call.getString("localPath"))
+            ?: run { call.reject("invalid received file path"); return }
+        ioExecutor.execute {
+            try {
+                source.inputStream().use { input ->
+                    context.contentResolver.openOutputStream(target, "w")?.use { output ->
+                        input.copyTo(output, STREAM_BUFFER_BYTES)
+                    } ?: throw IOException("cannot open save destination")
+                }
+                mainHandler.post { call.resolve(JSObject().put("uri", target.toString())) }
+            } catch (e: Exception) {
+                mainHandler.post { call.reject("save failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(120)
+        return cleaned.ifEmpty { "attachment" }
+    }
+
+    private fun validatedReceivedFile(path: String?): File? {
+        if (path.isNullOrBlank()) return null
+        return try {
+            val root = File(context.filesDir, "received").canonicalFile
+            val file = File(path).canonicalFile
+            if (file.isFile && file.path.startsWith(root.path + File.separator)) file else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+
+    private fun decodeFileKey(encoded: String?): ByteArray? = try {
+        encoded?.let { Base64.decode(it, Base64.NO_WRAP) }?.takeIf { it.size == 32 }
+    } catch (_: Exception) { null }
+
+    private fun attachmentAad(gid: String, size: Int, sha256: String): ByteArray =
+        "$gid|$size|${sha256.lowercase()}"
+        .toByteArray(Charsets.UTF_8)
 
     /** エクスポートログへ添付する、秘密情報を含まないNative状態。 */
     @PluginMethod
@@ -1081,7 +1284,10 @@ class WifiAwarePlugin : Plugin() {
             call.reject("file too large: ${fileBytes.size}B > ${MAX_FILE_BYTES}B"); return
         }
 
-        val out = OutgoingFile(gid, messageId, peerId, fileName, mimeType, fileBytes, psk, call)
+        val out = OutgoingFile(
+            gid, messageId, peerId, fileName, mimeType,
+            fileBytes, psk, call, plainSize = fileBytes.size,
+        )
         if (outgoingFiles.putIfAbsent(gid, out) != null) {
             call.reject("duplicate file transfer gid"); return
         }
@@ -1261,6 +1467,104 @@ class WifiAwarePlugin : Plugin() {
         }
     }
 
+    /**
+     * Phase 2添付。content:// URIだけを保持し、accept後もWebViewへ本体を戻さず
+     * Android側で暗号化ストリーミングする。
+     */
+    @PluginMethod
+    fun sendAttachment(call: PluginCall) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            call.reject("attachment transfer requires API 29+"); return
+        }
+        val peerId = call.getString("peerId")
+            ?.lowercase()?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+            ?: run { call.reject("valid peerId required"); return }
+        val gid = call.getString("gid")
+            ?.takeIf { it.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) }
+            ?: run { call.reject("valid gid required"); return }
+        val sourceUri = call.getString("uri")?.let(Uri::parse)
+            ?: run { call.reject("uri required"); return }
+        if (sourceUri.scheme != "content") {
+            call.reject("only content URI attachments are accepted"); return
+        }
+        val fileName = sanitizeFileName(call.getString("fileName") ?: "attachment")
+        val mimeType = (call.getString("mimeType") ?: "application/octet-stream").take(MAX_MIME_BYTES)
+        val size = call.getInt("size") ?: run { call.reject("size required"); return }
+        val sha256 = call.getString("sha256")?.lowercase()
+            ?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+            ?: run { call.reject("valid sha256 required"); return }
+        val psk = call.getString("psk") ?: run { call.reject("psk required"); return }
+        val fileKey = decodeFileKey(call.getString("fileKey"))
+            ?: run { call.reject("valid 32-byte fileKey required"); return }
+        val srcPubkey = call.getString("srcPubkey")
+            ?.lowercase()?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+            ?: run { call.reject("valid srcPubkey required"); return }
+        if (size <= 0 || size > MAX_FILE_BYTES) {
+            call.reject("invalid attachment size: $size"); return
+        }
+        if (hasFileTransferForPeer(peerId)) {
+            call.reject("file transfer already active for peer"); return
+        }
+        val entry = findEntryForRole(peerId, wantPublish = false)
+            ?: peerHandles[peerId]?.let { entries -> synchronized(entries) { entries.firstOrNull() } }
+            ?: run { call.reject("Peer not found: $peerId"); return }
+
+        val hashB64 = Base64.encodeToString(
+            sha256.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+        )
+        var shortName = fileName.take(36)
+        var shortMime = mimeType.take(24)
+        var metaBytes: ByteArray
+        while (true) {
+            metaBytes = JSONObject()
+                .put("_type", "f2")
+                .put("g", gid)
+                .put("s", srcPubkey)
+                .put("n", shortName)
+                .put("t", shortMime)
+                .put("z", size)
+                .put("h", hashB64)
+                .toString().toByteArray(Charsets.UTF_8)
+            if (metaBytes.size <= 255) break
+            when {
+                shortName.length > 8 -> shortName = shortName.dropLast(4)
+                shortMime.length > 8 -> shortMime = shortMime.dropLast(4)
+                else -> { call.reject("attachment offer too large"); return }
+            }
+        }
+
+        val prepared = PreparedFile(
+            gid = gid,
+            messageId = gid,
+            peerId = peerId,
+            fileName = fileName,
+            mimeType = mimeType,
+            expectedSize = size,
+            psk = psk,
+            prepareCall = call,
+            sourceUri = sourceUri,
+            expectedSha256 = sha256,
+            fileKey = fileKey,
+            protocolVersion = 2,
+        )
+        if (preparedFiles.putIfAbsent(gid, prepared) != null) {
+            call.reject("duplicate attachment gid"); return
+        }
+        call.setKeepAlive(true)
+        val token = msgTokenCounter.getAndIncrement()
+        trackPendingSend(token, PendingSend("filemeta_$gid", peerId, metaBytes, entry, 1))
+        try {
+            entry.session.sendMessage(entry.handle, token, metaBytes)
+            notifyListeners("fileProgress", JSObject()
+                .put("gid", gid).put("peerId", peerId).put("stage", "offer_enqueued")
+                .put("transferred", 0).put("total", size))
+        } catch (e: Exception) {
+            takePendingSend(token)
+            failPrepared(prepared, "attachment offer failed: ${e.message}")
+        }
+    }
+
     /** 二段階送信の第2段階。accept済みでなければ大きいデータを保持しない。 */
     @PluginMethod
     fun sendPreparedFile(call: PluginCall) {
@@ -1291,6 +1595,7 @@ class WifiAwarePlugin : Plugin() {
         val out = OutgoingFile(
             prepared.gid, prepared.messageId, prepared.peerId,
             prepared.fileName, prepared.mimeType, bytes, prepared.psk, call,
+            plainSize = bytes.size,
         )
         if (outgoingFiles.putIfAbsent(gid, out) != null) {
             call.reject("duplicate active file transfer gid"); return
@@ -1315,7 +1620,21 @@ class WifiAwarePlugin : Plugin() {
             ?: "awf_$gid"
         val psk          = call.getString("psk")    ?: run { call.reject("psk required"); return }
         val expectedSize = call.getInt("expectedSize") ?: MAX_FILE_BYTES
-        if (expectedSize > MAX_FILE_BYTES) { call.reject("file too large"); return }
+        if (expectedSize <= 0 || expectedSize > MAX_FILE_BYTES) {
+            call.reject("invalid file size"); return
+        }
+        val attachmentV2 = call.getBoolean("attachmentV2") == true
+        val fileName = if (attachmentV2) sanitizeFileName(
+            call.getString("fileName") ?: run { call.reject("fileName required"); return }
+        ) else null
+        val mimeType = if (attachmentV2) (
+            call.getString("mimeType") ?: "application/octet-stream"
+        ).take(MAX_MIME_BYTES) else null
+        val expectedSha256 = if (attachmentV2) call.getString("sha256")?.lowercase()
+            ?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+            ?: run { call.reject("valid sha256 required"); return } else null
+        val fileKey = if (attachmentV2) decodeFileKey(call.getString("fileKey"))
+            ?: run { call.reject("valid 32-byte fileKey required"); return } else null
 
         // 送受信どちら向きでも同一peerのDataPathは1本だけにする。
         // 同時オファーは双方をNANで続行させず、明示的なrejectで送信側を
@@ -1336,7 +1655,18 @@ class WifiAwarePlugin : Plugin() {
             call.reject("Peer not found: $peerId"); return
         }
 
-        val inc = IncomingFile(gid, messageId, peerId, expectedSize, psk)
+        val inc = IncomingFile(
+            gid = gid,
+            messageId = messageId,
+            peerId = peerId,
+            expectedSize = expectedSize,
+            psk = psk,
+            fileName = fileName,
+            mimeType = mimeType,
+            expectedSha256 = expectedSha256,
+            fileKey = fileKey,
+            protocolVersion = if (attachmentV2) 2 else 1,
+        )
         incomingFiles[gid] = inc
 
         // ── 握手の計測 (2026-08-07 追加) ──────────────────────────────
@@ -1581,6 +1911,42 @@ class WifiAwarePlugin : Plugin() {
             prepared.accepted = true
             prepared.acceptedSession = session
             prepared.acceptedHandle = peerHandle
+            if (prepared.protocolVersion == 2) {
+                val source = prepared.sourceUri
+                    ?: return failPrepared(prepared, "attachment source URI missing")
+                val sha = prepared.expectedSha256
+                    ?: return failPrepared(prepared, "attachment SHA-256 missing")
+                val key = prepared.fileKey
+                    ?: return failPrepared(prepared, "attachment encryption key missing")
+                if (!preparedFiles.remove(gid, prepared)) return
+                val out = OutgoingFile(
+                    gid = prepared.gid,
+                    messageId = prepared.messageId,
+                    peerId = prepared.peerId,
+                    fileName = prepared.fileName,
+                    mimeType = prepared.mimeType,
+                    bytes = null,
+                    psk = prepared.psk,
+                    call = prepared.prepareCall,
+                    plainSize = prepared.expectedSize,
+                    sourceUri = source,
+                    expectedSha256 = sha,
+                    fileKey = key,
+                    protocolVersion = 2,
+                )
+                if (outgoingFiles.putIfAbsent(gid, out) != null) {
+                    prepared.prepareCall.setKeepAlive(false)
+                    prepared.prepareCall.reject("duplicate active attachment gid")
+                    return
+                }
+                notifyListeners("fileProgress", JSObject()
+                    .put("gid", gid).put("peerId", prepared.peerId)
+                    .put("stage", "offer_accepted").put("transferred", 0)
+                    .put("total", prepared.expectedSize))
+                // 同じ関数へ再入し、既存のResponder/DataPath構築をそのまま使う。
+                onFileAccept(gid, session, peerHandle)
+                return
+            }
             val payloadTimeout = Runnable {
                 preparedFiles[gid]?.let { failPrepared(it, "payload not supplied after accept") }
             }
@@ -1604,10 +1970,11 @@ class WifiAwarePlugin : Plugin() {
         // 送信側から見て「相手がacceptした」ことの証跡。
         // pskFp を受信側のログと突き合わせれば、PSK不一致かどうかが即分かる。
         Log.i(TAG, "onFileAccept: gid=$gid peer=${out.peerId.take(16)} " +
-            "size=${out.bytes.size} pskFp=${pskFingerprint(out.psk)}")
+            "size=${out.plainSize} v=${out.protocolVersion} pskFp=${pskFingerprint(out.psk)}")
         notifyListeners("fileProgress", JSObject()
             .put("gid", gid).put("peerId", out.peerId).put("stage", "file_accept_received")
-            .put("detail", "size=${out.bytes.size} pskFp=${pskFingerprint(out.psk)}"))
+            .put("detail", "size=${out.plainSize} v=${out.protocolVersion} pskFp=${pskFingerprint(out.psk)}")
+            .put("transferred", 0).put("total", out.plainSize))
 
         val ss = try {
             ServerSocket(0).also { it.soTimeout = ACCEPT_TIMEOUT_MS }
@@ -1754,6 +2121,7 @@ class WifiAwarePlugin : Plugin() {
             try {
                 Log.i(TAG, "sendFile: waiting TCP accept gid=$gid port=${ss.localPort}")
                 val client = ss.accept()
+                out.clientSocket = client
                 Log.i(TAG, "sendFile: TCP accepted from ${client.inetAddress} gid=$gid")
                 mainHandler.post {
                     notifyListeners("fileProgress", JSObject()
@@ -1800,21 +2168,29 @@ class WifiAwarePlugin : Plugin() {
                     //  二重バッファリングは遅延を生むだけで利点がない)。
                     val wStart = System.currentTimeMillis()
                     val dos = DataOutputStream(sock.getOutputStream())
-                    val nameBytes = out.fileName.toByteArray(Charsets.UTF_8)
-                    val mimeBytes = out.mimeType.toByteArray(Charsets.UTF_8)
-                    dos.writeInt(nameBytes.size); dos.write(nameBytes)
-                    dos.writeInt(mimeBytes.size); dos.write(mimeBytes)
-                    dos.writeInt(out.bytes.size)
-                    Log.i(TAG, "sendFile: header written, writing ${out.bytes.size}B gid=$gid")
-                    dos.write(out.bytes)
+                    if (out.protocolVersion == 2) {
+                        writeAttachmentV2(dos, out)
+                    } else {
+                        val legacyBytes = out.bytes ?: throw IOException("legacy payload missing")
+                        val nameBytes = out.fileName.toByteArray(Charsets.UTF_8)
+                        val mimeBytes = out.mimeType.toByteArray(Charsets.UTF_8)
+                        dos.writeInt(nameBytes.size); dos.write(nameBytes)
+                        dos.writeInt(mimeBytes.size); dos.write(mimeBytes)
+                        dos.writeInt(legacyBytes.size)
+                        Log.i(TAG, "sendFile: legacy header written, writing ${legacyBytes.size}B gid=$gid")
+                        dos.write(legacyBytes)
+                    }
                     dos.flush()
                     val wMs = System.currentTimeMillis() - wStart
-                    Log.i(TAG, "sendFile: flush完了 ${out.bytes.size}B in ${wMs}ms gid=$gid")
+                    fileDiagnostic(gid, out.peerId, "tcp_write_flushed_native", "outgoing",
+                        "total=${out.plainSize} durationMs=$wMs")
+                    Log.i(TAG, "sendFile: flush完了 ${out.plainSize}B in ${wMs}ms gid=$gid")
                     mainHandler.post {
                         notifyListeners("fileProgress", JSObject()
                             .put("gid", gid).put("peerId", out.peerId)
                             .put("stage", "tcp_write_done")
-                            .put("detail", "${out.bytes.size}B in ${wMs}ms"))
+                            .put("detail", "${out.plainSize}B in ${wMs}ms")
+                            .put("transferred", out.plainSize).put("total", out.plainSize))
                     }
 
                     // 送信方向だけ閉じる。これで相手のreadFullyがEOFで満たされる。
@@ -1828,7 +2204,7 @@ class WifiAwarePlugin : Plugin() {
                     // 待ち時間は転送時間に比例するので、データ量から見積もる
                     // (最低5秒、1MBあたり+5秒、上限はIO_TIMEOUT_MS)。
                     // 相手が異常終了した場合にここで固まらないための保険。
-                    val waitMs = (5_000 + (out.bytes.size / 1024 / 1024) * 5_000)
+                    val waitMs = (5_000 + (out.plainSize / 1024 / 1024) * 5_000)
                         .coerceAtMost(IO_TIMEOUT_MS)
                     sock.soTimeout = waitMs
                     val ack = try {
@@ -1844,22 +2220,86 @@ class WifiAwarePlugin : Plugin() {
                             .put("stage", "tcp_peer_closed").put("detail", "ack=$ack"))
                     }
                 }
-                Log.d(TAG, "sendFile: sent gid=$gid ${out.bytes.size}B → ${out.peerId}")
+                out.clientSocket = null
+                Log.d(TAG, "sendFile: sent gid=$gid ${out.plainSize}B → ${out.peerId}")
                 outgoingFiles.remove(gid)
+                fileDiagnostic(gid, out.peerId, "send_completed_native", "outgoing",
+                    "total=${out.plainSize}")
                 mainHandler.post {
                     cleanupOutgoing(out)
                     notifyListeners("fileSent", JSObject()
                         .put("peerId", out.peerId).put("gid", gid)
-                        .put("messageId", out.messageId).put("size", out.bytes.size))
+                        .put("messageId", out.messageId).put("size", out.plainSize)
+                        .put("sha256", out.expectedSha256 ?: "")
+                        .put("protocolVersion", out.protocolVersion))
                     out.call.setKeepAlive(false)
                     out.call.resolve(JSObject().put("status", "sent").put("gid", gid)
-                        .put("messageId", out.messageId).put("size", out.bytes.size))
+                        .put("messageId", out.messageId).put("size", out.plainSize))
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "sendFile transfer error gid=$gid: ${e.message}")
                 mainHandler.post { failOutgoing(out, e.message ?: "transfer failed") }
             }
         }
+    }
+
+    /** v2 wire formatを暗号化しながら送る。平文・暗号文とも全体を保持しない。 */
+    private fun writeAttachmentV2(dos: DataOutputStream, out: OutgoingFile) {
+        val sourceUri = out.sourceUri ?: throw IOException("attachment source URI missing")
+        val expectedHash = out.expectedSha256 ?: throw IOException("attachment SHA-256 missing")
+        val key = out.fileKey ?: throw IOException("attachment key missing")
+        val nameBytes = out.fileName.toByteArray(Charsets.UTF_8)
+        val mimeBytes = out.mimeType.toByteArray(Charsets.UTF_8)
+        if (nameBytes.size > MAX_NAME_BYTES || mimeBytes.size > MAX_MIME_BYTES) {
+            throw IOException("attachment metadata too large")
+        }
+        val hashBytes = expectedHash.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val iv = ByteArray(GCM_IV_BYTES).also { SecureRandom().nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            updateAAD(attachmentAad(out.gid, out.plainSize, expectedHash))
+        }
+
+        dos.writeInt(FILE_MAGIC_V2)
+        dos.writeInt(nameBytes.size); dos.write(nameBytes)
+        dos.writeInt(mimeBytes.size); dos.write(mimeBytes)
+        dos.writeInt(out.plainSize)
+        dos.write(hashBytes)
+        dos.write(iv)
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        var sent = 0
+        var lastProgressAt = 0L
+        context.contentResolver.openInputStream(sourceUri)?.use { input ->
+            val buffer = ByteArray(STREAM_BUFFER_BYTES)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (!outgoingFiles.containsKey(out.gid)) throw IOException("transfer cancelled")
+                sent += read
+                if (sent > out.plainSize) throw IOException("source grew during transfer")
+                digest.update(buffer, 0, read)
+                cipher.update(buffer, 0, read)?.takeIf { it.isNotEmpty() }?.let(dos::write)
+                out.diagnosticPlainBytes = sent
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || sent == out.plainSize) {
+                    lastProgressAt = now
+                    val progressSnapshot = sent
+                    mainHandler.post {
+                        notifyListeners("fileProgress", JSObject()
+                            .put("gid", out.gid).put("peerId", out.peerId)
+                            .put("stage", "transferring")
+                            .put("transferred", progressSnapshot).put("total", out.plainSize))
+                    }
+                }
+            }
+        } ?: throw IOException("cannot reopen selected file")
+        if (sent != out.plainSize) throw IOException("source size changed: $sent != ${out.plainSize}")
+        val actualHash = digest.digest().toHex()
+        if (!actualHash.equals(expectedHash, ignoreCase = true)) {
+            throw IOException("source SHA-256 changed before transfer")
+        }
+        cipher.doFinal()?.takeIf { it.isNotEmpty() }?.let(dos::write)
     }
 
     /** 受信側: 確立したDataPath経由でTCP受信 */
@@ -1924,11 +2364,32 @@ class WifiAwarePlugin : Plugin() {
                 }
             }
             if (sock == null) throw (lastErr ?: IOException("connect failed"))
+            inc.clientSocket = sock
 
             sock.use { sck ->
                 sck.soTimeout = IO_TIMEOUT_MS
                 val rStart = System.currentTimeMillis()
                 DataInputStream(java.io.BufferedInputStream(sck.getInputStream())).use { dis ->
+                    if (inc.protocolVersion == 2) {
+                        val received = receiveAttachmentV2(dis, inc, ::stage)
+                        try { sck.shutdownOutput() } catch (_: Exception) {}
+                        incomingFiles.remove(inc.gid)
+                        mainHandler.post {
+                            cleanupIncoming(inc)
+                            notifyListeners("fileReceived", JSObject()
+                                .put("peerId", inc.peerId)
+                                .put("gid", inc.gid)
+                                .put("messageId", inc.messageId)
+                                .put("fileName", received.fileName)
+                                .put("mimeType", received.mimeType)
+                                .put("size", received.size)
+                                .put("sha256", received.sha256)
+                                .put("localPath", received.file.absolutePath)
+                                .put("contentUri", received.contentUri)
+                                .put("protocolVersion", 2))
+                        }
+                        return@use
+                    }
                     val nameLen = dis.readInt()
                     if (nameLen < 0 || nameLen > MAX_NAME_BYTES) throw IOException("bad nameLen=$nameLen")
                     val nameBytes = ByteArray(nameLen).also { dis.readFully(it) }
@@ -1975,6 +2436,7 @@ class WifiAwarePlugin : Plugin() {
                     }
                 }
             }
+            inc.clientSocket = null
         } catch (e: Exception) {
             Log.e(TAG, "receiveFileOverTcp error gid=${inc.gid}: " +
                 "${e.javaClass.simpleName}: ${e.message}")
@@ -1989,10 +2451,127 @@ class WifiAwarePlugin : Plugin() {
         }
     }
 
+    private data class ReceivedAttachment(
+        val file: File,
+        val contentUri: String,
+        val fileName: String,
+        val mimeType: String,
+        val size: Int,
+        val sha256: String,
+    )
+
+    /** v2 wire formatを一時ファイルへ復号し、GCM認証・サイズ・SHAを全て確認後に確定する。 */
+    private fun receiveAttachmentV2(
+        dis: DataInputStream,
+        inc: IncomingFile,
+        stage: (String, String) -> Unit,
+    ): ReceivedAttachment {
+        val key = inc.fileKey ?: throw IOException("attachment key missing")
+        if (dis.readInt() != FILE_MAGIC_V2) throw IOException("bad attachment magic")
+        val nameLen = dis.readInt()
+        if (nameLen <= 0 || nameLen > MAX_NAME_BYTES) throw IOException("bad name length")
+        val nameBytes = ByteArray(nameLen).also(dis::readFully)
+        val mimeLen = dis.readInt()
+        if (mimeLen <= 0 || mimeLen > MAX_MIME_BYTES) throw IOException("bad MIME length")
+        val mimeBytes = ByteArray(mimeLen).also(dis::readFully)
+        val plainSize = dis.readInt()
+        if (plainSize <= 0 || plainSize > MAX_FILE_BYTES || plainSize != inc.expectedSize) {
+            throw IOException("attachment size mismatch: $plainSize != ${inc.expectedSize}")
+        }
+        val wireHash = ByteArray(32).also(dis::readFully).toHex()
+        val expectedHash = inc.expectedSha256
+            ?: throw IOException("expected attachment SHA-256 missing")
+        if (!wireHash.equals(expectedHash, ignoreCase = true)) {
+            throw IOException("attachment offer/header SHA-256 mismatch")
+        }
+        val iv = ByteArray(GCM_IV_BYTES).also(dis::readFully)
+        val fileName = sanitizeFileName(String(nameBytes, Charsets.UTF_8))
+        val mimeType = String(mimeBytes, Charsets.UTF_8).take(MAX_MIME_BYTES)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            updateAAD(attachmentAad(inc.gid, plainSize, expectedHash))
+        }
+
+        val receivedDir = File(context.filesDir, "received").also { dir ->
+            if (!dir.exists() && !dir.mkdirs()) throw IOException("cannot create received directory")
+        }
+        val partFile = File(receivedDir, ".${inc.gid}.part")
+        val finalFile = File(receivedDir, "${inc.gid}_$fileName")
+        var finalized = false
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var plainWritten = 0
+            var encryptedRemaining = plainSize + GCM_TAG_BYTES
+            var lastProgressAt = 0L
+            FileOutputStream(partFile, false).use { output ->
+                val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                while (encryptedRemaining > 0) {
+                    if (!incomingFiles.containsKey(inc.gid)) throw IOException("transfer cancelled")
+                    val read = dis.read(buffer, 0, minOf(buffer.size, encryptedRemaining))
+                    if (read < 0) throw EOFException("attachment ciphertext truncated")
+                    encryptedRemaining -= read
+                    val plain = cipher.update(buffer, 0, read)
+                    if (plain != null && plain.isNotEmpty()) {
+                        output.write(plain)
+                        digest.update(plain)
+                        plainWritten += plain.size
+                        inc.diagnosticPlainBytes = plainWritten
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastProgressAt >= PROGRESS_INTERVAL_MS) {
+                        lastProgressAt = now
+                        val progressSnapshot = plainWritten
+                        stage("transferring", "$progressSnapshot/$plainSize")
+                        mainHandler.post {
+                            notifyListeners("fileProgress", JSObject()
+                                .put("gid", inc.gid).put("peerId", inc.peerId)
+                                .put("stage", "transferring")
+                                .put("transferred", progressSnapshot).put("total", plainSize))
+                        }
+                    }
+                }
+                val tail = cipher.doFinal()
+                if (tail.isNotEmpty()) {
+                    output.write(tail)
+                    digest.update(tail)
+                    plainWritten += tail.size
+                }
+                output.fd.sync()
+            }
+            if (plainWritten != plainSize) {
+                throw IOException("decrypted size mismatch: $plainWritten != $plainSize")
+            }
+            val actualHash = digest.digest().toHex()
+            if (!actualHash.equals(expectedHash, ignoreCase = true)) {
+                throw IOException("attachment SHA-256 verification failed")
+            }
+            if (finalFile.exists() && !finalFile.delete()) {
+                throw IOException("cannot replace existing received file")
+            }
+            if (!partFile.renameTo(finalFile)) throw IOException("cannot finalize received file")
+            finalized = true
+            inc.diagnosticPlainBytes = plainSize
+            fileDiagnostic(inc.gid, inc.peerId, "receive_verified_saved_native", "incoming",
+                "total=$plainSize")
+            val shareUri = FileProvider.getUriForFile(
+                context,
+                context.packageName + ".fileprovider",
+                finalFile,
+            ).toString()
+            stage("verified", "$plainSize bytes sha256=${actualHash.take(12)}")
+            return ReceivedAttachment(
+                finalFile, shareUri, fileName, mimeType, plainSize, actualHash,
+            )
+        } finally {
+            if (!finalized) partFile.delete()
+        }
+    }
+
     private fun cleanupOutgoing(o: OutgoingFile) {
         // 転送が終わったので、先送りしていた再発見があれば実行する
         mainHandler.post { runDeferredRediscovery() }
         o.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+        try { o.clientSocket?.close() } catch (_: Exception) {}
         try { o.serverSocket?.close() } catch (_: Exception) {}
         o.netCb?.let {
             try {
@@ -2005,6 +2584,7 @@ class WifiAwarePlugin : Plugin() {
     private fun cleanupIncoming(i: IncomingFile) {
         mainHandler.post { runDeferredRediscovery() }
         i.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+        try { i.clientSocket?.close() } catch (_: Exception) {}
         i.netCb?.let {
             try {
                 (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
@@ -2088,6 +2668,8 @@ class WifiAwarePlugin : Plugin() {
             if (type == "file_abort") {
                 val g = json.optString("g")
                 val reason = json.optString("reason", "peer_aborted")
+                fileDiagnostic(g, peerId, "abort_received_native", "control",
+                    "prepared=${preparedFiles.containsKey(g)} outgoing=${outgoingFiles.containsKey(g)} incoming=${incomingFiles.containsKey(g)}")
                 preparedFiles[g]?.let { failPrepared(it, "peer aborted: $reason") }
                     ?: outgoingFiles[g]?.let { failOutgoing(it, "peer aborted: $reason") }
                 return
@@ -2107,6 +2689,42 @@ class WifiAwarePlugin : Plugin() {
 
             val rawStr = String(raw, Charsets.UTF_8)
             when (type) {
+                "f2" -> {
+                    val offerGid = json.optString("g")
+                    val size = json.optInt("z", -1)
+                    val hashHex = try {
+                        Base64.decode(
+                            json.optString("h"),
+                            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+                        ).takeIf { it.size == 32 }?.toHex()
+                    } catch (_: Exception) { null }
+                    if (!offerGid.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) ||
+                        size <= 0 || size > MAX_FILE_BYTES || hashHex == null) {
+                        Log.w(TAG, "f2: invalid attachment offer gid=$offerGid size=$size")
+                        if (offerGid.isNotEmpty()) sendFileReject(peerId, offerGid, "invalid_offer")
+                        return
+                    }
+                    if (hasFileTransferForPeer(peerId)) {
+                        sendFileReject(peerId, offerGid, "peer_busy")
+                        return
+                    }
+                    val offeredName = sanitizeFileName(json.optString("n", "attachment"))
+                    val offeredMime = json.optString("t", "application/octet-stream")
+                        .take(MAX_MIME_BYTES)
+                    notifyListeners("fileProgress", JSObject()
+                        .put("gid", offerGid).put("peerId", peerId)
+                        .put("stage", "offer_received").put("transferred", 0)
+                        .put("total", size))
+                    notifyListeners("fileOffer", JSObject()
+                        .put("peerId", peerId)
+                        .put("gid", offerGid)
+                        .put("messageId", offerGid)
+                        .put("fileName", offeredName)
+                        .put("mimeType", offeredMime)
+                        .put("size", size)
+                        .put("sha256", hashHex)
+                        .put("protocolVersion", 2))
+                }
                 "file_meta" -> {
                     val offerGid = json.optString("g")
                     val offerMessageId = json.optString("m")
@@ -2202,23 +2820,39 @@ class WifiAwarePlugin : Plugin() {
     fun cancelFile(call: PluginCall) {
         val gid = call.getString("gid") ?: run { call.reject("gid required"); return }
         val reason = call.getString("reason")?.take(80) ?: "cancelled"
+        fileDiagnostic(gid, "", "cancel_requested_native", "unknown",
+            "prepared=${preparedFiles.containsKey(gid)} outgoing=${outgoingFiles.containsKey(gid)} incoming=${incomingFiles.containsKey(gid)}")
         outgoingFiles[gid]?.let {
+            fileDiagnostic(gid, it.peerId, "cancel_target_native", "outgoing",
+                "registry=outgoing protocolVersion=${it.protocolVersion} plainBytesProcessed=${it.diagnosticPlainBytes} total=${it.plainSize} socketPresent=${it.clientSocket != null}")
             failOutgoing(it, reason)
+            fileDiagnostic(gid, it.peerId, "cancel_result_native", "outgoing",
+                "status=cancelled remoteNotification=not_attempted")
             call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
             return
         }
         preparedFiles[gid]?.let {
+            fileDiagnostic(gid, it.peerId, "cancel_target_native", "outgoing",
+                "registry=prepared total=${it.expectedSize} accepted=${it.accepted}")
             failPrepared(it, reason)
+            fileDiagnostic(gid, it.peerId, "cancel_result_native", "outgoing",
+                "status=cancelled remoteNotification=not_attempted")
             call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
             return
         }
         incomingFiles.remove(gid)?.let {
+            fileDiagnostic(gid, it.peerId, "cancel_target_native", "incoming",
+                "registry=incoming protocolVersion=${it.protocolVersion} plainBytesProcessed=${it.diagnosticPlainBytes} total=${it.expectedSize} socketPresent=${it.clientSocket != null}")
             cleanupIncoming(it)
             notifyListeners("fileError", JSObject()
                 .put("peerId", it.peerId).put("gid", gid).put("error", reason))
+            fileDiagnostic(gid, it.peerId, "cancel_result_native", "incoming",
+                "status=cancelled remoteNotification=not_attempted")
             call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
             return
         }
+        fileDiagnostic(gid, "", "cancel_result_native", "unknown",
+            "status=not_found remoteNotification=not_attempted")
         call.resolve(JSObject().put("status", "not_found").put("gid", gid))
     }
 

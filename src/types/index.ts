@@ -62,6 +62,14 @@ export interface Attachment {
   name?: string      // fileName のエイリアス
   mimeType: string
   size: number
+  /** Phase 2: 転送単位IDと検証済みSHA-256。 */
+  transferId?: string
+  sha256?: string
+  sourceUri?: string
+  contentUri?: string
+  transferState?: 'offered' | 'accepted' | 'transferring' | 'complete' | 'failed' | 'cancelled'
+  progress?: number
+  error?: string
 }
 
 // --- コンタクト ---

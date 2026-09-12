@@ -48,7 +48,7 @@
 import {
   IonApp, IonRouterOutlet, IonModal, IonHeader, IonToolbar, IonTitle,
   IonContent, IonAvatar, IonButton, IonChip, IonIcon, IonLabel,
-  toastController,
+  toastController, alertController,
 } from '@ionic/vue'
 import { bluetoothOutline, globeOutline } from 'ionicons/icons'
 import { onMounted, ref, watch } from 'vue'
@@ -64,7 +64,7 @@ import { debugLogger } from '@/services/debugLogger'
 import { WifiAware } from '@/plugins/WifiAware'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
-import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwarePsk } from '@/services/transportCrypto'
+import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwareFileKey, getAwarePsk } from '@/services/transportCrypto'
 import { transportPolicy } from '@/services/transportPolicy'
 import { BUILD_INFO } from '@/services/buildInfo'
 import { WifiAwareLifecycleController } from '@/services/wifiAwareLifecycle'
@@ -1064,10 +1064,74 @@ async function initializeWithAccount(acc: any) {
           }
           try {
             const psk = await getAwarePsk(peerId)
-            debugLogger.info('WIFI', `fileOffer accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
-            await WifiAware.acceptFile({ peerId, gid, messageId, psk, expectedSize: size })
+            if (Number(data.protocolVersion ?? 1) === 2) {
+              const sha256 = String(data.sha256 ?? '').toLowerCase()
+              const fileName = String(data.fileName ?? 'attachment')
+              const mimeType = String(data.mimeType ?? 'application/octet-stream')
+              if (!/^[0-9a-f]{64}$/.test(sha256)) {
+                await WifiAware.rejectFile({ peerId, gid, reason: 'invalid_offer' }).catch(() => {})
+                return
+              }
+              const sender = conversationsStore.contacts.get(peerId)
+              const decision = await alertController.create({
+                header: 'ファイルを受信しますか？',
+                subHeader: sender?.displayName ?? `@${sender?.handle ?? peerId.slice(0, 12)}`,
+                message: `${fileName}\n${(size / 1024).toFixed(size >= 1024 * 1024 ? 0 : 1)} KB`,
+                backdropDismiss: false,
+                buttons: [
+                  { text: '拒否', role: 'cancel' },
+                  { text: '受信', role: 'confirm' },
+                ],
+              })
+              debugLogger.info('WIFI_AWARE', `[offer_dialog_present_requested] gid=${gid}`,
+                JSON.stringify({ peer: peerId.slice(0, 16), direction: 'incoming', total: size }))
+              await decision.present()
+              debugLogger.info('WIFI_AWARE', `[offer_dialog_presented] gid=${gid}`)
+              const result = await decision.onDidDismiss()
+              debugLogger.info('WIFI_AWARE', `[offer_dialog_dismissed] gid=${gid}`,
+                JSON.stringify({ role: result.role ?? 'unknown' }))
+              if (result.role !== 'confirm') {
+                await WifiAware.rejectFile({ peerId, gid, reason: 'user_rejected' }).catch(() => {})
+                return
+              }
+              const fileKey = await getAwareFileKey(peerId, gid)
+              const conv = conversationsStore.getOrCreateConversation(peerId)
+              await conversationsStore.addMessage(conv.id, {
+                id: messageId,
+                senderPubkey: peerId,
+                senderPublicKey: peerId,
+                recipientPubkey: accountStore.account?.publicKey ?? '',
+                recipientPublicKey: accountStore.account?.publicKey ?? '',
+                conversationId: conv.id,
+                content: `📎 ${fileName}`,
+                attachments: [{
+                  id: `att_${gid}`, transferId: gid,
+                  type: mimeType.startsWith('image/') ? 'image'
+                    : mimeType.startsWith('video/') ? 'video' : 'file',
+                  localPath: '', fileName, name: fileName, mimeType, size, sha256,
+                  transferState: 'accepted', progress: 0,
+                }],
+                read: activeChatPubkey.value === peerId,
+                status: 'sending',
+                transport: 'wifiaware',
+                createdAt: Date.now(),
+              })
+              debugLogger.info('WIFI', `attachment accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
+              await WifiAware.acceptFile({
+                peerId, gid, messageId, psk, expectedSize: size,
+                attachmentV2: true, fileName, mimeType, sha256, fileKey,
+                srcPubkey: accountStore.account?.publicKey,
+              })
+            } else {
+              // 旧版の長文/TCPフォールバックは従来どおり自動承認する。
+              debugLogger.info('WIFI', `legacy fileOffer accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
+              await WifiAware.acceptFile({ peerId, gid, messageId, psk, expectedSize: size })
+            }
           } catch (e: any) {
             debugLogger.warn('WIFI', `acceptFile failed: ${e?.message ?? e}`)
+            await conversationsStore.updateAttachmentTransfer(gid, {
+              transferState: 'failed', error: e?.message ?? String(e),
+            }, 'failed')
           }
         })
 
@@ -1087,6 +1151,58 @@ async function initializeWithAccount(acc: any) {
             return
           }
           debugLogger.success('WIFI', `fileReceived: gid=${data.gid} (${data.size}B) from ${peerId.slice(0,16)}`)
+          if (Number(data.protocolVersion ?? 1) === 2) {
+            const gid = String(data.gid ?? '')
+            const fileName = String(data.fileName ?? 'attachment')
+            const mimeType = String(data.mimeType ?? 'application/octet-stream')
+            const localPath = String(data.localPath ?? '')
+            const sha256 = String(data.sha256 ?? '').toLowerCase()
+            if (!localPath || !/^[0-9a-f]{64}$/.test(sha256)) {
+              debugLogger.warn('WIFI', `v2 attachment missing verified path/hash — discarded gid=${gid}`)
+              return
+            }
+            const updated = await conversationsStore.updateAttachmentTransfer(gid, {
+              localPath,
+              contentUri: String(data.contentUri ?? ''),
+              fileName,
+              name: fileName,
+              mimeType,
+              size: Number(data.size ?? 0),
+              sha256,
+              transferState: 'complete',
+              progress: 100,
+              error: undefined,
+            }, 'delivered')
+            if (!updated) {
+              const conv = conversationsStore.getOrCreateConversation(peerId)
+              await conversationsStore.addMessage(conv.id, {
+                id: messageId,
+                senderPubkey: peerId,
+                senderPublicKey: peerId,
+                recipientPubkey: accountStore.account?.publicKey ?? '',
+                recipientPublicKey: accountStore.account?.publicKey ?? '',
+                conversationId: conv.id,
+                content: `📎 ${fileName}`,
+                attachments: [{
+                  id: `att_${gid}`, transferId: gid,
+                  type: mimeType.startsWith('image/') ? 'image'
+                    : mimeType.startsWith('video/') ? 'video' : 'file',
+                  localPath, contentUri: String(data.contentUri ?? ''),
+                  fileName, name: fileName, mimeType, size: Number(data.size ?? 0), sha256,
+                  transferState: 'complete', progress: 100,
+                }],
+                read: activeChatPubkey.value === peerId,
+                status: 'delivered',
+                transport: 'wifiaware',
+                createdAt: Date.now(),
+              })
+            }
+            if (activeChatPubkey.value !== peerId) {
+              await sendMessageNotification(peerId, `📎 ${fileName}`)
+            }
+            debugLogger.success('WIFI', `v2 attachment verified and stored gid=${gid}`)
+            return
+          }
           // base64 → seal済み文字列 → 復号(fail-closed)
           let sealedStr = ''
           try {
@@ -1155,10 +1271,55 @@ async function initializeWithAccount(acc: any) {
         //          → caps_waiting_port(数回) → datapath_up
         //   [送信] file_accept_received → responder_listening
         //          → responder_datapath_up → tcp_accepted
-        await WifiAware.addListener('fileProgress', (data: any) => {
-          const gid = (data?.gid ?? '').slice(0, 8)
+        await WifiAware.addListener('fileSent', async (data: any) => {
+          if (Number(data?.protocolVersion ?? 1) !== 2) return
+          debugLogger.info('WIFI_AWARE', `[file_sent_event_received] gid=${data.gid ?? ''}`,
+            JSON.stringify({ peer: String(data.peerId ?? '').slice(0, 16), direction: 'outgoing', total: data.size }))
+          await conversationsStore.updateAttachmentTransfer(String(data.gid ?? ''), {
+            transferState: 'complete', progress: 100, error: undefined,
+          }, 'sent')
+        })
+
+        await WifiAware.addListener('fileError', async (data: any) => {
+          const gid = String(data?.gid ?? '')
+          if (!gid) return
+          debugLogger.info('WIFI_AWARE', `[file_error_event_received] gid=${gid}`,
+            JSON.stringify({ peer: String(data.peerId ?? '').slice(0, 16) }))
+          await conversationsStore.updateAttachmentTransfer(gid, {
+            transferState: 'failed', error: String(data?.error ?? 'transfer failed'),
+          }, 'failed')
+        })
+
+        // 計測専用イベント。fileProgressに混ぜると診断名がUI状態を変更してしまう。
+        await WifiAware.addListener('fileDiagnostic', data => {
+          debugLogger.info('WIFI_AWARE', `[${data.stage}] gid=${data.gid}`,
+            JSON.stringify({ peer: data.peerId.slice(0, 16), direction: data.direction,
+              nativeTs: data.nativeTs, nativeElapsedMs: data.nativeElapsedMs,
+              detail: data.detail }))
+        })
+
+        await WifiAware.addListener('fileProgress', async (data: any) => {
+          const gid = String(data?.gid ?? '')
           debugLogger.info('WIFI_AWARE', `[${data?.stage ?? '?'}] gid=${gid}`,
-            `${data?.detail ?? ''} peer=${(data?.peerId ?? '').slice(0, 16)}`)
+            `${data?.detail ?? ''} peer=${(data?.peerId ?? '').slice(0, 16)}` +
+            ` transferred=${data?.transferred ?? 'unknown'} total=${data?.total ?? 'unknown'}`)
+          const transferId = String(data?.gid ?? '')
+          if (!transferId) return
+          const stage = String(data?.stage ?? '')
+          const total = Number(data?.total ?? 0)
+          const transferred = Number(data?.transferred ?? 0)
+          const progress = total > 0
+            ? Math.max(0, Math.min(99, Math.round(transferred / total * 100)))
+            : undefined
+          const transferState = stage === 'transferring' ? 'transferring'
+            : stage.includes('accept') || stage.includes('datapath') || stage.includes('tcp_')
+              ? 'accepted' : stage.includes('offer') || stage.includes('meta_')
+                ? 'offered' : undefined
+          if (transferState) {
+            await conversationsStore.updateAttachmentTransfer(transferId, {
+              transferState, ...(progress == null ? {} : { progress }),
+            })
+          }
         })
 
         // ── ピアのPeerHandleが尽きた (2026-08-07 追加) ──────────────────
