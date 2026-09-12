@@ -343,6 +343,11 @@ class WifiAwarePlugin : Plugin() {
                 ps.mid.removePrefix("fileready_") to "ready_send_succeeded"
             ps.mid.startsWith("filereject_") ->
                 ps.mid.removePrefix("filereject_") to "reject_send_succeeded"
+            ps.mid.startsWith("fileabort_") -> {
+                fileDiagnostic(ps.mid.removePrefix("fileabort_"), ps.peerId,
+                    "abort_send_succeeded", "control", "attempt=${ps.attempt}")
+                return
+            }
             else -> return
         }
         notifyListeners("fileProgress", JSObject()
@@ -453,6 +458,8 @@ class WifiAwarePlugin : Plugin() {
         val expectedSha256: String? = null,
         val fileKey: ByteArray? = null,
         val protocolVersion: Int = 1,
+        /** 診断用の平文処理量。相手での検証・保存完了を意味しない。 */
+        @Volatile var diagnosticPlainBytes: Int = 0,
         var serverSocket: ServerSocket? = null,
         var clientSocket: Socket? = null,
         var netCb: ConnectivityManager.NetworkCallback? = null,
@@ -484,6 +491,7 @@ class WifiAwarePlugin : Plugin() {
         val fileKey: ByteArray? = null,
         val protocolVersion: Int = 1,
         var clientSocket: Socket? = null,
+        @Volatile var diagnosticPlainBytes: Int = 0,
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
         @Volatile var connecting: Boolean = false,
@@ -492,6 +500,23 @@ class WifiAwarePlugin : Plugin() {
     private val preparedFiles = ConcurrentHashMap<String, PreparedFile>()
     private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
     private val ioExecutor = Executors.newCachedThreadPool()
+
+    /** 観測専用。発生元で時刻を採り、Bridge到着時刻と区別する。
+     * fileProgressとは分離し、診断イベントでJSの転送状態を変えない。 */
+    private fun fileDiagnostic(
+        gid: String, peerId: String, stage: String, direction: String, detail: String = "",
+    ) {
+        try {
+            notifyListeners("fileDiagnostic", JSObject()
+                .put("gid", gid).put("peerId", peerId).put("stage", stage)
+                .put("direction", direction).put("detail", detail)
+                .put("nativeTs", System.currentTimeMillis())
+                .put("nativeElapsedMs", SystemClock.elapsedRealtime()))
+        } catch (e: Exception) {
+            // 診断の失敗を送受信の失敗にしない。鍵・URI・本文は記録しない。
+            Log.w(TAG, "fileDiagnostic unavailable: ${e.javaClass.simpleName}")
+        }
+    }
 
     /** file_metaの無線送達が確認できてからaccept待ちを開始する。
      * enqueue時点から数えると、端末キュー滞留だけで猶予を消費してしまう。 */
@@ -2157,6 +2182,8 @@ class WifiAwarePlugin : Plugin() {
                     }
                     dos.flush()
                     val wMs = System.currentTimeMillis() - wStart
+                    fileDiagnostic(gid, out.peerId, "tcp_write_flushed_native", "outgoing",
+                        "total=${out.plainSize} durationMs=$wMs")
                     Log.i(TAG, "sendFile: flush完了 ${out.plainSize}B in ${wMs}ms gid=$gid")
                     mainHandler.post {
                         notifyListeners("fileProgress", JSObject()
@@ -2196,6 +2223,8 @@ class WifiAwarePlugin : Plugin() {
                 out.clientSocket = null
                 Log.d(TAG, "sendFile: sent gid=$gid ${out.plainSize}B → ${out.peerId}")
                 outgoingFiles.remove(gid)
+                fileDiagnostic(gid, out.peerId, "send_completed_native", "outgoing",
+                    "total=${out.plainSize}")
                 mainHandler.post {
                     cleanupOutgoing(out)
                     notifyListeners("fileSent", JSObject()
@@ -2251,6 +2280,7 @@ class WifiAwarePlugin : Plugin() {
                 if (sent > out.plainSize) throw IOException("source grew during transfer")
                 digest.update(buffer, 0, read)
                 cipher.update(buffer, 0, read)?.takeIf { it.isNotEmpty() }?.let(dos::write)
+                out.diagnosticPlainBytes = sent
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || sent == out.plainSize) {
                     lastProgressAt = now
@@ -2485,6 +2515,7 @@ class WifiAwarePlugin : Plugin() {
                         output.write(plain)
                         digest.update(plain)
                         plainWritten += plain.size
+                        inc.diagnosticPlainBytes = plainWritten
                     }
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastProgressAt >= PROGRESS_INTERVAL_MS) {
@@ -2519,6 +2550,9 @@ class WifiAwarePlugin : Plugin() {
             }
             if (!partFile.renameTo(finalFile)) throw IOException("cannot finalize received file")
             finalized = true
+            inc.diagnosticPlainBytes = plainSize
+            fileDiagnostic(inc.gid, inc.peerId, "receive_verified_saved_native", "incoming",
+                "total=$plainSize")
             val shareUri = FileProvider.getUriForFile(
                 context,
                 context.packageName + ".fileprovider",
@@ -2634,6 +2668,8 @@ class WifiAwarePlugin : Plugin() {
             if (type == "file_abort") {
                 val g = json.optString("g")
                 val reason = json.optString("reason", "peer_aborted")
+                fileDiagnostic(g, peerId, "abort_received_native", "control",
+                    "prepared=${preparedFiles.containsKey(g)} outgoing=${outgoingFiles.containsKey(g)} incoming=${incomingFiles.containsKey(g)}")
                 preparedFiles[g]?.let { failPrepared(it, "peer aborted: $reason") }
                     ?: outgoingFiles[g]?.let { failOutgoing(it, "peer aborted: $reason") }
                 return
@@ -2784,23 +2820,39 @@ class WifiAwarePlugin : Plugin() {
     fun cancelFile(call: PluginCall) {
         val gid = call.getString("gid") ?: run { call.reject("gid required"); return }
         val reason = call.getString("reason")?.take(80) ?: "cancelled"
+        fileDiagnostic(gid, "", "cancel_requested_native", "unknown",
+            "prepared=${preparedFiles.containsKey(gid)} outgoing=${outgoingFiles.containsKey(gid)} incoming=${incomingFiles.containsKey(gid)}")
         outgoingFiles[gid]?.let {
+            fileDiagnostic(gid, it.peerId, "cancel_target_native", "outgoing",
+                "registry=outgoing protocolVersion=${it.protocolVersion} plainBytesProcessed=${it.diagnosticPlainBytes} total=${it.plainSize} socketPresent=${it.clientSocket != null}")
             failOutgoing(it, reason)
+            fileDiagnostic(gid, it.peerId, "cancel_result_native", "outgoing",
+                "status=cancelled remoteNotification=not_attempted")
             call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
             return
         }
         preparedFiles[gid]?.let {
+            fileDiagnostic(gid, it.peerId, "cancel_target_native", "outgoing",
+                "registry=prepared total=${it.expectedSize} accepted=${it.accepted}")
             failPrepared(it, reason)
+            fileDiagnostic(gid, it.peerId, "cancel_result_native", "outgoing",
+                "status=cancelled remoteNotification=not_attempted")
             call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
             return
         }
         incomingFiles.remove(gid)?.let {
+            fileDiagnostic(gid, it.peerId, "cancel_target_native", "incoming",
+                "registry=incoming protocolVersion=${it.protocolVersion} plainBytesProcessed=${it.diagnosticPlainBytes} total=${it.expectedSize} socketPresent=${it.clientSocket != null}")
             cleanupIncoming(it)
             notifyListeners("fileError", JSObject()
                 .put("peerId", it.peerId).put("gid", gid).put("error", reason))
+            fileDiagnostic(gid, it.peerId, "cancel_result_native", "incoming",
+                "status=cancelled remoteNotification=not_attempted")
             call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
             return
         }
+        fileDiagnostic(gid, "", "cancel_result_native", "unknown",
+            "status=not_found remoteNotification=not_attempted")
         call.resolve(JSObject().put("status", "not_found").put("gid", gid))
     }
 

@@ -1083,8 +1083,13 @@ async function initializeWithAccount(acc: any) {
                   { text: '受信', role: 'confirm' },
                 ],
               })
+              debugLogger.info('WIFI_AWARE', `[offer_dialog_present_requested] gid=${gid}`,
+                JSON.stringify({ peer: peerId.slice(0, 16), direction: 'incoming', total: size }))
               await decision.present()
+              debugLogger.info('WIFI_AWARE', `[offer_dialog_presented] gid=${gid}`)
               const result = await decision.onDidDismiss()
+              debugLogger.info('WIFI_AWARE', `[offer_dialog_dismissed] gid=${gid}`,
+                JSON.stringify({ role: result.role ?? 'unknown' }))
               if (result.role !== 'confirm') {
                 await WifiAware.rejectFile({ peerId, gid, reason: 'user_rejected' }).catch(() => {})
                 return
@@ -1268,6 +1273,8 @@ async function initializeWithAccount(acc: any) {
         //          → responder_datapath_up → tcp_accepted
         await WifiAware.addListener('fileSent', async (data: any) => {
           if (Number(data?.protocolVersion ?? 1) !== 2) return
+          debugLogger.info('WIFI_AWARE', `[file_sent_event_received] gid=${data.gid ?? ''}`,
+            JSON.stringify({ peer: String(data.peerId ?? '').slice(0, 16), direction: 'outgoing', total: data.size }))
           await conversationsStore.updateAttachmentTransfer(String(data.gid ?? ''), {
             transferState: 'complete', progress: 100, error: undefined,
           }, 'sent')
@@ -1276,15 +1283,26 @@ async function initializeWithAccount(acc: any) {
         await WifiAware.addListener('fileError', async (data: any) => {
           const gid = String(data?.gid ?? '')
           if (!gid) return
+          debugLogger.info('WIFI_AWARE', `[file_error_event_received] gid=${gid}`,
+            JSON.stringify({ peer: String(data.peerId ?? '').slice(0, 16) }))
           await conversationsStore.updateAttachmentTransfer(gid, {
             transferState: 'failed', error: String(data?.error ?? 'transfer failed'),
           }, 'failed')
         })
 
+        // 計測専用イベント。fileProgressに混ぜると診断名がUI状態を変更してしまう。
+        await WifiAware.addListener('fileDiagnostic', data => {
+          debugLogger.info('WIFI_AWARE', `[${data.stage}] gid=${data.gid}`,
+            JSON.stringify({ peer: data.peerId.slice(0, 16), direction: data.direction,
+              nativeTs: data.nativeTs, nativeElapsedMs: data.nativeElapsedMs,
+              detail: data.detail }))
+        })
+
         await WifiAware.addListener('fileProgress', async (data: any) => {
-          const gid = (data?.gid ?? '').slice(0, 8)
+          const gid = String(data?.gid ?? '')
           debugLogger.info('WIFI_AWARE', `[${data?.stage ?? '?'}] gid=${gid}`,
-            `${data?.detail ?? ''} peer=${(data?.peerId ?? '').slice(0, 16)}`)
+            `${data?.detail ?? ''} peer=${(data?.peerId ?? '').slice(0, 16)}` +
+            ` transferred=${data?.transferred ?? 'unknown'} total=${data?.total ?? 'unknown'}`)
           const transferId = String(data?.gid ?? '')
           if (!transferId) return
           const stage = String(data?.stage ?? '')
