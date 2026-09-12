@@ -563,6 +563,8 @@ async function attachFile() {
       getAwarePsk(peerPubkey.value),
       getAwareFileKey(peerPubkey.value, messageId),
     ])
+    debugLogger.info('WIFI_AWARE', `[attachment_send_requested] gid=${messageId}`,
+      JSON.stringify({ peer: peerPubkey.value.slice(0, 16), direction: 'outgoing', total: picked.size }))
     await WifiAware.sendAttachment({
       peerId: peerPubkey.value,
       gid: messageId,
@@ -575,6 +577,8 @@ async function attachFile() {
       fileKey,
       srcPubkey: getTransportPubkey(),
     })
+    debugLogger.info('WIFI_AWARE', `[attachment_send_resolved] gid=${messageId}`,
+      JSON.stringify({ direction: 'outgoing', total: picked.size }))
     await conversationsStore.updateAttachmentTransfer(messageId, {
       transferState: 'complete', progress: 100, error: undefined,
     }, 'sent')
@@ -585,6 +589,8 @@ async function attachFile() {
   } catch (err: any) {
     const reason = err?.message ?? String(err)
     if (messageId) {
+      debugLogger.info('WIFI_AWARE', `[attachment_send_rejected] gid=${messageId}`,
+        JSON.stringify({ direction: 'outgoing', cancelled: /cancel/i.test(reason) }))
       await conversationsStore.updateAttachmentTransfer(messageId, {
         transferState: /cancel/i.test(reason) ? 'cancelled' : 'failed',
         error: /cancel/i.test(reason) ? undefined : reason,
@@ -795,11 +801,25 @@ function attachmentStateLabel(att: Attachment): string {
 }
 
 async function cancelAttachment(att: Attachment) {
+  debugLogger.info('WIFI_AWARE', `[cancel_button_pressed] gid=${att.transferId ?? ''}`,
+    JSON.stringify({ peer: peerPubkey.value.slice(0, 16),
+      direction: isReceivedAttachment(att) ? 'incoming' : 'outgoing',
+      renderedState: att.transferState, progressPercent: att.progress, total: att.size }))
   if (!att.transferId) return
-  await WifiAware.cancelFile({ gid: att.transferId, reason: 'cancelled_by_user' }).catch(() => {})
+  await WifiAware.cancelFile({ gid: att.transferId, reason: 'cancelled_by_user' })
+    .then(result => {
+      // not_found は完了済みの証明ではない。ネイティブ側の完了記録と照合する。
+      debugLogger.info('WIFI_AWARE', `[cancel_call_resolved] gid=${att.transferId}`,
+        JSON.stringify({ status: result.status }))
+    })
+    .catch(() => {
+      debugLogger.warn('WIFI_AWARE', `[cancel_call_rejected] gid=${att.transferId}`)
+    })
   await conversationsStore.updateAttachmentTransfer(att.transferId, {
     transferState: 'cancelled', error: undefined,
   }, 'failed')
+  debugLogger.info('WIFI_AWARE', `[cancel_ui_update_completed] gid=${att.transferId}`,
+    JSON.stringify({ requestedState: 'cancelled' }))
 }
 
 async function saveAttachment(att: Attachment) {

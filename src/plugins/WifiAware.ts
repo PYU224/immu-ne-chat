@@ -332,6 +332,15 @@ export interface WifiAwarePlugin {
     }) => void
   ): Promise<{ remove: () => void }>
 
+  /** 計測専用。nativeElapsedMsはAndroid起動からの単調時刻で、JSのmonoMsとは原点が異なる。 */
+  addListener(
+    event: 'fileDiagnostic',
+    listenerFunc: (data: {
+      gid: string; peerId: string; stage: string; direction: string
+      nativeTs: number; nativeElapsedMs: number; detail: string
+    }) => void
+  ): Promise<{ remove: () => void }>
+
   /** 指定ピアのPeerHandleが尽きた。capabilityマップをfalseに戻すこと。
    *  これを無視すると、JSは送れないピアにWiFi Awareを選び続ける。 */
   addListener(
