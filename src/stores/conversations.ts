@@ -1,3 +1,4 @@
+import { acceptsAttachmentUpdate } from '@/services/attachmentCancellation'
 /**
  * stores/conversations.ts
  * 会話・メッセージ管理ストア
@@ -386,6 +387,8 @@ export const useConversationsStore = defineStore('conversations', () => {
         msg.id === transferId || msg.attachments?.some(att => att.transferId === transferId))
       if (index < 0) continue
       const current = list[index]
+      const target = current.attachments?.find(att => att.transferId === transferId || current.id === transferId)
+      if (target && !acceptsAttachmentUpdate(target.transferState, patch.transferState)) return true
       const nextAttachments = (current.attachments ?? []).map(att =>
         att.transferId === transferId || current.id === transferId ? { ...att, ...patch } : att)
       const updated = {
