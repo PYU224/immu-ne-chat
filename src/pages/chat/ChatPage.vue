@@ -833,6 +833,8 @@ async function cancelAttachment(att: Attachment, msg: Message) {
       await conversationsStore.updateAttachmentTransfer(gid, {
         transferState: 'cancelled', error: undefined,
       }, 'failed')
+      debugLogger.info('WIFI_AWARE', `[cancel_ui_update_completed] gid=${gid}`,
+        JSON.stringify({ requestedState: 'cancelled' }))
     }
     if (result.notification === 'failed' || result.status === 'not_found') {
       ;(await toastController.create({

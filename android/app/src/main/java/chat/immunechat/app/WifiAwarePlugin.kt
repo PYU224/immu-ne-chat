@@ -2908,6 +2908,11 @@ class WifiAwarePlugin : Plugin() {
         val direction = if (incoming != null) "incoming" else if (owner != null) "outgoing" else "control"
         fileDiagnostic(gid, peer, "cancel_requested_native", direction,
             "prepared=${prepared != null} outgoing=${out != null} incoming=${incoming != null}")
+        val registry = if (out != null) "outgoing" else if (prepared != null) "prepared"
+            else if (incoming != null) "incoming" else "pending_or_terminal"
+        fileDiagnostic(gid, peer, "cancel_target_native", direction,
+            "registry=$registry total=${out?.plainSize ?: prepared?.expectedSize ?: incoming?.expectedSize ?: 0}" +
+            " accepted=${prepared?.accepted} plainBytesProcessed=${out?.diagnosticPlainBytes ?: incoming?.diagnosticPlainBytes ?: 0}")
         attachmentTerminals.finish(peer, gid, "cancelled")
         val reason = if (notifyPeer) "cancelled_by_user" else "cancelled_by_peer"
         out?.let { failOutgoing(it, reason) }
