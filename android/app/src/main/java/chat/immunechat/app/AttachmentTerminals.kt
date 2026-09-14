@@ -16,3 +16,11 @@ internal class AttachmentTerminals(private val now: () -> Long) {
         return nextState
     }
 }
+
+internal const val ATTACHMENT_VERIFIED_RECEIPT = 0x06
+
+internal fun requireAttachmentReceipt(protocolVersion: Int, receipt: Int) {
+    if (protocolVersion == 2 && receipt != ATTACHMENT_VERIFIED_RECEIPT) {
+        throw java.io.IOException("receiver did not confirm verified attachment")
+    }
+}

@@ -2236,9 +2236,7 @@ class WifiAwarePlugin : Plugin() {
                         -2
                     }
                     // A cancelled receiver also closes TCP. EOF alone is not success for v2.
-                    if (out.protocolVersion == 2 && ack != 0x06) {
-                        throw IOException("receiver did not confirm verified attachment")
-                    }
+                    requireAttachmentReceipt(out.protocolVersion, ack)
                     Log.i(TAG, "sendFile: peer closed (ack=$ack) gid=$gid")
                     mainHandler.post {
                         notifyListeners("fileProgress", JSObject()
@@ -2409,8 +2407,14 @@ class WifiAwarePlugin : Plugin() {
                 DataInputStream(java.io.BufferedInputStream(sck.getInputStream())).use { dis ->
                     if (inc.protocolVersion == 2) {
                         val received = receiveAttachmentV2(dis, inc, ::stage)
-                        sck.getOutputStream().write(0x06)
-                        sck.getOutputStream().flush()
+                        try {
+                            sck.getOutputStream().write(ATTACHMENT_VERIFIED_RECEIPT)
+                            sck.getOutputStream().flush()
+                        } catch (e: IOException) {
+                            // The verified file is already saved; receipt loss must not hide it locally.
+                            fileDiagnostic(inc.gid, inc.peerId, "receipt_send_failed", "incoming",
+                                e.javaClass.simpleName)
+                        }
                         try { sck.shutdownOutput() } catch (_: Exception) {}
                         incomingFiles.remove(inc.gid)
                         mainHandler.post {
