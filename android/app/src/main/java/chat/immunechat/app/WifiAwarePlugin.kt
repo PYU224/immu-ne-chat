@@ -49,6 +49,8 @@ private const val SERVICE_NAME = "immunechat"
 @CapacitorPlugin(name = "WifiAware")
 @RequiresApi(Build.VERSION_CODES.O)
 class WifiAwarePlugin : Plugin() {
+    private val attachmentTerminals = AttachmentTerminals { SystemClock.elapsedRealtime() }
+
 
     // ── セッション管理 ──────────────────────────────────────────────
     private var awareManager:    WifiAwareManager?        = null
@@ -300,6 +302,11 @@ class WifiAwarePlugin : Plugin() {
             }
         }
 
+        if (ps.mid.startsWith("filecancel_")) {
+            fileDiagnostic(ps.mid.removePrefix("filecancel_"), ps.peerId,
+                "cancel_send_failed", "control", "attempt=${ps.attempt} reason=$tag")
+            return
+        }
         ps.call?.reject("WiFi Aware send failed: $tag")
         val elapsedMs = (SystemClock.elapsedRealtime() - ps.enqueuedElapsedMs).coerceAtLeast(0L)
         val handleCount = peerHandles[ps.peerId]?.let { synchronized(it) { it.size } } ?: 0
@@ -343,6 +350,11 @@ class WifiAwarePlugin : Plugin() {
                 ps.mid.removePrefix("fileready_") to "ready_send_succeeded"
             ps.mid.startsWith("filereject_") ->
                 ps.mid.removePrefix("filereject_") to "reject_send_succeeded"
+            ps.mid.startsWith("filecancel_") -> {
+                fileDiagnostic(ps.mid.removePrefix("filecancel_"), ps.peerId,
+                    "cancel_send_succeeded", "control", "attempt=${ps.attempt}")
+                return
+            }
             ps.mid.startsWith("fileabort_") -> {
                 fileDiagnostic(ps.mid.removePrefix("fileabort_"), ps.peerId,
                     "abort_send_succeeded", "control", "attempt=${ps.attempt}")
@@ -1472,6 +1484,7 @@ class WifiAwarePlugin : Plugin() {
      * Android側で暗号化ストリーミングする。
      */
     @PluginMethod
+    @Synchronized
     fun sendAttachment(call: PluginCall) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             call.reject("attachment transfer requires API 29+"); return
@@ -1482,6 +1495,9 @@ class WifiAwarePlugin : Plugin() {
         val gid = call.getString("gid")
             ?.takeIf { it.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) }
             ?: run { call.reject("valid gid required"); return }
+        if (attachmentTerminals.state(peerId, gid) != null) {
+            call.reject("cancelled or completed transfer ID"); return
+        }
         val sourceUri = call.getString("uri")?.let(Uri::parse)
             ?: run { call.reject("uri required"); return }
         if (sourceUri.scheme != "content") {
@@ -1609,6 +1625,7 @@ class WifiAwarePlugin : Plugin() {
 
     /** 受信側: file_metaを受けたJSが呼ぶ。DataPathを確立してTCP受信する。 */
     @PluginMethod
+    @Synchronized
     fun acceptFile(call: PluginCall) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             call.reject("file transfer requires API 29+"); return
@@ -1622,6 +1639,9 @@ class WifiAwarePlugin : Plugin() {
         val expectedSize = call.getInt("expectedSize") ?: MAX_FILE_BYTES
         if (expectedSize <= 0 || expectedSize > MAX_FILE_BYTES) {
             call.reject("invalid file size"); return
+        }
+        if (attachmentTerminals.state(peerId, gid) != null) {
+            call.reject("cancelled or completed transfer ID"); return
         }
         val attachmentV2 = call.getBoolean("attachmentV2") == true
         val fileName = if (attachmentV2) sanitizeFileName(
@@ -1901,6 +1921,7 @@ class WifiAwarePlugin : Plugin() {
     }
 
     /** 送信側: file_accept 受信 → Responder(サーバー側)を立てて送出 */
+    @Synchronized
     private fun onFileAccept(gid: String, session: DiscoverySession, peerHandle: PeerHandle) {
         preparedFiles[gid]?.let { prepared ->
             if (prepared.accepted) {
@@ -1966,6 +1987,7 @@ class WifiAwarePlugin : Plugin() {
         val out = outgoingFiles[gid] ?: run {
             Log.w(TAG, "onFileAccept: unknown gid=$gid — ignoring"); return
         }
+        if (out.serverSocket != null) return // Duplicate accepts must not start another writer.
         out.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         // 送信側から見て「相手がacceptした」ことの証跡。
         // pskFp を受信側のログと突き合わせれば、PSK不一致かどうかが即分かる。
@@ -2213,6 +2235,8 @@ class WifiAwarePlugin : Plugin() {
                         Log.w(TAG, "sendFile: 完了待ちで例外 gid=$gid: ${e.message}")
                         -2
                     }
+                    // A cancelled receiver also closes TCP. EOF alone is not success for v2.
+                    requireAttachmentReceipt(out.protocolVersion, ack)
                     Log.i(TAG, "sendFile: peer closed (ack=$ack) gid=$gid")
                     mainHandler.post {
                         notifyListeners("fileProgress", JSObject()
@@ -2222,7 +2246,10 @@ class WifiAwarePlugin : Plugin() {
                 }
                 out.clientSocket = null
                 Log.d(TAG, "sendFile: sent gid=$gid ${out.plainSize}B → ${out.peerId}")
-                outgoingFiles.remove(gid)
+                synchronized(this@WifiAwarePlugin) {
+                    if (!outgoingFiles.remove(gid, out)) throw IOException("cancelled transfer")
+                    attachmentTerminals.finish(out.peerId, gid, "complete")
+                }
                 fileDiagnostic(gid, out.peerId, "send_completed_native", "outgoing",
                     "total=${out.plainSize}")
                 mainHandler.post {
@@ -2341,10 +2368,18 @@ class WifiAwarePlugin : Plugin() {
             var sock: java.net.Socket? = null
             var lastErr: Exception? = null
             for (attempt in 1..CONNECT_MAX_ATTEMPTS) {
+                if (incomingFiles[inc.gid] !== inc) throw IOException("cancelled transfer")
                 var attemptSocket: java.net.Socket? = null
                 try {
                     val candidate = network.socketFactory.createSocket()
                     attemptSocket = candidate
+                    synchronized(this@WifiAwarePlugin) {
+                        if (incomingFiles[inc.gid] !== inc) {
+                            candidate.close()
+                            throw IOException("cancelled transfer")
+                        }
+                        inc.clientSocket = candidate
+                    }
                     candidate.connect(
                         java.net.InetSocketAddress(addr, port), CONNECT_ATTEMPT_TIMEOUT_MS)
                     sock = candidate
@@ -2372,6 +2407,14 @@ class WifiAwarePlugin : Plugin() {
                 DataInputStream(java.io.BufferedInputStream(sck.getInputStream())).use { dis ->
                     if (inc.protocolVersion == 2) {
                         val received = receiveAttachmentV2(dis, inc, ::stage)
+                        try {
+                            sck.getOutputStream().write(ATTACHMENT_VERIFIED_RECEIPT)
+                            sck.getOutputStream().flush()
+                        } catch (e: IOException) {
+                            // The verified file is already saved; receipt loss must not hide it locally.
+                            fileDiagnostic(inc.gid, inc.peerId, "receipt_send_failed", "incoming",
+                                e.javaClass.simpleName)
+                        }
                         try { sck.shutdownOutput() } catch (_: Exception) {}
                         incomingFiles.remove(inc.gid)
                         mainHandler.post {
@@ -2545,11 +2588,15 @@ class WifiAwarePlugin : Plugin() {
             if (!actualHash.equals(expectedHash, ignoreCase = true)) {
                 throw IOException("attachment SHA-256 verification failed")
             }
-            if (finalFile.exists() && !finalFile.delete()) {
-                throw IOException("cannot replace existing received file")
+            synchronized(this@WifiAwarePlugin) {
+                if (incomingFiles[inc.gid] !== inc) throw IOException("cancelled transfer")
+                if (finalFile.exists() && !finalFile.delete()) {
+                    throw IOException("cannot replace existing received file")
+                }
+                if (!partFile.renameTo(finalFile)) throw IOException("cannot finalize received file")
+                finalized = true
+                attachmentTerminals.finish(inc.peerId, inc.gid, "complete")
             }
-            if (!partFile.renameTo(finalFile)) throw IOException("cannot finalize received file")
-            finalized = true
             inc.diagnosticPlainBytes = plainSize
             fileDiagnostic(inc.gid, inc.peerId, "receive_verified_saved_native", "incoming",
                 "total=$plainSize")
@@ -2665,6 +2712,16 @@ class WifiAwarePlugin : Plugin() {
                 }
                 return
             }
+            if (type == "fc") {
+                val g = json.optString("g")
+                if (g.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) &&
+                    peerId.matches(Regex("^[0-9a-f]{64}$"))) {
+                    // Do not mutate transfer state before JS verifies the transfer-specific MAC.
+                    notifyListeners("fileCancel", JSObject().put("gid", g)
+                        .put("peerId", peerId).put("auth", json.optString("a")))
+                }
+                return
+            }
             if (type == "file_abort") {
                 val g = json.optString("g")
                 val reason = json.optString("reason", "peer_aborted")
@@ -2677,7 +2734,8 @@ class WifiAwarePlugin : Plugin() {
             if (type == "file_accept") {
                 val g = json.optString("g")
                 val sess = fromSession ?: publishSession ?: subscribeSession
-                if (g.isNotEmpty() && sess != null) onFileAccept(g, sess, peerHandle)
+                val owner = preparedFiles[g]?.peerId ?: outgoingFiles[g]?.peerId
+                if (g.isNotEmpty() && sess != null && owner == peerId) onFileAccept(g, sess, peerHandle)
                 return
             }
             if (type == "file_ready") {
@@ -2814,46 +2872,92 @@ class WifiAwarePlugin : Plugin() {
         incomingFiles.clear()
     }
 
-    /** JS/UIからの明示キャンセル。gidを知る呼び出し側がネイティブの
-     * NetworkCallbackとServerSocketまで確実に解放できるようにする。 */
     @PluginMethod
+    @Synchronized
+    fun getFileTransferStatus(call: PluginCall) {
+        val peer = call.getString("peerId") ?: run { call.reject("peerId required"); return }
+        call.resolve(JSObject().put("busy", hasFileTransferForPeer(peer)))
+    }
+
+    /** Local UI, or App.vue after authenticating an incoming cancellation. */
+    @PluginMethod
+    @Synchronized
     fun cancelFile(call: PluginCall) {
-        val gid = call.getString("gid") ?: run { call.reject("gid required"); return }
-        val reason = call.getString("reason")?.take(80) ?: "cancelled"
-        fileDiagnostic(gid, "", "cancel_requested_native", "unknown",
-            "prepared=${preparedFiles.containsKey(gid)} outgoing=${outgoingFiles.containsKey(gid)} incoming=${incomingFiles.containsKey(gid)}")
-        outgoingFiles[gid]?.let {
-            fileDiagnostic(gid, it.peerId, "cancel_target_native", "outgoing",
-                "registry=outgoing protocolVersion=${it.protocolVersion} plainBytesProcessed=${it.diagnosticPlainBytes} total=${it.plainSize} socketPresent=${it.clientSocket != null}")
-            failOutgoing(it, reason)
-            fileDiagnostic(gid, it.peerId, "cancel_result_native", "outgoing",
-                "status=cancelled remoteNotification=not_attempted")
-            call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
+        val gid = call.getString("gid")
+            ?.takeIf { it.matches(Regex("^[A-Za-z0-9_.:-]{1,48}$")) }
+            ?: run { call.reject("valid gid required"); return }
+        val out = outgoingFiles[gid]
+        val prepared = preparedFiles[gid]
+        val incoming = incomingFiles[gid]
+        val owner = out?.peerId ?: prepared?.peerId ?: incoming?.peerId
+        val peer = call.getString("peerId") ?: owner
+            ?: run { call.resolve(JSObject().put("status", "not_found").put("gid", gid)); return }
+        if (owner != null && peer != owner) { call.reject("transfer peer mismatch"); return }
+        val previous = attachmentTerminals.state(peer, gid)
+        if (previous == "complete") {
+            fileDiagnostic(gid, peer, "cancel_result_native", "control", "status=complete")
+            call.resolve(JSObject().put("status", "complete").put("gid", gid))
             return
         }
-        preparedFiles[gid]?.let {
-            fileDiagnostic(gid, it.peerId, "cancel_target_native", "outgoing",
-                "registry=prepared total=${it.expectedSize} accepted=${it.accepted}")
-            failPrepared(it, reason)
-            fileDiagnostic(gid, it.peerId, "cancel_result_native", "outgoing",
-                "status=cancelled remoteNotification=not_attempted")
-            call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
-            return
+        val notifyPeer = call.getBoolean("notifyPeer") != false
+        val key = out?.fileKey ?: prepared?.fileKey ?: incoming?.fileKey
+            ?: decodeFileKey(call.getString("fileKey"))
+        if (owner == null && previous == null && notifyPeer && key == null) {
+            call.resolve(JSObject().put("status", "not_found").put("gid", gid)); return
         }
-        incomingFiles.remove(gid)?.let {
-            fileDiagnostic(gid, it.peerId, "cancel_target_native", "incoming",
-                "registry=incoming protocolVersion=${it.protocolVersion} plainBytesProcessed=${it.diagnosticPlainBytes} total=${it.expectedSize} socketPresent=${it.clientSocket != null}")
-            cleanupIncoming(it)
-            notifyListeners("fileError", JSObject()
-                .put("peerId", it.peerId).put("gid", gid).put("error", reason))
-            fileDiagnostic(gid, it.peerId, "cancel_result_native", "incoming",
-                "status=cancelled remoteNotification=not_attempted")
-            call.resolve(JSObject().put("status", "cancelled").put("gid", gid))
-            return
+        val direction = if (incoming != null) "incoming" else if (owner != null) "outgoing" else "control"
+        fileDiagnostic(gid, peer, "cancel_requested_native", direction,
+            "prepared=${prepared != null} outgoing=${out != null} incoming=${incoming != null}")
+        val registry = if (out != null) "outgoing" else if (prepared != null) "prepared"
+            else if (incoming != null) "incoming" else "pending_or_terminal"
+        fileDiagnostic(gid, peer, "cancel_target_native", direction,
+            "registry=$registry total=${out?.plainSize ?: prepared?.expectedSize ?: incoming?.expectedSize ?: 0}" +
+            " accepted=${prepared?.accepted} plainBytesProcessed=${out?.diagnosticPlainBytes ?: incoming?.diagnosticPlainBytes ?: 0}")
+        attachmentTerminals.finish(peer, gid, "cancelled")
+        val reason = if (notifyPeer) "cancelled_by_user" else "cancelled_by_peer"
+        out?.let { failOutgoing(it, reason) }
+        prepared?.let { failPrepared(it, reason) }
+        incoming?.let {
+            if (incomingFiles.remove(gid, it)) {
+                cleanupIncoming(it)
+                notifyListeners("fileError", JSObject()
+                    .put("peerId", peer).put("gid", gid).put("error", reason))
+            }
         }
-        fileDiagnostic(gid, "", "cancel_result_native", "unknown",
-            "status=not_found remoteNotification=not_attempted")
-        call.resolve(JSObject().put("status", "not_found").put("gid", gid))
+        val notification = if (!notifyPeer) "not_requested"
+            else if (key != null && sendFileCancel(peer, gid, key)) "enqueued" else "failed"
+        fileDiagnostic(gid, peer, "cancel_result_native", direction,
+            "status=cancelled remoteNotification=$notification")
+        call.resolve(JSObject().put("status", "cancelled").put("gid", gid)
+            .put("notification", notification))
+    }
+
+    /** One authenticated control packet; independent of the bulk-transfer send guard. */
+    private fun sendFileCancel(peer: String, gid: String, key: ByteArray): Boolean {
+        val sender = selfPubkey ?: return false
+        val entry = findEntryForRole(peer, wantPublish = false)
+            ?: peerHandles[peer]?.let { entries -> synchronized(entries) { entries.firstOrNull() } }
+            ?: return false
+        var token: Int? = null
+        return try {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key, "HmacSHA256"))
+            val auth = Base64.encodeToString(mac.doFinal(
+                "immunechat-file-cancel-v1:$gid:$sender".toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+            val payload = JSONObject().put("_type", "fc").put("g", gid)
+                .put("s", sender).put("a", auth).toString().toByteArray(Charsets.UTF_8)
+            if (payload.size > 255) return false
+            val sendToken = msgTokenCounter.getAndIncrement()
+            token = sendToken
+            trackPendingSend(sendToken, PendingSend("filecancel_$gid", peer, payload, entry, 1))
+            entry.session.sendMessage(entry.handle, sendToken, payload)
+            fileDiagnostic(gid, peer, "cancel_send_enqueued", "control")
+            true
+        } catch (e: Exception) {
+            token?.let { takePendingSend(it) }
+            fileDiagnostic(gid, peer, "cancel_send_failed", "control", e.javaClass.simpleName)
+            false
+        }
     }
 
     // ── stopSession ──────────────────────────────────────────────────

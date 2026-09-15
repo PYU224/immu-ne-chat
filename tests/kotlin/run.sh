@@ -52,3 +52,8 @@ echo "実行:"
 java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 \
   -cp "$shim_out:$test_out:$stdlib" \
   chat.immunechat.blemesh.MeshProtocolTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/AttachmentTerminals.kt" \
+  "$script_dir/AttachmentTerminalsTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.AttachmentTerminalsTestKt

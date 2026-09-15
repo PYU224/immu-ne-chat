@@ -61,4 +61,10 @@ $classpath = ($shimOut, $testOut, $stdlib) -join [System.IO.Path]::PathSeparator
 
 Write-Host '実行:'
 & java '-Dfile.encoding=UTF-8' '-Dstdout.encoding=UTF-8' -cp $classpath 'chat.immunechat.blemesh.MeshProtocolTestKt'
+if ($LASTEXITCODE -ne 0) { exit 1 }
+$terminalSource = Join-Path $root 'android/app/src/main/java/chat/immunechat/app/AttachmentTerminals.kt'
+$terminalTest = Join-Path $here 'AttachmentTerminalsTest.kt'
+& $kotlinc -nowarn -d $testOut $terminalSource $terminalTest
+if ($LASTEXITCODE -ne 0) { exit 1 }
+& java -cp $classpath 'chat.immunechat.app.AttachmentTerminalsTestKt'
 exit $LASTEXITCODE

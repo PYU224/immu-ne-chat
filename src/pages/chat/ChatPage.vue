@@ -117,7 +117,7 @@
                     <ion-button v-if="att.transferState === 'complete' && isReceivedAttachment(att)"
                       size="small" fill="clear" @click.stop="saveAttachment(att)">保存</ion-button>
                     <ion-button v-if="['offered','accepted','transferring'].includes(att.transferState ?? '')"
-                      size="small" fill="clear" color="danger" @click.stop="cancelAttachment(att)">中断</ion-button>
+                      size="small" fill="clear" color="danger" @click.stop="cancelAttachment(att, msg)">中断</ion-button>
                   </div>
                 </div>
               </div>
@@ -517,6 +517,7 @@ async function scrollToBottom(smooth = true) {
   } catch { /* ignore */ }
 }
 
+let attachmentSelectionBusy = false
 async function attachFile() {
   if (Capacitor.getPlatform() !== 'android') {
     ;(await toastController.create({
@@ -533,9 +534,20 @@ async function attachFile() {
     return
   }
 
+  if (attachmentSelectionBusy) {
+    ;(await toastController.create({
+      message: 'ファイルを選択・送信中です。完了または中断してから送信してください。',
+      duration: 3000, color: 'warning', position: 'top',
+    })).present()
+    return
+  }
+  attachmentSelectionBusy = true
+  const peerId = peerPubkey.value
   let messageId = ''
   try {
+    if ((await WifiAware.getFileTransferStatus({ peerId })).busy) throw new Error('file transfer already active for peer')
     const picked = await WifiAware.pickAttachment()
+    if ((await WifiAware.getFileTransferStatus({ peerId })).busy) throw new Error('file transfer already active for peer')
     const maxUiBytes = 5 * 1024 * 1024
     if (picked.size <= 0 || picked.size > maxUiBytes) {
       throw new Error(`ファイルは5MB以下にしてください（選択: ${(picked.size / 1024 / 1024).toFixed(1)}MB）`)
@@ -558,15 +570,15 @@ async function attachFile() {
       transferState: 'offered',
       progress: 0,
     }
-    await conversationsStore.createAttachmentMessage(peerPubkey.value, attachment)
+    await conversationsStore.createAttachmentMessage(peerId, attachment)
     const [psk, fileKey] = await Promise.all([
-      getAwarePsk(peerPubkey.value),
-      getAwareFileKey(peerPubkey.value, messageId),
+      getAwarePsk(peerId),
+      getAwareFileKey(peerId, messageId),
     ])
     debugLogger.info('WIFI_AWARE', `[attachment_send_requested] gid=${messageId}`,
-      JSON.stringify({ peer: peerPubkey.value.slice(0, 16), direction: 'outgoing', total: picked.size }))
+      JSON.stringify({ peer: peerId.slice(0, 16), direction: 'outgoing', total: picked.size }))
     await WifiAware.sendAttachment({
-      peerId: peerPubkey.value,
+      peerId: peerId,
       gid: messageId,
       uri: picked.uri,
       fileName: picked.fileName,
@@ -590,7 +602,7 @@ async function attachFile() {
     const reason = err?.message ?? String(err)
     if (messageId) {
       debugLogger.info('WIFI_AWARE', `[attachment_send_rejected] gid=${messageId}`,
-        JSON.stringify({ direction: 'outgoing', cancelled: /cancel/i.test(reason) }))
+        JSON.stringify({ direction: 'outgoing', cancelled: /cancel/i.test(reason), reason }))
       await conversationsStore.updateAttachmentTransfer(messageId, {
         transferState: /cancel/i.test(reason) ? 'cancelled' : 'failed',
         error: /cancel/i.test(reason) ? undefined : reason,
@@ -599,10 +611,14 @@ async function attachFile() {
     // ファイル選択のキャンセルはエラー色で騒がせない。
     if (!/cancel/i.test(reason)) {
       ;(await toastController.create({
-        message: `添付を送信できませんでした: ${reason}`,
-        duration: 4500, color: 'danger', position: 'top',
+        message: /(?:already active|another file transfer)/i.test(reason)
+          ? 'この相手とは別のファイルを送受信中です。完了または中断してから送信してください。'
+          : `添付を送信できませんでした: ${reason}`,
+        duration: 4500, color: /(?:already active|another file transfer)/i.test(reason) ? 'warning' : 'danger', position: 'top',
       })).present()
     }
+  } finally {
+    attachmentSelectionBusy = false
   }
 }
 
@@ -800,26 +816,40 @@ function attachmentStateLabel(att: Attachment): string {
   return labels[att.transferState] ?? att.transferState
 }
 
-async function cancelAttachment(att: Attachment) {
-  debugLogger.info('WIFI_AWARE', `[cancel_button_pressed] gid=${att.transferId ?? ''}`,
-    JSON.stringify({ peer: peerPubkey.value.slice(0, 16),
-      direction: isReceivedAttachment(att) ? 'incoming' : 'outgoing',
+async function cancelAttachment(att: Attachment, msg: Message) {
+  const gid = att.transferId
+  const peerId = peerPubkey.value
+  debugLogger.info('WIFI_AWARE', `[cancel_button_pressed] gid=${gid ?? ''}`,
+    JSON.stringify({ peer: peerId.slice(0, 16),
+      direction: isMyMessage(msg) ? 'outgoing' : 'incoming',
       renderedState: att.transferState, progressPercent: att.progress, total: att.size }))
-  if (!att.transferId) return
-  await WifiAware.cancelFile({ gid: att.transferId, reason: 'cancelled_by_user' })
-    .then(result => {
-      // not_found は完了済みの証明ではない。ネイティブ側の完了記録と照合する。
-      debugLogger.info('WIFI_AWARE', `[cancel_call_resolved] gid=${att.transferId}`,
-        JSON.stringify({ status: result.status }))
-    })
-    .catch(() => {
-      debugLogger.warn('WIFI_AWARE', `[cancel_call_rejected] gid=${att.transferId}`)
-    })
-  await conversationsStore.updateAttachmentTransfer(att.transferId, {
-    transferState: 'cancelled', error: undefined,
-  }, 'failed')
-  debugLogger.info('WIFI_AWARE', `[cancel_ui_update_completed] gid=${att.transferId}`,
-    JSON.stringify({ requestedState: 'cancelled' }))
+  if (!gid) return
+  try {
+    const fileKey = await getAwareFileKey(peerId, gid)
+    const result = await WifiAware.cancelFile({ gid, peerId, fileKey, reason: 'cancelled_by_user' })
+    debugLogger.info('WIFI_AWARE', `[cancel_call_resolved] gid=${gid}`,
+      JSON.stringify({ status: result.status, notification: result.notification }))
+    if (result.status === 'cancelled') {
+      await conversationsStore.updateAttachmentTransfer(gid, {
+        transferState: 'cancelled', error: undefined,
+      }, 'failed')
+      debugLogger.info('WIFI_AWARE', `[cancel_ui_update_completed] gid=${gid}`,
+        JSON.stringify({ requestedState: 'cancelled' }))
+    }
+    if (result.notification === 'failed' || result.status === 'not_found') {
+      ;(await toastController.create({
+        message: result.status === 'not_found' ? '転送は既に終了しています。'
+          : '中断しましたが、相手への通知を送れませんでした。受信確認は時間切れで閉じます。',
+        duration: 4000, color: 'warning', position: 'top',
+      })).present()
+    }
+  } catch (e: any) {
+    debugLogger.warn('WIFI_AWARE', `[cancel_call_rejected] gid=${gid}`, String(e?.message ?? e))
+    ;(await toastController.create({
+      message: '中断できませんでした。もう一度お試しください。',
+      duration: 3000, color: 'warning', position: 'top',
+    })).present()
+  }
 }
 
 async function saveAttachment(att: Attachment) {

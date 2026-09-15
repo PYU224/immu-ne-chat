@@ -45,6 +45,9 @@
 </template>
 
 <script setup lang="ts">
+import { AttachmentOffers, verifyAttachmentCancel } from '@/services/attachmentCancellation'
+const attachmentOffers = new AttachmentOffers()
+
 import {
   IonApp, IonRouterOutlet, IonModal, IonHeader, IonToolbar, IonTitle,
   IonContent, IonAvatar, IonButton, IonChip, IonIcon, IonLabel,
@@ -1027,6 +1030,32 @@ async function initializeWithAccount(acc: any) {
         // fileOffer(file_meta)を受けたら自動承諾してDataPath受信を開始する。
         // ファイル本体は送信側JSがsealForPeerした文字列のバイト列なので、
         // 受信後に復号して通常のメッセージ受信経路(handleBleMessage)に合流する。
+        await WifiAware.addListener('fileCancel', async data => {
+          if (!transportPolicy.isAllowed('aware')) return
+          const { peerId, gid, auth } = data
+          if (!conversationsStore.getConversationByPeer(peerId) &&
+              !(conversationsStore.followList as Set<string>).has(peerId)) return
+          try {
+            const key = await getAwareFileKey(peerId, gid)
+            if (!await verifyAttachmentCancel(key, gid, peerId, auth)) {
+              debugLogger.warn('WIFI_AWARE', `[cancel_auth_rejected] gid=${gid}`)
+              return
+            }
+            const result = await WifiAware.cancelFile({
+              gid, peerId, reason: 'cancelled_by_peer', notifyPeer: false,
+            })
+            debugLogger.info('WIFI_AWARE', `[cancel_received_verified] gid=${gid}`,
+              JSON.stringify({ peer: peerId.slice(0, 16), status: result.status }))
+            if (result.status === 'complete') return
+            await attachmentOffers.cancel(peerId, gid)
+            await conversationsStore.updateAttachmentTransfer(gid, {
+              transferState: 'cancelled', error: undefined,
+            }, 'failed')
+          } catch (e: any) {
+            debugLogger.warn('WIFI_AWARE', `[cancel_receive_failed] gid=${gid}`, String(e?.message ?? e))
+          }
+        })
+
         await WifiAware.addListener('fileOffer' as any, async (data: any) => {
           if (!transportPolicy.isAllowed('aware')) return
           const peerId = data.peerId ?? ''
@@ -1062,8 +1091,11 @@ async function initializeWithAccount(acc: any) {
               .catch((e: any) => debugLogger.warn('WIFI', `file reject send failed: ${e?.message ?? e}`))
             return
           }
+          const isAttachment = Number(data.protocolVersion ?? 1) === 2
+          if (isAttachment && !attachmentOffers.begin(peerId, gid)) return
           try {
             const psk = await getAwarePsk(peerId)
+            if (isAttachment && attachmentOffers.cancelled(peerId, gid)) return
             if (Number(data.protocolVersion ?? 1) === 2) {
               const sha256 = String(data.sha256 ?? '').toLowerCase()
               const fileName = String(data.fileName ?? 'attachment')
@@ -1072,6 +1104,11 @@ async function initializeWithAccount(acc: any) {
                 await WifiAware.rejectFile({ peerId, gid, reason: 'invalid_offer' }).catch(() => {})
                 return
               }
+              if ((await WifiAware.getFileTransferStatus({ peerId })).busy) {
+                await WifiAware.rejectFile({ peerId, gid, reason: 'peer_busy' }).catch(() => {})
+                return
+              }
+              if (attachmentOffers.cancelled(peerId, gid)) return
               const sender = conversationsStore.contacts.get(peerId)
               const decision = await alertController.create({
                 header: 'ファイルを受信しますか？',
@@ -1085,16 +1122,25 @@ async function initializeWithAccount(acc: any) {
               })
               debugLogger.info('WIFI_AWARE', `[offer_dialog_present_requested] gid=${gid}`,
                 JSON.stringify({ peer: peerId.slice(0, 16), direction: 'incoming', total: size }))
+              if (attachmentOffers.cancelled(peerId, gid)) return
+              const dismissed = decision.onDidDismiss()
               await decision.present()
+              await attachmentOffers.bind(peerId, gid, () => decision.dismiss(undefined, 'remote_cancel'))
+              // The sender's handshake also expires. Never leave an orphaned confirmation open.
+              const expiry = setTimeout(() => { void decision.dismiss(undefined, 'expired') }, 45_000)
               debugLogger.info('WIFI_AWARE', `[offer_dialog_presented] gid=${gid}`)
-              const result = await decision.onDidDismiss()
+              const result = await dismissed
+              clearTimeout(expiry)
+              attachmentOffers.unbind(peerId, gid)
               debugLogger.info('WIFI_AWARE', `[offer_dialog_dismissed] gid=${gid}`,
                 JSON.stringify({ role: result.role ?? 'unknown' }))
+              if (attachmentOffers.cancelled(peerId, gid) || result.role === 'remote_cancel') return
               if (result.role !== 'confirm') {
-                await WifiAware.rejectFile({ peerId, gid, reason: 'user_rejected' }).catch(() => {})
+                await WifiAware.rejectFile({ peerId, gid, reason: result.role === 'expired' ? 'offer_expired' : 'user_rejected' }).catch(() => {})
                 return
               }
               const fileKey = await getAwareFileKey(peerId, gid)
+              if (attachmentOffers.cancelled(peerId, gid)) return
               const conv = conversationsStore.getOrCreateConversation(peerId)
               await conversationsStore.addMessage(conv.id, {
                 id: messageId,
@@ -1116,6 +1162,10 @@ async function initializeWithAccount(acc: any) {
                 transport: 'wifiaware',
                 createdAt: Date.now(),
               })
+              if (attachmentOffers.cancelled(peerId, gid)) {
+                await conversationsStore.updateAttachmentTransfer(gid, { transferState: 'cancelled', error: undefined }, 'failed')
+                return
+              }
               debugLogger.info('WIFI', `attachment accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
               await WifiAware.acceptFile({
                 peerId, gid, messageId, psk, expectedSize: size,
@@ -1132,6 +1182,8 @@ async function initializeWithAccount(acc: any) {
             await conversationsStore.updateAttachmentTransfer(gid, {
               transferState: 'failed', error: e?.message ?? String(e),
             }, 'failed')
+          } finally {
+            if (isAttachment) attachmentOffers.unbind(peerId, gid)
           }
         })
 
@@ -1286,7 +1338,8 @@ async function initializeWithAccount(acc: any) {
           debugLogger.info('WIFI_AWARE', `[file_error_event_received] gid=${gid}`,
             JSON.stringify({ peer: String(data.peerId ?? '').slice(0, 16) }))
           await conversationsStore.updateAttachmentTransfer(gid, {
-            transferState: 'failed', error: String(data?.error ?? 'transfer failed'),
+            transferState: /cancel/i.test(String(data?.error ?? '')) ? 'cancelled' : 'failed',
+            error: /cancel/i.test(String(data?.error ?? '')) ? undefined : String(data?.error ?? 'transfer failed'),
           }, 'failed')
         })
 

@@ -245,7 +245,16 @@ export interface WifiAwarePlugin {
   cancelFile(options: {
     gid: string
     reason?: string
-  }): Promise<{ status: 'cancelled' | 'not_found'; gid: string }>
+    peerId?: string
+    fileKey?: string
+    notifyPeer?: boolean
+  }): Promise<{ status: 'cancelled' | 'not_found' | 'complete'; gid: string; notification?: string }>
+
+  getFileTransferStatus(options: { peerId: string }): Promise<{ busy: boolean }>
+
+  addListener(event: 'fileCancel', listenerFunc: (data: {
+    gid: string; peerId: string; auth: string
+  }) => void): Promise<{ remove: () => void }>
 
   // ── イベントリスナー ──────────────────────────────────
 
@@ -365,6 +374,7 @@ export const WifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
     sendAttachment: async () => { throw new Error('WiFi Aware is not available on web') },
     saveReceivedFile: async () => { throw new Error('Native file save is not available on web') },
     acceptFile: async () => { throw new Error('WiFi Aware is not available on web') },
+    getFileTransferStatus: async () => ({ busy: false }),
     cancelFile: async () => { throw new Error('WiFi Aware is not available on web') },
     stopSession: async () => ({ status: 'stopped' }),
     addListener: async () => ({ remove: () => {} }),
