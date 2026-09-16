@@ -226,6 +226,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     const list = messages.value.get(conversationId) ?? []
     // 重複チェック（Nostr event.idまたはローカルmsg_id）
     if (list.some(m => m.id === message.id)) {
+      debugLogger.info('DIAG', 'message_duplicate_in_memory', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
       return false // 既存メッセージはスキップ
     }
     // 既存配列をmutateするのではなく新しい配列を作ってsetする。
@@ -249,8 +250,15 @@ export const useConversationsStore = defineStore('conversations', () => {
       }
     }
 
-    await _saveMessages(conversationId, nextList)
-    await _saveConversations()
+    debugLogger.info('DIAG', 'message_save_started', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
+    try {
+      await _saveMessages(conversationId, nextList)
+      await _saveConversations()
+      debugLogger.info('DIAG', 'message_save_completed', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
+    } catch (e) {
+      debugLogger.error('DIAG', 'message_save_failed', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
+      throw e
+    }
     return true // 新規追加
   }
 
@@ -512,6 +520,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     retryInFlight.add(targetPubkey)
     // 1回のpeerFoundで送る上限（GATT輻輳防止）
     const limited = toRetry.slice(0, RETRY_MAX_PER_PEER)
+    debugLogger.info('DIAG', 'ack_retry_selected', JSON.stringify({ messageIds: limited.map(([id]) => debugLogger.diagnosticId(id)) }))
     debugLogger.info('APP', `retryAckWaiting: ${limited.length}/${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
     try {
       for (const [msgId, entry] of limited) {
@@ -967,3 +976,4 @@ export const useConversationsStore = defineStore('conversations', () => {
     saveExportToFile,
   }
 })
+

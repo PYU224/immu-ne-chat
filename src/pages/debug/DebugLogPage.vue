@@ -214,7 +214,7 @@ async function clearLog() {
 function exportLog() { showExport.value = true }
 
 async function copyToClipboard() {
-  const text = debugLogger.exportText()
+  const text = await debugLogger.exportFullJSON({ transportPolicy: transportPolicy.snapshot() })
   await Clipboard.write({ string: text })
   showExport.value = false
   ;(await toastController.create({ message: 'クリップボードにコピーしました', duration: 1500, color: 'success', position: 'top' })).present()
@@ -356,3 +356,4 @@ async function shareFile() {
   max-height: 40vh; overflow-y: auto;
 }
 </style>
+

@@ -33,22 +33,31 @@ class BleMeshForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        BackgroundDiagnostics.record(this, "foreground_create", detail = BackgroundDiagnostics.environment(this).toString())
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        BackgroundDiagnostics.record(this, "foreground_start_command", detail = "restart=${intent == null} stop=${intent?.action == ACTION_STOP}")
         if (intent?.action == ACTION_STOP) {
             stopForeground(true)
             stopSelf()
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, buildNotification())
+        BackgroundDiagnostics.record(this, "foreground_started", detail = "bleEngineActive=${BleMeshService.isActive}")
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        BackgroundDiagnostics.record(this, "foreground_destroy")
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        BackgroundDiagnostics.record(this, "task_removed", detail = BackgroundDiagnostics.environment(this).toString())
         super.onTaskRemoved(rootIntent)
         // タスクがスワイプされ、プロセスが今後死ぬ可能性が高いタイミング。
         // ここでだけPendingIntentベースの保険スキャンを登録する
@@ -104,3 +113,4 @@ class BleMeshForegroundService : Service() {
         }
     }
 }
+

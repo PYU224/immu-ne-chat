@@ -920,3 +920,12 @@ artifact保存を行う。2026-08-31にmanual dry-run成功。対応する`v<ver
 両端の同じgidについて `cancel_button_pressed` → `cancel_send_enqueued` →
 `cancel_send_succeeded` → `cancel_received_verified` と画面の閉鎖を確認する。
 無線送達・実機画面の確認はCI成功とは別に必要。
+
+
+## 10. 待ち受け受信の診断
+
+不変条件: 新しい診断記録へ本文・暗号文・秘密鍵を入れない。診断書き込みの失敗で
+通信処理を止めない。Android側の直近1000件を保存し、JS不在時と再起動前を追跡する。
+`_diagnostics.nativeBackground` とJSの `DIAG` をIDで突き合わせる。
+手順とイベントの意味は `docs/BACKGROUND_RECEIVE_DIAGNOSTICS_JA.md` を参照。
+これは受信データの永続化ではなく診断ログの永続化。受信停止の修正は別途必要。

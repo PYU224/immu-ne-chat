@@ -87,12 +87,13 @@ object MessageNotifier {
      * @param transport ログ用の経路名("ble" / "aware")
      * @return 実際に通知を出したらtrue
      */
-    fun notifyNewMessage(context: Context, srcPubkey: String, transport: String): Boolean {
+    fun notifyNewMessage(context: Context, srcPubkey: String, transport: String, messageId: String? = null): Boolean {
         try {
             if (srcPubkey.isBlank()) return false
 
             // 前面ならJSに任せる(チャット画面を開いている場合の抑制はJSしか判断できない)
             if (isAppInForeground(context)) {
+                BackgroundDiagnostics.record(context, "notification_skipped_foreground", transport, messageId)
                 Log.d(TAG, "skip: app is in foreground ($transport)")
                 return false
             }
@@ -102,6 +103,7 @@ object MessageNotifier {
                     context, Manifest.permission.POST_NOTIFICATIONS
                 ) == PackageManager.PERMISSION_GRANTED
                 if (!granted) {
+                    BackgroundDiagnostics.record(context, "notification_permission_denied", transport, messageId)
                     Log.w(TAG, "POST_NOTIFICATIONS not granted, skip")
                     return false
                 }
@@ -118,6 +120,8 @@ object MessageNotifier {
                 )
             }
 
+            BackgroundDiagnostics.record(context, "notification_attempt", transport, messageId,
+                "enabled=${NotificationManagerCompat.from(context).areNotificationsEnabled()} channelImportance=${if (Build.VERSION.SDK_INT >= 26) nm.getNotificationChannel(MESSAGE_CHANNEL_ID)?.importance else -1}")
             val launchIntent = context.packageManager
                 .getLaunchIntentForPackage(context.packageName)
                 ?.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -140,12 +144,15 @@ object MessageNotifier {
 
             NotificationManagerCompat.from(context)
                 .notify(notificationIdFor(srcPubkey), notification)
+            BackgroundDiagnostics.record(context, "notification_submitted", transport, messageId)
             Log.d(TAG, "posted for srcPubkey=${srcPubkey.take(16)} via=$transport")
             return true
         } catch (e: Exception) {
+            BackgroundDiagnostics.record(context, "notification_failed", transport, messageId, e.javaClass.simpleName)
             // 通知失敗で受信処理自体を止めない
             Log.w(TAG, "notifyNewMessage failed: ${e.message}")
             return false
         }
     }
 }
+

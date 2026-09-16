@@ -106,7 +106,7 @@ class BleMeshService(private val context: Context) {
     private fun notifyNewMessageNative(msg: MeshMessage) {
         // 実装は MessageNotifier に集約(WiFi Aware経路と共有)。
         // 前面判定・権限確認・チャンネル作成・通知ID生成はすべてそちらが持つ。
-        MessageNotifier.notifyNewMessage(context, msg.srcPubkey, "ble")
+        MessageNotifier.notifyNewMessage(context, msg.srcPubkey, "ble", msg.msgId)
     }
 
     private var myPubkey = ""
@@ -360,6 +360,7 @@ class BleMeshService(private val context: Context) {
 
     @Synchronized
     fun start(): Boolean {
+        BackgroundDiagnostics.record(context, "ble_start_requested", "ble", detail = "engine=$engineId enabled=${bluetoothAdapter.isEnabled}")
         if (!bluetoothAdapter.isEnabled) return false
         val displacedOwner = synchronized(ownerLock) {
             if (activeOwner === this && started) {
@@ -405,6 +406,7 @@ class BleMeshService(private val context: Context) {
 
     @Synchronized
     private fun stopInternal(reason: String) {
+        BackgroundDiagnostics.record(context, "ble_stop", "ble", detail = "engine=$engineId reason=$reason started=$started")
         val wasStarted = started
         started = false
         synchronized(ownerLock) {
@@ -1649,7 +1651,12 @@ class BleMeshService(private val context: Context) {
     // ============================================================
 
     private fun handleIncomingMessage(msg: MeshMessage, fromAddress: String) {
-        if (!dedup.isNew(msg.msgId)) return
+        val isNew = dedup.isNew(msg.msgId)
+        if (msg.type == MeshMessageType.MESSAGE) {
+            BackgroundDiagnostics.record(context, "native_receive", "ble", msg.msgId,
+                "duplicate=${!isNew} forLocal=${msg.dstPubkey == null || msg.dstPubkey == myPubkey} callback=${onMessageReceived != null} engine=$engineId")
+        }
+        if (!isNew) return
 
         when (msg.type) {
             MeshMessageType.ANNOUNCE -> {
@@ -2017,3 +2024,4 @@ class BleMeshService(private val context: Context) {
     }
 
 }
+
