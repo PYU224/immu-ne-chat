@@ -113,4 +113,3 @@ class BleMeshForegroundService : Service() {
         }
     }
 }
-

@@ -155,4 +155,3 @@ object MessageNotifier {
         }
     }
 }
-

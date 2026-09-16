@@ -45,7 +45,9 @@ PIDは再利用され得るためプロセス識別には `processSession` も�
 | `notification_attempt/submitted/failed` | 通知APIの呼び出し。submittedでもユーザーに表示された証明にはならない |
 
 BLEのnative側 `messageId` は外側の `wireId`。JSの `ble_payload_parsed` で
-アプリ側のIDへつなぐ。JSへ届かない場合にも対応付けたい時は送信側のwireログを参照する。
+アプリ側のIDへつなぐ。native_receiveのdetailにも外装から読んだ
+`applicationMessageId` を記録するため、JSへ届かない場合も照合できる。
+これは未認証の申告値であり、復号成功とは区別する。
 Awareのnative側IDはチャンクID。TCPへ回ったテキストは
 `native_tcp_body_received` → `bridge_emit_tcp` と既存の受信ログを確認する。
 

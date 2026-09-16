@@ -1654,7 +1654,7 @@ class BleMeshService(private val context: Context) {
         val isNew = dedup.isNew(msg.msgId)
         if (msg.type == MeshMessageType.MESSAGE) {
             BackgroundDiagnostics.record(context, "native_receive", "ble", msg.msgId,
-                "duplicate=${!isNew} forLocal=${msg.dstPubkey == null || msg.dstPubkey == myPubkey} callback=${onMessageReceived != null} engine=$engineId")
+                "applicationMessageId=${BackgroundDiagnostics.bleApplicationId(msg.payload)} duplicate=${!isNew} forLocal=${msg.dstPubkey == null || msg.dstPubkey == myPubkey} callback=${onMessageReceived != null} engine=$engineId")
         }
         if (!isNew) return
 
@@ -2024,4 +2024,3 @@ class BleMeshService(private val context: Context) {
     }
 
 }
-

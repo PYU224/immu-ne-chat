@@ -3005,4 +3005,3 @@ class WifiAwarePlugin : Plugin() {
         super.handleOnDestroy()
     }
 }
-

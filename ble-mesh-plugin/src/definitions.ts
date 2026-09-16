@@ -172,4 +172,3 @@ export interface WifiDirectMessageEvent {
   message: MeshMessage
   fromPubkey: string
 }
-

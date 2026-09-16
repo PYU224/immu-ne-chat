@@ -39,4 +39,3 @@ export class BleMeshWeb extends WebPlugin implements BleMeshPlugin {
     return { connected: false }
   }
 }
-

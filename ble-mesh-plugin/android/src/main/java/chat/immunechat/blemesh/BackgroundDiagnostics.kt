@@ -41,6 +41,13 @@ object BackgroundDiagnostics {
         it.length in 1..128 && it.matches(Regex("[A-Za-z0-9_.:-]+"))
     } ?: "unknown"
 
+    // Parse only the outer ID; never persist payload/ciphertext. It is not authenticated yet.
+    fun bleApplicationId(payload: String): String = try {
+        val json = if (payload.startsWith("{")) payload else String(
+            android.util.Base64.decode(payload, android.util.Base64.NO_WRAP), Charsets.UTF_8)
+        safeId(JSONObject(json).optString("mid"))
+    } catch (_: Exception) { "unknown" }
+
     @Synchronized
     fun record(context: Context, stage: String, transport: String = "native",
                messageId: String? = null, detail: String = "") {

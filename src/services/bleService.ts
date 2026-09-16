@@ -443,4 +443,3 @@ export class BleService {
 }
 
 export const bleService = new BleService()
-

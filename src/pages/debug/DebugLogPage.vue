@@ -207,8 +207,12 @@ onUnmounted(() => unsubscribe?.())
 watch(filteredEntries, () => scrollToBottom())
 
 async function clearLog() {
-  await debugLogger.clear()
-  allEntries.value = []
+  try {
+    await debugLogger.clear()
+    allEntries.value = []
+  } catch {
+    ;(await toastController.create({ message: 'ログを消去できませんでした', duration: 2500, color: 'danger', position: 'top' })).present()
+  }
 }
 
 function exportLog() { showExport.value = true }
@@ -356,4 +360,3 @@ async function shareFile() {
   max-height: 40vh; overflow-y: auto;
 }
 </style>
-

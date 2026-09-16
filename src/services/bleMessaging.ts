@@ -319,4 +319,3 @@ export class BleMessagingService {
 }
 
 export const bleMessaging = new BleMessagingService()
-

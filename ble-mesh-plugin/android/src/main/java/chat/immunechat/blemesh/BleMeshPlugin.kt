@@ -398,4 +398,3 @@ class BleMeshPlugin : Plugin() {
         return if (getPermissionState(alias) == PermissionState.GRANTED) "granted" else "denied"
     }
 }
-
