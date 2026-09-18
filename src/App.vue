@@ -634,6 +634,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   const bleMessageId = msg.mid ?? `ble-${msg.fromPubkey.slice(0, 16)}-${msg.ts}`
   // 配達ACKはisNew判定の「前」に送る: 重複受信=送信側の再送=初回ACKが
   // 届いていない可能性が高いため、重複にも必ず再ACKする。
+  debugLogger.info('DIAG', 'delivery_ack_requested_before_save', JSON.stringify({ messageId: debugLogger.diagnosticId(bleMessageId), transport: route }))
   sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   const isNew = await conversationsStore.addMessage(conv.id, {
     id: bleMessageId,
@@ -712,6 +713,7 @@ async function sendMessageNotification(fromPubkey: string, content: string) {
 }
 
 onMounted(async () => {
+  debugLogger.info('DIAG', 'app_mounted', JSON.stringify({ visibility: document.visibilityState }))
   // WiFi Awareのチャンク外装に載る送信者ヒント(先頭8hex)から
   // 完全なpubkeyを引けるようにする。既知ピアを知っているのはここだけ。
   // 前方一致が2件以上ある場合はnullを返す(誤った相手に紐付けないため)。
@@ -974,12 +976,14 @@ async function initializeWithAccount(acc: any) {
           // (以前はここでも直呼びしており全件が二重送信されていた)
         })
         await WifiAware.addListener('messageReceived', async (data) => {
+          debugLogger.info('DIAG', 'bridge_received', JSON.stringify({ transport: 'aware', messageId: debugLogger.diagnosticId(data.mid) }))
           if (!transportPolicy.isAllowed('aware')) return
           if (!data.content) return
 
           // ── チャンクプロトコルv2 (2026-07-18全面書き換え) ──
           // 旧形式・平文は受理しない(後方互換なし)。v2形式以外はinvalidで破棄。
           const result = ingestAwarePacket(data.content, data.peerId ?? '')
+          debugLogger.info('DIAG', 'aware_reassembly', JSON.stringify({ messageId: debugLogger.diagnosticId(result.mid), result: result.kind }))
           if (result.kind === 'partial') return   // チャンク待ち or 重複
           if (result.kind === 'invalid') {
             debugLogger.warn('WIFI', 'non-v2 aware packet — discarded (旧バージョンは非対応)')
@@ -1017,6 +1021,7 @@ async function initializeWithAccount(acc: any) {
           try {
             const opened = await openFromPeer(peerId, actual)
             plain = opened.plaintext
+            debugLogger.info('DIAG', 'message_decrypted', JSON.stringify({ transport: 'aware', messageId: debugLogger.diagnosticId(mid) }))
           } catch (e) {
             debugLogger.warn('WIFI', `decrypt failed from ${peerId.slice(0,16)} — discarding: ${e}`)
             return

@@ -70,9 +70,11 @@ class BleWakeReceiver : BroadcastReceiver() {
                 val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(BleUuids.SERVICE)).build()
                 // 常時は動かさない前提なので消費電力優先の設定でよい
                 val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
-                scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
+                val result = scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
+                BackgroundDiagnostics.record(context, "wake_scan_registration", "ble", detail = "result=$result")
                 Log.d(TAG, "Background scan registered (task removed)")
             } catch (e: Exception) {
+                BackgroundDiagnostics.record(context, "wake_scan_registration_failed", "ble", detail = e.javaClass.simpleName)
                 Log.w(TAG, "registerBackgroundScan failed: ${e.message}")
             }
         }
@@ -92,8 +94,10 @@ class BleWakeReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         try {
+            BackgroundDiagnostics.record(context, "wake_receiver", "ble", detail = BackgroundDiagnostics.environment(context).toString())
             val errorCode = intent.getIntExtra(BluetoothLeScanner.EXTRA_ERROR_CODE, -1)
             if (errorCode != -1) {
+                BackgroundDiagnostics.record(context, "wake_scan_error", "ble", detail = "code=$errorCode")
                 Log.w(TAG, "Background BLE scan error: $errorCode")
                 return
             }
@@ -124,6 +128,7 @@ class BleWakeReceiver : BroadcastReceiver() {
                     context.startService(svcIntent)
                 }
             } catch (e: Exception) {
+                BackgroundDiagnostics.record(context, "wake_foreground_failed", "ble", detail = e.javaClass.simpleName)
                 Log.w(TAG, "Failed to start foreground service from wake receiver: ${e.message}")
             }
 
@@ -170,4 +175,3 @@ class BleWakeReceiver : BroadcastReceiver() {
         }
     }
 }
-

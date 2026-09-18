@@ -118,6 +118,8 @@ export class BleMessagingService {
       }
     }
 
+    debugLogger.info('DIAG', 'ble_payload_parsed', JSON.stringify({ wireId: debugLogger.diagnosticId(msg.msgId), messageId: debugLogger.diagnosticId(payload.mid), handlerAttached: !!this.onMessage }))
+
     // v3厳格検証: バージョン・暗号化必須
     if (payload.v !== BLE_PROTOCOL_VERSION || typeof payload.c !== 'string' || !isSealed(payload.c)) {
       debugLogger.warn('BLE',
@@ -131,6 +133,7 @@ export class BleMessagingService {
       const opened = await openFromPeer(msg.srcPubkey, payload.c)
       if (!opened.encrypted) throw new Error('unsealed content')
       plain = opened.plaintext
+      debugLogger.info('DIAG', 'message_decrypted', JSON.stringify({ transport: 'ble', wireId: debugLogger.diagnosticId(msg.msgId), messageId: debugLogger.diagnosticId(payload.mid) }))
     } catch (e: any) {
       debugLogger.warn('BLE', `BleMessaging: decrypt failed (t=${payload.t}) — discarded`, e?.message)
       return

@@ -207,7 +207,14 @@ class DebugLogger {
   /** ファイル名用の機種スラッグ */
   getDeviceSlug(): string { return this.deviceSlug }
 
+  /** Only opaque identifiers belong in background diagnostics, never packet bodies. */
+  diagnosticId(value: unknown): string {
+    return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value) ? value : 'unknown'
+  }
+
   async clear(): Promise<void> {
+    // Native history survives WebView/process recreation and must be cleared explicitly too.
+    await BleMesh.clearBackgroundDiagnostics()
     if (this.persistTimer) {
       clearTimeout(this.persistTimer)
       this.persistTimer = null
@@ -350,6 +357,11 @@ class DebugLogger {
       this.persistTimer = null
     }
     await this.flushPersistent()
+    try {
+      diagnostics.nativeBackground = await BleMesh.getBackgroundDiagnostics()
+    } catch (e) {
+      diagnostics.nativeBackground = { unavailable: true, errorType: e instanceof Error ? e.name : 'unknown' }
+    }
     const collected: LogEntry[] = []
     let sessionFiles: string[] = []
     try {

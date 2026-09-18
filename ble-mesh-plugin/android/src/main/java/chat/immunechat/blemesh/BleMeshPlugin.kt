@@ -38,6 +38,7 @@ class BleMeshPlugin : Plugin() {
     private lateinit var service: BleMeshService
 
     override fun load() {
+        BackgroundDiagnostics.record(context, "plugin_load", detail = BackgroundDiagnostics.environment(context).toString())
         service = BleMeshService(context)
 
         // イベントをCapacitor経由でJSに通知
@@ -95,6 +96,8 @@ class BleMeshPlugin : Plugin() {
             evt.put("message", msgObj)
             evt.put("fromAddress", fromAddress)
             evt.put("hopCount", hopCount)
+            BackgroundDiagnostics.record(context, "bridge_emit", "ble", msg.msgId,
+                "listener=${hasListeners("messageReceived")}")
             notifyListeners("messageReceived", evt)
         }
 
@@ -144,6 +147,34 @@ class BleMeshPlugin : Plugin() {
             notifyListeners("wifiDirectAddressReady", evt)
         }
         // onP2pStateChanged / onDiagnostic: removed (not in BleMeshService)
+    }
+
+    override fun handleOnResume() {
+        super.handleOnResume()
+        BackgroundDiagnostics.record(context, "activity_resume", detail = BackgroundDiagnostics.environment(context).toString())
+    }
+
+    override fun handleOnPause() {
+        BackgroundDiagnostics.record(context, "activity_pause", detail = BackgroundDiagnostics.environment(context).toString())
+        super.handleOnPause()
+    }
+
+    override fun handleOnDestroy() {
+        BackgroundDiagnostics.record(context, "plugin_destroy")
+        super.handleOnDestroy()
+    }
+
+    @PluginMethod
+    fun getBackgroundDiagnostics(call: PluginCall) {
+        call.resolve(JSObject(BackgroundDiagnostics.snapshot(context).toString()))
+    }
+
+    @PluginMethod
+    fun clearBackgroundDiagnostics(call: PluginCall) {
+        try {
+            BackgroundDiagnostics.clear(context)
+            call.resolve()
+        } catch (e: Exception) { call.reject("Unable to clear diagnostics", e) }
     }
 
     @PluginMethod

@@ -2,6 +2,8 @@ import { WebPlugin } from '@capacitor/core'
 import type { BleMeshPlugin, InitializeOptions, SendOptions, BroadcastOptions, PermissionStatus, StartResult } from './definitions'
 
 export class BleMeshWeb extends WebPlugin implements BleMeshPlugin {
+  async getBackgroundDiagnostics(): Promise<Record<string, unknown>> { return { supported: false, events: [] } }
+  async clearBackgroundDiagnostics(): Promise<void> {}
   async startForegroundService(): Promise<void> {
     console.log('startForegroundService: web stub')
   }

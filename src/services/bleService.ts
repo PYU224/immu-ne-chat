@@ -208,6 +208,7 @@ export class BleService {
     await BleMesh.addListener('messageReceived', (event) => {
       debugLogger.info('BLE', `messageReceived type=${event.message.type}`,
         `from=${event.fromAddress} hops=${event.hopCount}`)
+      debugLogger.info('DIAG', 'bridge_received', JSON.stringify({ transport: 'ble', wireId: debugLogger.diagnosticId(event.message.msgId), handlerAttached: !!this.onMessageReceived }))
       this.onMessageReceived?.(event.message, event.fromAddress, event.hopCount)
     })
 

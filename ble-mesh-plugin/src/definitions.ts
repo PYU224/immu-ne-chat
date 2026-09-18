@@ -91,6 +91,8 @@ export interface MessageReceivedEvent {
 }
 
 export interface BleMeshPlugin {
+  getBackgroundDiagnostics(): Promise<Record<string, unknown>>
+  clearBackgroundDiagnostics(): Promise<void>
   /** 権限を確認 */
   startForegroundService(): Promise<void>
   stopForegroundService(): Promise<void>

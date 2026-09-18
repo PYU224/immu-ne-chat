@@ -207,14 +207,18 @@ onUnmounted(() => unsubscribe?.())
 watch(filteredEntries, () => scrollToBottom())
 
 async function clearLog() {
-  await debugLogger.clear()
-  allEntries.value = []
+  try {
+    await debugLogger.clear()
+    allEntries.value = []
+  } catch {
+    ;(await toastController.create({ message: 'ログを消去できませんでした', duration: 2500, color: 'danger', position: 'top' })).present()
+  }
 }
 
 function exportLog() { showExport.value = true }
 
 async function copyToClipboard() {
-  const text = debugLogger.exportText()
+  const text = await debugLogger.exportFullJSON({ transportPolicy: transportPolicy.snapshot() })
   await Clipboard.write({ string: text })
   showExport.value = false
   ;(await toastController.create({ message: 'クリップボードにコピーしました', duration: 1500, color: 'success', position: 'top' })).present()

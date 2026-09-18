@@ -11,5 +11,6 @@ export async function saveConversations() {}
 export async function loadMessages() { return [] }
 export async function saveMessages() {}
 export const debugLogger = {
+  diagnosticId(value) { return String(value) },
   info(){}, warn(){}, error(){}, success(){}, debug(){},
 }

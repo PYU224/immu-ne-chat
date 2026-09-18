@@ -22,6 +22,7 @@ import android.util.Log
 import androidx.activity.result.ActivityResult
 import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
+import chat.immunechat.blemesh.BackgroundDiagnostics
 import chat.immunechat.blemesh.MessageNotifier
 import com.getcapacitor.*
 import com.getcapacitor.annotation.ActivityCallback
@@ -2447,6 +2448,7 @@ class WifiAwarePlugin : Plugin() {
                     Log.i(TAG, "receiveFileOverTcp: header OK, reading ${dataLen}B gid=${inc.gid}")
                     stage("tcp_header_read", "expect=${dataLen}B")
                     val dataBytes = ByteArray(dataLen).also { dis.readFully(it) }
+                    BackgroundDiagnostics.record(context, "native_tcp_body_received", "aware", inc.messageId, "bytes=$dataLen")
                     Log.i(TAG, "receiveFileOverTcp: body read ${dataLen}B in " +
                         "${System.currentTimeMillis() - rStart}ms gid=${inc.gid}")
                     stage("tcp_body_read", "${dataLen}B in ${System.currentTimeMillis() - rStart}ms")
@@ -2468,6 +2470,7 @@ class WifiAwarePlugin : Plugin() {
                         cleanupIncoming(inc)
                         // peerIdはハンドシェイクで確定済み(旧実装はIPアドレスを渡していて
                         // JS側でpubkeyに紐づけられなかった)
+                        BackgroundDiagnostics.record(context, "bridge_emit_tcp", "aware", inc.messageId, "listener=${hasListeners("fileReceived")}")
                         notifyListeners("fileReceived", JSObject()
                             .put("peerId",   inc.peerId)
                             .put("gid",      inc.gid)
@@ -2671,6 +2674,7 @@ class WifiAwarePlugin : Plugin() {
             val srcPeerId = json.optString("s").takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
             val gid = json.optString("m").ifEmpty { json.optString("g") }
             val mid = gid.ifEmpty { UUID.randomUUID().toString() }
+            BackgroundDiagnostics.record(context, "native_receive", "aware", mid, "chunk=${json.optInt("i", 0)} total=${json.optInt("t", 1)}")
 
             // 送信元ハンドルを「受信したセッション」に正しく登録する。
             // これでこちらからの返信(ACK/NACK等)がpublish側受信でも通る。
@@ -2812,6 +2816,7 @@ class WifiAwarePlugin : Plugin() {
                 }
                 else -> {
                     // v2チャンク(m/i/t/s/c)をそのままJSへ。再組立はJS側のingestAwarePacket。
+                    BackgroundDiagnostics.record(context, "bridge_emit", "aware", mid, "listener=${hasListeners("messageReceived")}")
                     notifyListeners("messageReceived", JSObject()
                         .put("mid",     mid)
                         .put("via",     "aware")
@@ -2841,7 +2846,7 @@ class WifiAwarePlugin : Plugin() {
                     val isChatMsg    = mid.startsWith("msg_")
                     val isResolvedId = peerId.matches(Regex("^[0-9a-fA-F]{16,}$"))
                     if (isComplete && isChatMsg && isResolvedId) {
-                        MessageNotifier.notifyNewMessage(context, peerId, "aware")
+                        MessageNotifier.notifyNewMessage(context, peerId, "aware", mid)
                     }
                 }
             }
