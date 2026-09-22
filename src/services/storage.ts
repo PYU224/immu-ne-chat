@@ -3,6 +3,7 @@
  * Capacitor Preferences を使ったローカル永続化
  * メッセージ・コンタクト・設定・アカウントを管理
  */
+import { initialLanguage } from './language'
 import { Preferences } from '@capacitor/preferences'
 import { SecureKey } from '@/plugins/SecureKey'
 import {
@@ -122,7 +123,7 @@ export async function deleteAccount(): Promise<void> {
 // ============================================================
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  language: 'ja',
+  language: 'en',
   theme: 'system',
   darkMode: false,
   nostrDiscoveryRadius: 10,
@@ -155,7 +156,9 @@ const LEGACY_DEFAULT_RELAYS = new Set([
 
 export async function loadSettings(): Promise<AppSettings> {
   const saved = await getJson<Partial<AppSettings>>(KEYS.SETTINGS)
-  const merged = { ...DEFAULT_SETTINGS, ...saved }
+  const language = await initialLanguage(saved?.language)
+  const merged = { ...DEFAULT_SETTINGS, ...saved, language }
+  if (saved?.language !== language) await setJson(KEYS.SETTINGS, merged)
   // 2026-07-19: 保存済みリレーリストが「旧デフォルトそのまま」なら
   // 新デフォルトへ差し替える(手動編集済みリストには触らない)
   const savedRelays = saved?.nostrRelays

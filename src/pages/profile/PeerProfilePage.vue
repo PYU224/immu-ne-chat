@@ -3,7 +3,7 @@
     <ion-header>
       <ion-toolbar>
         <ion-buttons slot="start">
-          <ion-back-button />
+          <ion-back-button :text="t('common.back')" />
         </ion-buttons>
         <ion-title>{{ peerProfile?.displayName ?? shortKey }}</ion-title>
       </ion-toolbar>
@@ -50,7 +50,7 @@
           color="danger"
           @click="toggleBlock"
         >
-          {{ isBlocked ? 'ブロック解除' : t('discovery.block') }}
+          {{ isBlocked ? t('ui.unblock') : t('discovery.block') }}
         </ion-button>
       </div>
 
@@ -133,11 +133,11 @@ async function copyKey() {
   try {
     await Clipboard.write({ string: props.publicKey })
     ;(await toastController.create({
-      message: '公開鍵をコピーしました', duration: 1500, position: 'top',
+      message: t('ui.public_key_copied'), duration: 1500, position: 'top',
     })).present()
   } catch {
     ;(await toastController.create({
-      message: 'コピーに失敗しました', duration: 2000, color: 'warning', position: 'top',
+      message: t('ui.could_not_copy'), duration: 2000, color: 'warning', position: 'top',
     })).present()
   }
 }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ic_background_channel">ImmuneChat バックグラウンド</string>
+    <string name="ic_background_description">BLE通信とメッセージ受信を維持します</string>
+    <string name="ic_background_running">バックグラウンドで実行中</string>
+    <string name="ic_message_channel">メッセージ</string>
+    <string name="ic_new_message">新着メッセージがあります</string>
+    <string name="ic_wake_channel">近くのピア検知</string>
+    <string name="ic_nearby_device">近くにピアを検知しました。タップして開く</string>
+    <string name="ic_request_channel">接続リクエスト</string>
+</resources>

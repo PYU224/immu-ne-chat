@@ -5,11 +5,11 @@
         <ion-title>{{ t('profile.title') }}</ion-title>
         <ion-buttons slot="end">
           <template v-if="!editing">
-            <ion-button @click="startEdit">編集</ion-button>
+            <ion-button @click="startEdit"> {{ t('ui.edit') }} </ion-button>
           </template>
           <template v-else>
-            <ion-button @click="cancelEdit" color="medium">キャンセル</ion-button>
-            <ion-button @click="saveProfile" color="primary" strong>保存</ion-button>
+            <ion-button @click="cancelEdit" color="medium"> {{ t('ui.cancel') }} </ion-button>
+            <ion-button @click="saveProfile" color="primary" strong> {{ t('ui.save') }} </ion-button>
           </template>
         </ion-buttons>
       </ion-toolbar>
@@ -41,26 +41,26 @@
             <div v-else class="avatar-initials">{{ editDisplayName.charAt(0).toUpperCase() || '?' }}</div>
             <div class="avatar-overlay">
               <ion-icon :icon="cameraOutline" />
-              <span>変更</span>
+              <span> {{ t('ui.change') }} </span>
             </div>
           </div>
-          <p v-if="avatarLoading" class="avatar-hint">画像を処理中...</p>
-          <p v-else class="avatar-hint">タップしてプロフィール画像を変更</p>
+          <p v-if="avatarLoading" class="avatar-hint"> {{ t('ui.processing_image') }} </p>
+          <p v-else class="avatar-hint"> {{ t('ui.tap_to_change_profile_picture') }} </p>
         </div>
 
         <!-- 表示名 -->
         <div class="field-group">
-          <label class="field-label">表示名</label>
-          <input v-model="editDisplayName" class="field-input" type="text" placeholder="例: てすやする" />
+          <label class="field-label"> {{ t('ui.display_name') }} </label>
+          <input v-model="editDisplayName" class="field-input" type="text" :placeholder="t('ui.e_g_alex')" />
         </div>
 
         <!-- bio -->
         <div class="field-group">
-          <label class="field-label">自己紹介（任意）</label>
+          <label class="field-label"> {{ t('ui.about_you_optional') }} </label>
           <textarea
             v-model="editBio"
             class="field-input bio-textarea"
-            placeholder="あなたについて一言..."
+            :placeholder="t('ui.write_a_little_about_yourself')"
             rows="3"
             maxlength="160"
           ></textarea>
@@ -69,7 +69,7 @@
 
         <!-- @ID -->
         <div class="field-group">
-          <label class="field-label">ID（検索・接続に使用）</label>
+          <label class="field-label"> {{ t('ui.id_used_for_search_and_connections') }} </label>
           <div class="at-wrapper">
             <span class="at-sign">@</span>
             <input
@@ -85,12 +85,12 @@
             />
           </div>
         </div>
-        <p class="field-hint">半角英数字・アンダースコアのみ。後から変更可能です。</p>
+        <p class="field-hint"> {{ t('ui.use_letters_numbers_and_underscores_you_can') }} </p>
 
         <!-- 変更がある場合の警告 -->
         <div v-if="hasChanges" class="change-warning">
           <ion-icon :icon="warningOutline" />
-          <span>「保存」で反映、「キャンセル」で変更を破棄します</span>
+          <span> {{ t('ui.save_to_apply_changes_or_cancel_to') }} </span>
         </div>
       </template>
 
@@ -98,12 +98,12 @@
       <ion-modal :is-open="showCropper" @didDismiss="showCropper = false" :css-class="'cropper-modal'">
         <ion-header>
           <ion-toolbar>
-            <ion-title>画像を切り抜く</ion-title>
+            <ion-title> {{ t('ui.crop_image') }} </ion-title>
             <ion-buttons slot="start">
-              <ion-button @click="cancelCrop" color="medium">キャンセル</ion-button>
+              <ion-button @click="cancelCrop" color="medium"> {{ t('ui.cancel') }} </ion-button>
             </ion-buttons>
             <ion-buttons slot="end">
-              <ion-button @click="confirmCrop" color="primary" strong>完了</ion-button>
+              <ion-button @click="confirmCrop" color="primary" strong> {{ t('ui.done') }} </ion-button>
             </ion-buttons>
           </ion-toolbar>
         </ion-header>
@@ -123,13 +123,13 @@
                 }"
               />
             </div>
-            <p class="crop-hint">ドラッグで位置調整、ピンチでズーム</p>
+            <p class="crop-hint"> {{ t('ui.drag_to_reposition_pinch_to_zoom') }} </p>
           </div>
         </ion-content>
       </ion-modal>
 
       <!-- 公開鍵 -->
-      <div class="section-header"><span>公開鍵 (内部ID・変更不可)</span></div>
+      <div class="section-header"><span> {{ t('ui.public_key_internal_id_cannot_be_changed') }} </span></div>
       <div class="field-group key-group">
         <p class="key-text">{{ account.publicKey }}</p>
         <ion-button fill="clear" size="small" class="copy-btn" @click="copyKey">
@@ -139,59 +139,53 @@
 
       <!-- アカウント同期 -->
       <div class="section-header">
-        <span>アカウント同期</span>
+        <span> {{ t('ui.account_transfer') }} </span>
       </div>
       <div class="qr-notice-box">
         <ion-icon :icon="informationCircleOutline" color="primary" />
-        <p>QRコードは<strong>自分の秘密鍵</strong>を別のデバイスに移すためのものです。他人には見せないでください。</p>
+        <p> {{ t('ui.this_qr_code_transfers') }} <strong> {{ t('ui.your_private_key') }} </strong> {{ t('ui.to_another_device_do_not_show_it') }} </p>
       </div>
       <ion-list>
         <ion-item button @click="openContactQR">
           <ion-icon :icon="qrCodeOutline" slot="start" color="primary" />
-          <ion-label>
-            コンタクトQRを表示
-            <p>自分の公開鍵のみ（他人に見せてOK）</p>
+          <ion-label> {{ t('ui.show_contact_qr') }} <p> {{ t('ui.public_key_only_safe_to_share') }} </p>
           </ion-label>
         </ion-item>
         <ion-item button @click="openQR">
           <ion-icon :icon="qrCodeOutline" slot="start" color="warning" />
-          <ion-label>
-            アカウント移行QRを表示
-            <p>秘密鍵・フォロー関係を別デバイスへ移行</p>
+          <ion-label> {{ t('ui.show_account_transfer_qr') }} <p> {{ t('ui.transfer_your_private_key_and_social_data') }} </p>
           </ion-label>
         </ion-item>
         <ion-item button @click="openScanModal">
           <ion-icon :icon="scanOutline" slot="start" />
-          <ion-label>
-            QRコードをスキャン
-            <p>コンタクト追加・アカウントインポート</p>
+          <ion-label> {{ t('ui.scan_qr_code_ceee50') }} <p> {{ t('ui.add_a_contact_or_import_an_account') }} </p>
           </ion-label>
         </ion-item>
       </ion-list>
 
       <!-- フォロー/ブロック -->
       <div class="section-header">
-        <span>フォロー中 ({{ followList.size }}) · ブロック中 ({{ blockList.size }})</span>
+        <span> {{ t('ui.following_blocked', { p0: followList.size, p1: blockList.size }) }} </span>
       </div>
       <ion-list>
         <ion-item button @click="showFollowSheet = true">
           <ion-icon :icon="peopleOutline" slot="start" color="primary" />
-          <ion-label>フォロー中のアカウント<p>{{ followList.size }}件</p></ion-label>
+          <ion-label> {{ t('ui.accounts_you_follow') }} <p> {{ t('ui.accounts', { p0: followList.size }) }} </p></ion-label>
           <ion-icon :icon="chevronForwardOutline" slot="end" />
         </ion-item>
         <ion-item button @click="showBlockSheet = true">
           <ion-icon :icon="banOutline" slot="start" color="danger" />
-          <ion-label>ブロック中のアカウント<p>{{ blockList.size }}件</p></ion-label>
+          <ion-label> {{ t('ui.blocked_accounts') }} <p> {{ t('ui.accounts', { p0: blockList.size }) }} </p></ion-label>
           <ion-icon :icon="chevronForwardOutline" slot="end" />
         </ion-item>
       </ion-list>
 
       <!-- 危険な操作 -->
-      <div class="section-header danger-header"><span>危険な操作</span></div>
+      <div class="section-header danger-header"><span> {{ t('ui.danger_zone') }} </span></div>
       <ion-list>
         <ion-item button @click="confirmDelete">
           <ion-icon :icon="trashOutline" slot="start" color="danger" />
-          <ion-label color="danger">アカウントを削除</ion-label>
+          <ion-label color="danger"> {{ t('ui.delete_account') }} </ion-label>
         </ion-item>
       </ion-list>
     </ion-content>
@@ -200,23 +194,23 @@
     <ion-modal :is-open="showQR" @didDismiss="showQR = false">
       <ion-header>
         <ion-toolbar>
-          <ion-title>QRコードを表示</ion-title>
+          <ion-title> {{ t('ui.show_qr_code') }} </ion-title>
           <ion-buttons slot="end">
-            <ion-button @click="showQR = false">閉じる</ion-button>
+            <ion-button @click="showQR = false"> {{ t('ui.close') }} </ion-button>
           </ion-buttons>
         </ion-toolbar>
       </ion-header>
       <ion-content class="ion-padding ion-text-center">
         <div class="qr-warning">
           <ion-icon :icon="warningOutline" color="warning" />
-          <p>このQRコードには<strong>秘密鍵</strong>が含まれています。<br>信頼できる場所でのみ表示してください。</p>
+          <p> {{ t('ui.this_qr_code_contains_your') }} <strong> {{ t('ui.private_key') }} </strong> {{ t('ui.label') }} <br> {{ t('ui.only_display_it_in_a_trusted_place') }} </p>
         </div>
         <div class="qr-container">
           <img v-if="qrDataUrl" :src="qrDataUrl" class="qr-image" alt="QR Code" />
           <ion-spinner v-else />
         </div>
         <p class="qr-sub">@{{ account?.handle }} / {{ account?.displayName }}</p>
-        <p class="qr-usage">スキャンしたデバイスでこのアカウントが使えるようになります</p>
+        <p class="qr-usage"> {{ t('ui.a_device_that_scans_this_code_can') }} </p>
       </ion-content>
     </ion-modal>
 
@@ -225,16 +219,14 @@
     <ion-modal :is-open="showContactQR" @didDismiss="showContactQR = false">
       <ion-header>
         <ion-toolbar>
-          <ion-title>コンタクトQR</ion-title>
+          <ion-title> {{ t('ui.contact_qr') }} </ion-title>
           <ion-buttons slot="end">
-            <ion-button @click="showContactQR = false">閉じる</ion-button>
+            <ion-button @click="showContactQR = false"> {{ t('ui.close') }} </ion-button>
           </ion-buttons>
         </ion-toolbar>
       </ion-header>
       <ion-content class="ion-padding ion-text-center">
-        <p style="font-size:0.85rem;color:var(--ion-color-medium);margin-bottom:12px">
-          このQRは<strong>公開情報のみ</strong>です。相手に読み取らせてフォローしてもらえます。
-        </p>
+        <p style="font-size:0.85rem;color:var(--ion-color-medium);margin-bottom:12px"> {{ t('ui.this_qr_code_contains') }} <strong> {{ t('ui.public_information_only') }} </strong> {{ t('ui.others_can_scan_it_to_follow_you') }} </p>
         <div class="qr-container">
           <img v-if="contactQrDataUrl" :src="contactQrDataUrl" class="qr-image" alt="Contact QR" />
           <ion-spinner v-else />
@@ -247,16 +239,14 @@
     <ion-modal :is-open="showScanModal" @didDismiss="closeScanModal">
       <ion-header>
         <ion-toolbar>
-          <ion-title>QRコードをスキャン</ion-title>
+          <ion-title> {{ t('ui.scan_qr_code_ceee50') }} </ion-title>
           <ion-buttons slot="end">
-            <ion-button @click="closeScanModal">閉じる</ion-button>
+            <ion-button @click="closeScanModal"> {{ t('ui.close') }} </ion-button>
           </ion-buttons>
         </ion-toolbar>
       </ion-header>
       <ion-content class="ion-padding ion-text-center">
-        <p style="font-size:0.82rem;color:var(--ion-color-medium);margin-bottom:12px">
-          コンタクトQR（公開鍵）またはアカウント移行QRに対応しています
-        </p>
+        <p style="font-size:0.82rem;color:var(--ion-color-medium);margin-bottom:12px"> {{ t('ui.supports_contact_qr_codes_public_keys_and') }} </p>
         <div class="video-wrapper">
           <video ref="scanVideoRef" class="scan-video" autoplay playsinline muted />
           <canvas ref="scanCanvasRef" style="display:none" />
@@ -269,18 +259,18 @@
     <ion-modal :is-open="showFollowSheet" :initial-breakpoint="0.75" :breakpoints="[0,0.75,1]"
       handle-behavior="cycle" @didDismiss="showFollowSheet = false">
       <ion-header><ion-toolbar>
-        <ion-title>フォロー中 ({{ followList.size }})</ion-title>
-        <ion-buttons slot="end"><ion-button @click="showFollowSheet = false">閉じる</ion-button></ion-buttons>
+        <ion-title> {{ t('ui.following', { p0: followList.size }) }} </ion-title>
+        <ion-buttons slot="end"><ion-button @click="showFollowSheet = false"> {{ t('ui.close') }} </ion-button></ion-buttons>
       </ion-toolbar></ion-header>
       <ion-content>
         <ion-list v-if="followList.size > 0">
           <ion-item v-for="pubkey in followList" :key="pubkey">
             <ion-avatar slot="start"><div class="avatar-sm">{{ getContactInitial(pubkey) }}</div></ion-avatar>
             <ion-label><h2>{{ getContactName(pubkey) }}</h2><p>{{ pubkey.slice(0,20) }}...</p></ion-label>
-            <ion-button fill="outline" color="medium" slot="end" size="small" @click="confirmUnfollow(pubkey)">解除</ion-button>
+            <ion-button fill="outline" color="medium" slot="end" size="small" @click="confirmUnfollow(pubkey)"> {{ t('ui.remove') }} </ion-button>
           </ion-item>
         </ion-list>
-        <div v-else class="empty-list"><ion-icon :icon="peopleOutline" /><p>フォロー中のアカウントはありません</p></div>
+        <div v-else class="empty-list"><ion-icon :icon="peopleOutline" /><p> {{ t('ui.you_are_not_following_anyone') }} </p></div>
       </ion-content>
     </ion-modal>
 
@@ -288,18 +278,18 @@
     <ion-modal :is-open="showBlockSheet" :initial-breakpoint="0.75" :breakpoints="[0,0.75,1]"
       handle-behavior="cycle" @didDismiss="showBlockSheet = false">
       <ion-header><ion-toolbar>
-        <ion-title>ブロック中 ({{ blockList.size }})</ion-title>
-        <ion-buttons slot="end"><ion-button @click="showBlockSheet = false">閉じる</ion-button></ion-buttons>
+        <ion-title> {{ t('ui.blocked', { p0: blockList.size }) }} </ion-title>
+        <ion-buttons slot="end"><ion-button @click="showBlockSheet = false"> {{ t('ui.close') }} </ion-button></ion-buttons>
       </ion-toolbar></ion-header>
       <ion-content>
         <ion-list v-if="blockList.size > 0">
           <ion-item v-for="pubkey in blockList" :key="pubkey">
             <ion-avatar slot="start"><div class="avatar-sm blocked">{{ getContactInitial(pubkey) }}</div></ion-avatar>
             <ion-label><h2>{{ getContactName(pubkey) }}</h2><p>{{ pubkey.slice(0,20) }}...</p></ion-label>
-            <ion-button fill="outline" color="danger" slot="end" size="small" @click="confirmUnblock(pubkey)">解除</ion-button>
+            <ion-button fill="outline" color="danger" slot="end" size="small" @click="confirmUnblock(pubkey)"> {{ t('ui.remove') }} </ion-button>
           </ion-item>
         </ion-list>
-        <div v-else class="empty-list"><ion-icon :icon="banOutline" /><p>ブロック中のアカウントはありません</p></div>
+        <div v-else class="empty-list"><ion-icon :icon="banOutline" /><p> {{ t('ui.no_blocked_accounts') }} </p></div>
       </ion-content>
     </ion-modal>
   </ion-page>
@@ -556,7 +546,7 @@ async function confirmCrop() {
   } catch (e) {
     console.error('crop error', e)
     ;(await toastController.create({
-      message: '画像の切り抜きに失敗しました', duration: 2000, color: 'danger', position: 'top',
+      message: t('ui.could_not_crop_the_image'), duration: 2000, color: 'danger', position: 'top',
     })).present()
   } finally {
     avatarLoading.value = false
@@ -577,7 +567,7 @@ async function saveProfile() {
   nostrService.publishProfile().catch(() => {})
   editing.value = false
   ;(await toastController.create({
-    message: 'プロフィールを更新しました', duration: 1500, color: 'success', position: 'top',
+    message: t('ui.profile_updated'), duration: 1500, color: 'success', position: 'top',
   })).present()
 }
 
@@ -636,7 +626,7 @@ async function openScanModal() {
       }
     }, 300)
   } catch {
-    ;(await toastController.create({ message: 'カメラにアクセスできません', duration: 2000, color: 'danger', position: 'top' })).present()
+    ;(await toastController.create({ message: t('ui.cannot_access_the_camera'), duration: 2000, color: 'danger', position: 'top' })).present()
     closeScanModal()
   }
 }
@@ -653,14 +643,14 @@ async function handleScannedQR(data: string) {
     // コンタクトQR
     if (parsed.type === 'immunechat_contact' && parsed.pubkey) {
       const confirmed = await alertController.create({
-        header: 'コンタクトを追加',
-        message: `${parsed.displayName ?? parsed.pubkey.slice(0,12)} (@${parsed.handle ?? '?'}) をフォローしますか？`,
+        header: t('ui.add_contact'),
+        message: t('ui.follow', { p0: parsed.displayName ?? parsed.pubkey.slice(0,12), p1: parsed.handle ?? '?' }),
         buttons: [
-          { text: 'キャンセル', role: 'cancel' },
-          { text: 'フォロー', handler: async () => {
+          { text: t('ui.cancel'), role: 'cancel' },
+          { text: t('ui.follow_d9d966'), handler: async () => {
             await conversationsStore.saveContact({ publicKey: parsed.pubkey, handle: parsed.handle ?? '', displayName: parsed.displayName ?? parsed.pubkey.slice(0,12), following: true, blocked: false })
             await conversationsStore.follow(parsed.pubkey)
-            ;(await toastController.create({ message: 'フォローしました', duration: 1500, color: 'success', position: 'top' })).present()
+            ;(await toastController.create({ message: t('ui.following_fba413'), duration: 1500, color: 'success', position: 'top' })).present()
           }}
         ]
       })
@@ -670,16 +660,16 @@ async function handleScannedQR(data: string) {
     // アカウント移行QR
     if (parsed.privateKey) {
       const confirmed = await alertController.create({
-        header: 'アカウントをインポート',
-        message: `@${parsed.handle ?? '?'} のアカウントをインポートしますか？現在のアカウントは上書きされます。`,
+        header: t('ui.import_account'),
+        message: t('ui.import_the_account_your_current_account_will', { p0: parsed.handle ?? '?' }),
         buttons: [
-          { text: 'キャンセル', role: 'cancel' },
-          { text: 'インポート', handler: async () => {
+          { text: t('ui.cancel'), role: 'cancel' },
+          { text: t('ui.import'), handler: async () => {
             await accountStore.importAccount(parsed)
             if (parsed.following || parsed.blocked || parsed.contacts) {
               await conversationsStore.importSocialData(parsed)
             }
-            ;(await toastController.create({ message: 'インポートしました', duration: 1500, color: 'success', position: 'top' })).present()
+            ;(await toastController.create({ message: t('ui.account_imported'), duration: 1500, color: 'success', position: 'top' })).present()
           }}
         ]
       })
@@ -689,10 +679,10 @@ async function handleScannedQR(data: string) {
   } catch {}
   // 64文字hex（秘密鍵のみ）
   if (/^[0-9a-fA-F]{64}$/.test(data.trim())) {
-    ;(await toastController.create({ message: '秘密鍵QRはプロフィール編集画面でインポートしてください', duration: 2500, color: 'warning', position: 'top' })).present()
+    ;(await toastController.create({ message: t('ui.import_private_key_qr_codes_from_the'), duration: 2500, color: 'warning', position: 'top' })).present()
     return
   }
-  ;(await toastController.create({ message: '対応するQRコードではありません', duration: 2000, color: 'warning', position: 'top' })).present()
+  ;(await toastController.create({ message: t('ui.unsupported_qr_code'), duration: 2000, color: 'warning', position: 'top' })).present()
 }
 
 // ── 公開鍵コピー ──
@@ -700,7 +690,7 @@ async function copyKey() {
   if (!account.value) return
   await Clipboard.write({ string: account.value.publicKey })
   ;(await toastController.create({
-    message: '公開鍵をコピーしました', duration: 1500, color: 'success', position: 'top',
+    message: t('ui.public_key_copied'), duration: 1500, color: 'success', position: 'top',
   })).present()
 }
 
@@ -715,12 +705,12 @@ function getContactInitial(pubkey: string) {
 async function confirmUnfollow(pubkey: string) {
   const name = getContactName(pubkey)
   const alert = await alertController.create({
-    header: 'フォロー解除', message: `${name} のフォローを解除しますか？`,
+    header: t('ui.unfollow'), message: t('ui.unfollow_f158f2', { p0: name }),
     buttons: [
-      { text: 'キャンセル', role: 'cancel' },
-      { text: '解除', handler: async () => {
+      { text: t('ui.cancel'), role: 'cancel' },
+      { text: t('ui.remove'), handler: async () => {
         await conversationsStore.unfollow(pubkey)
-        ;(await toastController.create({ message: `フォロー解除しました`, duration: 2000, color: 'medium', position: 'top' })).present()
+        ;(await toastController.create({ message: t('ui.unfollowed'), duration: 2000, color: 'medium', position: 'top' })).present()
       }},
     ],
   })
@@ -730,12 +720,12 @@ async function confirmUnfollow(pubkey: string) {
 async function confirmUnblock(pubkey: string) {
   const name = getContactName(pubkey)
   const alert = await alertController.create({
-    header: 'ブロック解除', message: `${name} のブロックを解除しますか？`,
+    header: t('ui.unblock'), message: t('ui.unblock_d0e286', { p0: name }),
     buttons: [
-      { text: 'キャンセル', role: 'cancel' },
-      { text: '解除', role: 'destructive', handler: async () => {
+      { text: t('ui.cancel'), role: 'cancel' },
+      { text: t('ui.remove'), role: 'destructive', handler: async () => {
         await conversationsStore.unblock(pubkey)
-        ;(await toastController.create({ message: `ブロックを解除しました`, duration: 2000, color: 'success', position: 'top' })).present()
+        ;(await toastController.create({ message: t('ui.unblocked'), duration: 2000, color: 'success', position: 'top' })).present()
       }},
     ],
   })
@@ -745,10 +735,10 @@ async function confirmUnblock(pubkey: string) {
 // ── アカウント削除 ──
 async function confirmDelete() {
   const alert = await alertController.create({
-    header: 'アカウント削除', message: 'アカウントを削除しますか？この操作は取り消せません。',
+    header: t('ui.delete_account_6f3b24'), message: t('ui.delete_your_account_this_cannot_be_undone'),
     buttons: [
-      { text: 'キャンセル', role: 'cancel' },
-      { text: '削除', role: 'destructive', handler: async () => {
+      { text: t('ui.cancel'), role: 'cancel' },
+      { text: t('ui.delete'), role: 'destructive', handler: async () => {
         await accountStore.deleteAccount()
         router.replace('/onboarding')
       }},

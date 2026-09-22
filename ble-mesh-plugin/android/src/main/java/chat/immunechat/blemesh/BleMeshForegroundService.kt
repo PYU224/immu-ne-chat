@@ -70,10 +70,10 @@ class BleMeshForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "ImmuneChat バックグラウンド",
+                AppLanguage.text(this@BleMeshForegroundService, R.string.ic_background_channel),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "BLE通信とメッセージ受信を維持します"
+                description = AppLanguage.text(this@BleMeshForegroundService, R.string.ic_background_description)
                 setShowBadge(false)
                 setSound(null, null)
             }
@@ -94,7 +94,7 @@ class BleMeshForegroundService : Service() {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("ImmuneChat")
-                .setContentText("バックグラウンドで実行中")
+                .setContentText(AppLanguage.text(this@BleMeshForegroundService, R.string.ic_background_running))
                 .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
@@ -104,7 +104,7 @@ class BleMeshForegroundService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("ImmuneChat")
-                .setContentText("バックグラウンドで実行中")
+                .setContentText(AppLanguage.text(this@BleMeshForegroundService, R.string.ic_background_running))
                 .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)

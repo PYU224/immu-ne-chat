@@ -45,7 +45,7 @@
           <ion-label slot="start">5km</ion-label>
           <ion-label slot="end">40km</ion-label>
         </ion-range>
-        <p class="range-hint">Nostr検索範囲: {{ discoveryRange }}km (BLE/WiFiは常に有効)</p>
+        <p class="range-hint"> {{ t('ui.nostr_discovery_radius_km', { p0: discoveryRange }) }} </p>
       </div>
 
       <!-- ピアリスト（レイヤー別グループ表示） -->
@@ -54,7 +54,7 @@
         <template v-if="wifiPeers.length > 0">
           <div class="layer-section-header">
             <ion-icon :icon="wifiOutline" color="success" />
-            <span>WiFi Aware (近距離 ~100m)</span>
+            <span> {{ t('ui.wi_fi_aware_nearby') }} </span>
           </div>
           <ion-list>
             <ion-item v-for="peer in wifiPeers" :key="peerKey(peer)" button @click="onPeerTap(peer)">
@@ -78,7 +78,7 @@
         <template v-if="blePeers.length > 0">
           <div class="layer-section-header">
             <ion-icon :icon="bluetoothOutline" color="primary" />
-            <span>BLE (近距離 ~100m)</span>
+            <span> {{ t('ui.ble_nearby') }} </span>
           </div>
           <ion-list>
             <ion-item v-for="peer in blePeers" :key="peerKey(peer)" button @click="onPeerTap(peer)">
@@ -90,9 +90,7 @@
                 <h2>{{ peerDisplayName(peer) }}</h2>
                 <p v-if="hasNostrKey(peer)" class="handle-line">@{{ peerHandle(peer) }}</p>
                 <p v-else class="resolving-line">
-                  <ion-spinner name="dots" style="width:12px;height:12px;margin-right:4px" />
-                  公開鍵を取得中...
-                </p>
+                  <ion-spinner name="dots" style="width:12px;height:12px;margin-right:4px" /> {{ t('ui.retrieving_public_key') }} </p>
               </ion-label>
               <div slot="end" class="distance-badge">
                 <ion-icon :icon="bluetoothOutline" class="transport-icon primary" />
@@ -106,7 +104,7 @@
         <template v-if="nostrPeers.length > 0">
           <div class="layer-section-header">
             <ion-icon :icon="globeOutline" color="tertiary" />
-            <span>Nostr ({{ discoveryRange }}km圏内)</span>
+            <span> {{ t('ui.nostr_within_km', { p0: discoveryRange }) }} </span>
           </div>
           <ion-list>
             <ion-item v-for="peer in nostrPeers" :key="peerKey(peer)" button @click="onPeerTap(peer)">
@@ -129,11 +127,9 @@
 
       <div v-else class="empty-state">
         <ion-icon :icon="peopleOutline" class="empty-icon" />
-        <p>{{ scanning ? '検索中...' : t('discovery.no_peers') }}</p>
+        <p>{{ scanning ? t('ui.searching') : t('discovery.no_peers') }}</p>
         <ion-button v-if="!scanning" fill="outline" @click="scan">
-          <ion-icon :icon="refreshOutline" slot="start" />
-          再スキャン
-        </ion-button>
+          <ion-icon :icon="refreshOutline" slot="start" /> {{ t('ui.rescan') }} </ion-button>
       </div>
     </ion-content>
 
@@ -167,7 +163,7 @@
 
           <div v-if="!hasNostrKey(selectedPeer)" class="resolving-block">
             <ion-spinner name="crescent" />
-            <p>公開鍵を取得中...</p>
+            <p> {{ t('ui.retrieving_public_key') }} </p>
           </div>
         </div>
 
@@ -175,25 +171,19 @@
           <!-- フォロー済みならリクエストボタン非表示、メッセージボタンを優先表示 -->
           <template v-if="isFollowed(selectedPeer)">
             <ion-button expand="block" @click="openChat" :disabled="!hasNostrKey(selectedPeer)">
-              <ion-icon :icon="chatbubbleOutline" slot="start" />
-              メッセージを送る
-            </ion-button>
+              <ion-icon :icon="chatbubbleOutline" slot="start" /> {{ t('ui.send_message') }} </ion-button>
           </template>
           <template v-else>
             <ion-button expand="block" @click="sendRequest"
               :disabled="requestSending || !hasNostrKey(selectedPeer)">
               <ion-spinner v-if="requestSending" slot="start" name="crescent" />
               <ion-icon v-else :icon="personAddOutline" slot="start" />
-              {{ hasNostrKey(selectedPeer) ? '接続リクエストを送る' : '公開鍵を取得中...' }}
+              {{ hasNostrKey(selectedPeer) ? t('ui.send_connection_request') : t('ui.retrieving_public_key') }}
             </ion-button>
             <ion-button expand="block" fill="outline" @click="openChat" :disabled="!hasNostrKey(selectedPeer)">
-              <ion-icon :icon="chatbubbleOutline" slot="start" />
-              メッセージを送る
-            </ion-button>
+              <ion-icon :icon="chatbubbleOutline" slot="start" /> {{ t('ui.send_message') }} </ion-button>
           </template>
-          <ion-button expand="block" fill="outline" color="danger" @click="blockPeer">
-            ブロック
-          </ion-button>
+          <ion-button expand="block" fill="outline" color="danger" @click="blockPeer"> {{ t('ui.block') }} </ion-button>
         </div>
       </ion-content>
     </ion-modal>
@@ -293,7 +283,7 @@ function peerDisplayName(peer: NearbyPeer): string {
   const name = peer.profile?.displayName ?? peer.displayName
   if (name && name !== '?') return name
   if (peer.handle && !peer.handle.includes(':')) return peer.handle
-  return '不明なユーザー'
+  return t('ui.unknown_user')
 }
 function peerHandle(peer: NearbyPeer): string {
   const h = peer.profile?.handle ?? peer.handle ?? ''
@@ -386,7 +376,7 @@ async function sendRequest() {
 
   if (!isValidNostrKey(targetPubkey)) {
     ;(await toastController.create({
-      message: '公開鍵の取得が完了していません。しばらく待ってから再試行してください。',
+      message: t('ui.the_public_key_is_not_available_yet'),
       duration: 3000, color: 'warning', position: 'top',
     })).present()
     return
@@ -420,14 +410,14 @@ async function sendRequest() {
       debugLogger.success('APP', 'Nostr connect request sent')
     }
 
-    if (!sent) throw new Error(`現在の通信モード(${transportPolicy.snapshot().mode})で利用可能な経路がありません`)
+    if (!sent) throw new Error(t('ui.no_transport_is_available_in_the_current', { p0: transportPolicy.snapshot().mode }))
 
     if (sent) {
       // 送信元プロフィールをコンタクトに仮登録
       const profile = peer.profile ?? (isValidNostrKey(targetPubkey) ? {
         publicKey: targetPubkey,
         handle: peer.handle ?? '',
-        displayName: peer.displayName ?? peer.handle ?? '不明',
+        displayName: peer.displayName ?? peer.handle ?? t('ui.unknown'),
         avatarUri: undefined, following: false, blocked: false,
       } : null)
       if (profile) await conversationsStore.saveContact(profile)
@@ -435,14 +425,14 @@ async function sendRequest() {
       showRequestModal.value = false
       const label = peer.transport === 'ble' ? 'BLE' : 'Nostr'
       ;(await toastController.create({
-        message: `接続リクエストを送信しました (${label})`,
+        message: t('ui.connection_request_sent', { p0: label }),
         duration: 2000, color: 'success', position: 'top',
       })).present()
     }
   } catch (e: any) {
     debugLogger.error('APP', 'sendRequest failed', e?.message)
     ;(await toastController.create({
-      message: 'リクエストの送信に失敗しました',
+      message: t('ui.could_not_send_the_request'),
       duration: 3000, color: 'danger', position: 'top',
     })).present()
   } finally {
@@ -466,7 +456,7 @@ async function openChat() {
 
   if (!isValidNostrKey(targetPubkey)) {
     ;(await toastController.create({
-      message: '公開鍵の取得が完了していません', duration: 2000, color: 'warning', position: 'top',
+      message: t('ui.the_public_key_is_not_available_yet_67e43c'), duration: 2000, color: 'warning', position: 'top',
     })).present()
     return
   }
@@ -492,10 +482,10 @@ async function openChat() {
 async function blockPeer() {
   if (!selectedPeer.value) return
   const alert = await alertController.create({
-    header: 'ブロック確認', message: `${peerDisplayName(selectedPeer.value)} をブロックしますか？`,
+    header: t('ui.confirm_block'), message: t('ui.block_6acbae', { p0: peerDisplayName(selectedPeer.value) }),
     buttons: [
-      { text: 'キャンセル', role: 'cancel' },
-      { text: 'ブロック', role: 'destructive', handler: async () => {
+      { text: t('ui.cancel'), role: 'cancel' },
+      { text: t('ui.block'), role: 'destructive', handler: async () => {
         await conversationsStore.block(peerKey(selectedPeer.value!))
         showRequestModal.value = false
       }},

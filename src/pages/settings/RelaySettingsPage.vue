@@ -3,17 +3,14 @@
     <ion-header>
       <ion-toolbar>
         <ion-buttons slot="start">
-          <ion-back-button default-href="/tabs/settings" />
+          <ion-back-button :text="t('common.back')" default-href="/tabs/settings" />
         </ion-buttons>
-        <ion-title>Nostrリレー</ion-title>
+        <ion-title> {{ t('ui.nostr_relays') }} </ion-title>
       </ion-toolbar>
     </ion-header>
 
     <ion-content class="ion-padding">
-      <p class="hint">
-        メッセージの送受信に使うNostrリレーです。変更はすぐ反映されます(アプリの再起動は不要)。
-        空にするとデフォルトのリレーが自動的に使われます。
-      </p>
+      <p class="hint"> {{ t('ui.nostr_relays_carry_internet_messages_changes_take') }} </p>
 
       <ion-list v-if="relays.length > 0">
         <ion-item v-for="(url, idx) in relays" :key="`${idx}-${url}`">
@@ -25,9 +22,7 @@
       </ion-list>
       <ion-list v-else>
         <ion-item>
-          <ion-label color="medium">
-            未設定のためデフォルトの{{ DEFAULT_RELAYS.length }}個のリレーを使用中
-          </ion-label>
+          <ion-label color="medium"> {{ t('ui.using_default_relays_because_none_are_configured', { p0: DEFAULT_RELAYS.length }) }} </ion-label>
         </ion-item>
       </ion-list>
 
@@ -42,14 +37,14 @@
         </ion-button>
       </ion-item>
 
-      <ion-button expand="block" fill="outline" class="ion-margin-top" @click="resetToDefault">
-        デフォルトのリレーに戻す
-      </ion-button>
+      <ion-button expand="block" fill="outline" class="ion-margin-top" @click="resetToDefault"> {{ t('ui.restore_default_relays') }} </ion-button>
     </ion-content>
   </ion-page>
 </template>
 
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+const { t } = useI18n()
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonButtons, IonBackButton,
   IonList, IonItem, IonLabel, IonInput, IonButton, IonIcon,
@@ -79,7 +74,7 @@ async function addRelay() {
   if (!url) return
   if (!isValidRelayUrl(url)) {
     ;(await toastController.create({
-      message: 'wss:// または ws:// で始まるURLを入力してください',
+      message: t('ui.enter_a_url_starting_with_wss_or'),
       duration: 2500, color: 'warning', position: 'top',
     })).present()
     return
@@ -102,7 +97,7 @@ async function resetToDefault() {
   relays.value = [...DEFAULT_RELAYS]
   await persist()
   ;(await toastController.create({
-    message: 'デフォルトのリレーに戻しました', duration: 1500, color: 'success', position: 'top',
+    message: t('ui.default_relays_restored'), duration: 1500, color: 'success', position: 'top',
   })).present()
 }
 </script>

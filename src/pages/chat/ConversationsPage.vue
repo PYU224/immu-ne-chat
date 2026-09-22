@@ -32,7 +32,7 @@
 
             <ion-label>
               <h2>{{ conv.peerProfile?.displayName ?? (conv.peerPublicKey ?? conv.peerPubkey).slice(0, 12) + '...' }}</h2>
-              <p class="last-message">{{ conv.lastMessage?.content ?? '' }}</p>
+              <p class="last-message">{{ previewMessage(conv.lastMessage?.content) }}</p>
             </ion-label>
 
             <div slot="end" class="meta-col">
@@ -72,7 +72,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useConversationsStore } from '@/stores/conversations'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 const conversationsStore = useConversationsStore()
 
@@ -98,9 +98,15 @@ function formatTime(ts: number): string {
   const d = new Date(ts)
   const now = new Date()
   if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    return d.toLocaleTimeString(locale.value, { hour: '2-digit', minute: '2-digit' })
   }
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  return d.toLocaleDateString(locale.value, { month: 'short', day: 'numeric' })
+}
+
+function previewMessage(content: string | undefined): string {
+  return content === '(このメッセージは取り消されました)'
+    ? t('chat.retracted')
+    : (content ?? '')
 }
 
 async function deleteConversation(id: string) {

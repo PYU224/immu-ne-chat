@@ -3,7 +3,7 @@
     <ion-header>
       <ion-toolbar>
         <ion-buttons slot="start">
-          <ion-back-button default-href="/tabs/conversations" />
+          <ion-back-button :text="t('common.back')" default-href="/tabs/conversations" />
         </ion-buttons>
         <ion-title @click="openPeerProfile">
           <div class="peer-title">
@@ -34,10 +34,10 @@
         </ion-chip>
         <ion-chip v-if="isBleAvailable && !isAwareConnected" color="warning" size="small" style="margin-left:4px">
           <ion-icon :icon="bluetoothOutline" />
-          <ion-label>BLE優先送信</ion-label>
+          <ion-label> {{ t('ui.prefer_ble') }} </ion-label>
         </ion-chip>
         <ion-chip v-if="isAwareConnected" color="success" outline size="small" style="margin-left:4px">
-          <ion-label>高速モード</ion-label>
+          <ion-label> {{ t('ui.high_speed_mode') }} </ion-label>
         </ion-chip>
       </div>
     </ion-header>
@@ -48,7 +48,7 @@
         v-if="hasNewMessages"
         class="new-msg-badge"
         @click="scrollToBottom(); hasNewMessages = false"
-      >↓ 新着メッセージ</div>
+      > {{ t('ui.new_messages') }} </div>
 
       <div class="messages-container">
         <div
@@ -92,7 +92,7 @@
                 v-if="canOfferOgpLoad(msg)"
                 class="ogp-load-chip"
                 @click.stop="loadOgpForMessage(msg, true)"
-              >🔗 リンクプレビューを表示</button>
+              > {{ t('ui.load_link_preview') }} </button>
 
               <!-- 添付ファイル -->
               <div v-if="(msg.attachments?.length ?? 0) > 0" class="attachments">
@@ -115,9 +115,9 @@
                   <div class="attachment-actions">
                     <small>{{ attachmentStateLabel(att) }}</small>
                     <ion-button v-if="att.transferState === 'complete' && isReceivedAttachment(att)"
-                      size="small" fill="clear" @click.stop="saveAttachment(att)">保存</ion-button>
+                      size="small" fill="clear" @click.stop="saveAttachment(att)"> {{ t('ui.save') }} </ion-button>
                     <ion-button v-if="['offered','accepted','transferring'].includes(att.transferState ?? '')"
-                      size="small" fill="clear" color="danger" @click.stop="cancelAttachment(att, msg)">中断</ion-button>
+                      size="small" fill="clear" color="danger" @click.stop="cancelAttachment(att, msg)"> {{ t('ui.cancel_transfer') }} </ion-button>
                   </div>
                 </div>
               </div>
@@ -132,7 +132,7 @@
                 v-if="isMyMessage(msg) && msg.status === 'pending'"
                 class="retry-btn"
                 @click="retryMessage(msg)"
-              >⟳ 再送</span>
+              > {{ t('ui.retry') }} </span>
             </div>
           </div>
         </div>
@@ -222,7 +222,7 @@ const props = defineProps<{ publicKey?: string }>()
 const route = useRoute()
 // router props:true が動作しない場合のフォールバック
 const peerPubkey = computed<string>(() => props.publicKey || (route.params.pubkey as string) || '')
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 const accountStore = useAccountStore()
 const conversationsStore = useConversationsStore()
@@ -346,10 +346,11 @@ function sanitizeHtml(html: string): string {
 }
 
 function renderMarkdown(content: string): string {
+  if (content === '(このメッセージは取り消されました)') return escapeHtml(t('chat.retracted'))
   if (content.startsWith('__IMG__')) {
     try {
       const att = JSON.parse(content.slice(7))
-      if (!isSafeAttachmentUri(att.uri)) return escapeHtml(String(att.name ?? '(添付)'))
+      if (!isSafeAttachmentUri(att.uri)) return escapeHtml(String(att.name ?? t('ui.attachment')))
       return sanitizeHtml(
         `<img src="${escapeHtml(att.uri)}" class="msg-att-img" /><div class="msg-att-name">${escapeHtml(att.name ?? '')}</div>`)
     } catch { return escapeHtml(content) }
@@ -388,17 +389,17 @@ async function onLongPress(msg: Message) {
 
   const buttons: any[] = [
     {
-      text: 'テキストをコピー',
+      text: t('ui.copy_text'),
       icon: 'copy-outline',
       handler: async () => {
         try {
           await Clipboard.write({ string: plainContent })
           ;(await toastController.create({
-            message: 'コピーしました', duration: 1200, color: 'success', position: 'top',
+            message: t('ui.copied'), duration: 1200, color: 'success', position: 'top',
           })).present()
         } catch {
           ;(await toastController.create({
-            message: 'コピーに失敗しました', duration: 1500, color: 'danger', position: 'top',
+            message: t('ui.could_not_copy'), duration: 1500, color: 'danger', position: 'top',
           })).present()
         }
       }
@@ -408,22 +409,22 @@ async function onLongPress(msg: Message) {
   // 自分のメッセージで取り消し期限内のみ「取り消す」を表示
   if (canRetract) {
     buttons.push({
-      text: 'メッセージを取り消す',
+      text: t('ui.retract_message'),
       role: 'destructive',
       icon: 'trash-outline',
       handler: async () => {
         const ok = await conversationsStore.unsendMessage(conversation.value.id, msg.id)
         if (!ok) {
-          ;(await toastController.create({ message: '取り消しできませんでした', duration: 2000, color: 'danger', position: 'top' })).present()
+          ;(await toastController.create({ message: t('ui.could_not_retract_this_message'), duration: 2000, color: 'danger', position: 'top' })).present()
         }
       }
     })
   }
 
-  buttons.push({ text: 'キャンセル', role: 'cancel' })
+  buttons.push({ text: t('ui.cancel'), role: 'cancel' })
 
   const sheet = await actionSheetController.create({
-    header: 'メッセージの操作',
+    header: t('ui.message_actions'),
     cssClass: 'msg-action-sheet',
     buttons,
   })
@@ -431,13 +432,13 @@ async function onLongPress(msg: Message) {
 }
 
 function formatTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  return new Date(ts).toLocaleTimeString(locale.value, { hour: '2-digit', minute: '2-digit' })
 }
 
 function statusLabel(status: string): string {
   const map: Record<string, string> = {
-    sending: '送信中...', sent: '送信済み', delivered: '受信済み',
-    failed: '送信失敗', pending: '⏳ 保留中(24h)'
+    sending: t('ui.sending'), sent: t('ui.sent'), delivered: t('ui.delivered'),
+    failed: t('ui.send_failed'), pending: t('ui.pending')
   }
   return map[status] ?? status
 }
@@ -521,14 +522,14 @@ let attachmentSelectionBusy = false
 async function attachFile() {
   if (Capacitor.getPlatform() !== 'android') {
     ;(await toastController.create({
-      message: '新しいファイル転送は現在Android版のみ対応しています。',
+      message: t('ui.file_transfers_are_currently_available_on_android'),
       duration: 3000, color: 'warning', position: 'top',
     })).present()
     return
   }
   if (!isAwareConnected.value) {
     ;(await toastController.create({
-      message: 'ファイル送信には相手とのWi‑Fi Aware高速接続が必要です。BLEのみでは送信しません。',
+      message: t('ui.file_transfers_require_a_wi_fi_aware'),
       duration: 4000, color: 'warning', position: 'top',
     })).present()
     return
@@ -536,7 +537,7 @@ async function attachFile() {
 
   if (attachmentSelectionBusy) {
     ;(await toastController.create({
-      message: 'ファイルを選択・送信中です。完了または中断してから送信してください。',
+      message: t('ui.a_file_is_being_selected_or_sent'),
       duration: 3000, color: 'warning', position: 'top',
     })).present()
     return
@@ -550,9 +551,9 @@ async function attachFile() {
     if ((await WifiAware.getFileTransferStatus({ peerId })).busy) throw new Error('file transfer already active for peer')
     const maxUiBytes = 5 * 1024 * 1024
     if (picked.size <= 0 || picked.size > maxUiBytes) {
-      throw new Error(`ファイルは5MB以下にしてください（選択: ${(picked.size / 1024 / 1024).toFixed(1)}MB）`)
+      throw new Error(t('ui.choose_a_file_no_larger_than_5', { p0: (picked.size / 1024 / 1024).toFixed(1) }))
     }
-    if (!/^[0-9a-f]{64}$/i.test(picked.sha256)) throw new Error('ファイル検証情報を取得できませんでした')
+    if (!/^[0-9a-f]{64}$/i.test(picked.sha256)) throw new Error(t('ui.could_not_read_the_file_verification_data'))
 
     messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const attachment: Attachment = {
@@ -595,7 +596,7 @@ async function attachFile() {
       transferState: 'complete', progress: 100, error: undefined,
     }, 'sent')
     ;(await toastController.create({
-      message: `${picked.fileName} を送信しました`, duration: 1800,
+      message: t('ui.sent_efe961', { p0: picked.fileName }), duration: 1800,
       color: 'success', position: 'top',
     })).present()
   } catch (err: any) {
@@ -612,8 +613,8 @@ async function attachFile() {
     if (!/cancel/i.test(reason)) {
       ;(await toastController.create({
         message: /(?:already active|another file transfer)/i.test(reason)
-          ? 'この相手とは別のファイルを送受信中です。完了または中断してから送信してください。'
-          : `添付を送信できませんでした: ${reason}`,
+          ? t('ui.another_file_transfer_with_this_person_is')
+          : t('ui.could_not_send_attachment', { p0: reason }),
         duration: 4500, color: /(?:already active|another file transfer)/i.test(reason) ? 'warning' : 'danger', position: 'top',
       })).present()
     }
@@ -630,7 +631,7 @@ async function attachFileLegacy() {
     const hasNostrFallback = true // Nostrは常時接続試行中のため許可
     if (!hasNostrFallback) {
       ;(await toastController.create({
-        message: 'ファイル送信にはWiFi Aware（高速モード）またはインターネット接続が必要です。BLEのみでは送信できません。',
+        message: t('ui.file_transfers_require_wi_fi_aware_high'),
         duration: 4000, color: 'warning', position: 'top',
       })).present()
       return
@@ -651,7 +652,7 @@ async function attachFileLegacy() {
         const MAX = 5 * 1024 * 1024
         if (file.size > MAX) {
           ;(await toastController.create({
-            message: `ファイルが大きすぎます（最大5MB）: ${(file.size/1024/1024).toFixed(1)}MB`,
+            message: t('ui.file_too_large_maximum_5_mb_mb', { p0: (file.size/1024/1024).toFixed(1) }),
             duration: 3000, color: 'warning', position: 'top',
           })).present()
           resolve(); return
@@ -692,8 +693,8 @@ async function attachFileLegacy() {
               `${e2?.name ?? ''}: ${e2?.message ?? e2}`)
             ;(await toastController.create({
               message: notFound
-                ? 'ファイルにアクセスできませんでした。端末内に保存されたファイルを選び直してください（クラウド同期フォルダは失敗することがあります）。'
-                : `ファイル読み込みに失敗しました: ${e2?.message ?? '不明なエラー'}`,
+                ? t('ui.could_not_access_the_file_choose_a')
+                : t('ui.could_not_read_file', { p0: e2?.message ?? t('common.unknown_error') }),
               duration: 5000, color: 'danger', position: 'top',
             })).present()
             resolve(); return
@@ -713,7 +714,7 @@ async function attachFileLegacy() {
             debugLogger.warn('APP', `attachFile: rejected — over 200KB after compression`,
               `${Math.round(compressedSize / 1024)}KB`)
             ;(await toastController.create({
-              message: `画像が大きすぎます (${Math.round(compressedSize/1024)}KB)。より小さい画像を選択してください。`,
+              message: t('ui.image_too_large_kb_choose_a_smaller', { p0: Math.round(compressedSize/1024) }),
               duration: 4000, color: 'warning', position: 'top',
             })).present()
             resolve(); return
@@ -766,13 +767,13 @@ async function attachFileLegacy() {
         } catch (err: any) {
           debugLogger.error('APP', `attachFile: send failed`, err?.message ?? String(err))
           ;(await toastController.create({
-            message: `送信失敗: ${err?.message ?? '不明なエラー'}`,
+            message: t('ui.send_failed_fca3e3', { p0: err?.message ?? t('common.unknown_error') }),
             duration: 3000, color: 'danger', position: 'top',
           })).present()
         }
       } catch (err: any) {
         ;(await toastController.create({
-          message: `添付失敗: ${err?.message ?? '不明なエラー'}`,
+          message: t('ui.attachment_failed', { p0: err?.message ?? t('common.unknown_error') }),
           duration: 3000, color: 'danger', position: 'top',
         })).present()
       } finally {
@@ -809,9 +810,9 @@ function isReceivedAttachment(att: Attachment): boolean {
 function attachmentStateLabel(att: Attachment): string {
   if (!att.transferState) return ''
   const labels: Record<string, string> = {
-    offered: '承認待ち', accepted: '接続中', transferring: `転送中 ${att.progress ?? 0}%`,
-    complete: '検証済み', failed: `失敗${att.error ? `: ${att.error}` : ''}`,
-    cancelled: '中断済み',
+    offered: t('ui.waiting_for_permission'), accepted: t('ui.connecting'), transferring: t('ui.transferring', { p0: att.progress ?? 0 }),
+    complete: t('ui.verified'), failed: t('ui.failed', { p0: att.error ? `: ${att.error}` : '' }),
+    cancelled: t('ui.cancelled'),
   }
   return labels[att.transferState] ?? att.transferState
 }
@@ -838,15 +839,15 @@ async function cancelAttachment(att: Attachment, msg: Message) {
     }
     if (result.notification === 'failed' || result.status === 'not_found') {
       ;(await toastController.create({
-        message: result.status === 'not_found' ? '転送は既に終了しています。'
-          : '中断しましたが、相手への通知を送れませんでした。受信確認は時間切れで閉じます。',
+        message: result.status === 'not_found' ? t('ui.this_transfer_has_already_ended')
+          : t('ui.cancelled_locally_but_the_recipient_could_not'),
         duration: 4000, color: 'warning', position: 'top',
       })).present()
     }
   } catch (e: any) {
     debugLogger.warn('WIFI_AWARE', `[cancel_call_rejected] gid=${gid}`, String(e?.message ?? e))
     ;(await toastController.create({
-      message: '中断できませんでした。もう一度お試しください。',
+      message: t('ui.could_not_cancel_the_transfer_try_again'),
       duration: 3000, color: 'warning', position: 'top',
     })).present()
   }
@@ -861,13 +862,13 @@ async function saveAttachment(att: Attachment) {
       mimeType: att.mimeType,
     })
     ;(await toastController.create({
-      message: `${att.fileName} を保存しました`, duration: 2000,
+      message: t('ui.saved', { p0: att.fileName }), duration: 2000,
       color: 'success', position: 'top',
     })).present()
   } catch (e: any) {
     if (!/cancel/i.test(e?.message ?? '')) {
       ;(await toastController.create({
-        message: `保存できませんでした: ${e?.message ?? e}`,
+        message: t('ui.could_not_save', { p0: e?.message ?? e }),
         duration: 3500, color: 'danger', position: 'top',
       })).present()
     }
@@ -880,19 +881,19 @@ function openPeerProfile() {
 
 const exportButtons = [
   {
-    text: 'Markdown (.md) — 共有',
+    text: t('ui.markdown_md_share'),
     handler: () => exportAs('markdown', 'share'),
   },
   {
-    text: 'HTML (.html) — 共有',
+    text: t('ui.html_html_share'),
     handler: () => exportAs('html', 'share'),
   },
   {
-    text: 'Markdown — ダウンロード',
+    text: t('ui.markdown_download'),
     handler: () => exportAs('markdown', 'download'),
   },
   {
-    text: 'HTML — ダウンロード',
+    text: t('ui.html_download'),
     handler: () => exportAs('html', 'download'),
   },
   {
@@ -935,9 +936,9 @@ async function exportAs(format: 'markdown' | 'html', dest: 'share' | 'download' 
         const { Share } = await import('@capacitor/share')
         await Filesystem.writeFile({ path: filename, data: content, directory: Directory.Cache, encoding: 'utf8' as any })
         const { uri } = await Filesystem.getUri({ directory: Directory.Cache, path: filename })
-        await Share.share({ title: filename, url: uri, dialogTitle: '会話をエクスポート' })
+        await Share.share({ title: filename, url: uri, dialogTitle: t('ui.export_conversation') })
         ;(await toastController.create({
-          message: `共有: ${filename}`,
+          message: t('ui.share', { p0: filename }),
           duration: 2000, color: 'success', position: 'top',
         })).present()
       } catch {
@@ -951,21 +952,21 @@ async function exportAs(format: 'markdown' | 'html', dest: 'share' | 'download' 
         await Filesystem.writeFile({ path: `ImmuneChat/${filename}`, data: content, directory: Directory.Documents, encoding: 'utf8' as any })
         const { uri } = await Filesystem.getUri({ directory: Directory.Documents, path: `ImmuneChat/${filename}` })
         ;(await toastController.create({
-          message: `保存完了: ダウンロード/ImmuneChat/${filename}`,
+          message: t('ui.saved_to_downloads_immunechat', { p0: filename }),
           duration: 4000, color: 'success', position: 'top',
         })).present()
       } catch {
         // フォールバック: WebViewダウンロード
         _downloadExport(content, filename)
         ;(await toastController.create({
-          message: `エクスポート: ${filename}`,
+          message: t('ui.export', { p0: filename }),
           duration: 2500, color: 'success', position: 'top',
         })).present()
       }
     }
   } catch (e: any) {
     ;(await toastController.create({
-      message: `エクスポート失敗: ${e?.message ?? '不明なエラー'}`,
+      message: t('ui.export_failed', { p0: e?.message ?? t('common.unknown_error') }),
       duration: 3000, color: 'danger', position: 'top',
     })).present()
   }

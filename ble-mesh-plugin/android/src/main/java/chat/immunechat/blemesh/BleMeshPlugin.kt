@@ -165,6 +165,19 @@ class BleMeshPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun setAppLanguage(call: PluginCall) {
+        val language = call.getString("language")
+        if (language != "en" && language != "ja") {
+            call.reject("Unsupported app language")
+            return
+        }
+        try {
+            AppLanguage.save(context, language)
+            call.resolve()
+        } catch (e: Exception) { call.reject("Unable to save app language", e) }
+    }
+
+    @PluginMethod
     fun getBackgroundDiagnostics(call: PluginCall) {
         call.resolve(JSObject(BackgroundDiagnostics.snapshot(context).toString()))
     }
