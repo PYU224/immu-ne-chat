@@ -6,7 +6,8 @@ import { Buffer } from 'buffer'
 import { createApp } from 'vue'
 import { IonicVue } from '@ionic/vue'
 import { createPinia } from 'pinia'
-import { createI18n } from 'vue-i18n'
+import { i18n, applyLanguage } from './i18n'
+import { useSettingsStore } from './stores/settings'
 import App from './App.vue'
 import router from './router'
 
@@ -26,19 +27,6 @@ import '@ionic/vue/css/palettes/dark.class.css'
 /* アプリ固有スタイル */
 import './assets/theme/variables.css'
 
-/* i18n ロケール */
-import ja from './locales/ja.json'
-import en from './locales/en.json'
-
-const deviceLocale = navigator.language.startsWith('ja') ? 'ja' : 'en'
-
-export const i18n = createI18n({
-  legacy: false,
-  locale: deviceLocale,
-  fallbackLocale: 'en',
-  messages: { ja, en },
-})
-
 const pinia = createPinia()
 
 const app = createApp(App)
@@ -47,6 +35,11 @@ const app = createApp(App)
   .use(pinia)
   .use(i18n)
 
-router.isReady().then(() => {
+async function bootstrap() {
+  const settingsStore = useSettingsStore(pinia)
+  await settingsStore.init()
+  await applyLanguage(settingsStore.settings.language)
+  await router.isReady()
   app.mount('#app')
-})
+}
+void bootstrap()

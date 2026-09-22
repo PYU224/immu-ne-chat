@@ -2,12 +2,12 @@
   <ion-page>
     <ion-header>
       <ion-toolbar>
-        <ion-title>ユーザー検索</ion-title>
+        <ion-title> {{ t('ui.find_users') }} </ion-title>
       </ion-toolbar>
       <ion-toolbar>
         <ion-searchbar
           v-model="query"
-          placeholder="名前・@ハンドル・公開鍵で検索"
+          :placeholder="t('ui.search_by_name_handle_or_public_key')"
           :debounce="600"
           @ionInput="onSearch"
           @ionClear="clearResults"
@@ -21,20 +21,20 @@
       <!-- 検索前 -->
       <div v-if="!searched && !searching" class="hint-area">
         <ion-icon :icon="searchOutline" class="hint-icon" />
-        <p>名前や@ハンドルで検索できます</p>
-        <p class="hint-sub">64文字の公開鍵でも直接検索できます</p>
+        <p> {{ t('ui.search_by_name_or_handle') }} </p>
+        <p class="hint-sub"> {{ t('ui.you_can_also_enter_a_full_64') }} </p>
       </div>
 
       <!-- 検索中 -->
       <div v-if="searching" class="hint-area">
         <ion-spinner name="crescent" />
-        <p>検索中...</p>
+        <p> {{ t('ui.searching') }} </p>
       </div>
 
       <!-- 結果 -->
       <ion-list v-if="results.length > 0">
         <ion-list-header>
-          <ion-label>{{ results.length }}件のユーザー</ion-label>
+          <ion-label> {{ t('ui.users', { p0: results.length }) }} </ion-label>
         </ion-list-header>
         <ion-item
           v-for="profile in results"
@@ -58,7 +58,7 @@
             :disabled="isConnected(profile.publicKey) || isSending(profile.publicKey)"
           >
             <ion-spinner v-if="isSending(profile.publicKey)" name="crescent" slot="start" style="width:14px;height:14px" />
-            {{ isConnected(profile.publicKey) ? 'フォロー中' : '繋がる' }}
+            {{ isConnected(profile.publicKey) ? t('ui.following_eccff1') : t('ui.connect') }}
           </ion-button>
         </ion-item>
       </ion-list>
@@ -66,8 +66,8 @@
       <!-- 結果なし -->
       <div v-if="searched && !searching && results.length === 0" class="hint-area">
         <ion-icon :icon="personOutline" class="hint-icon" />
-        <p>「{{ query }}」に一致するユーザーが見つかりませんでした</p>
-        <p class="hint-sub">別のキーワードや完全な公開鍵で試してみてください</p>
+        <p> {{ t('ui.no_users_found_matching', { p0: query }) }} </p>
+        <p class="hint-sub"> {{ t('ui.try_another_keyword_or_the_full_public') }} </p>
       </div>
     </ion-content>
 
@@ -98,12 +98,10 @@
           >
             <ion-spinner v-if="isSending(selectedProfile.publicKey)" slot="start" name="crescent" />
             <ion-icon v-else :icon="personAddOutline" slot="start" />
-            {{ isConnected(selectedProfile.publicKey) ? 'フォロー中' : '接続リクエストを送る' }}
+            {{ isConnected(selectedProfile.publicKey) ? t('ui.following_eccff1') : t('ui.send_connection_request') }}
           </ion-button>
           <ion-button expand="block" fill="outline" @click="openChat(selectedProfile)">
-            <ion-icon :icon="chatbubbleOutline" slot="start" />
-            メッセージを送る
-          </ion-button>
+            <ion-icon :icon="chatbubbleOutline" slot="start" /> {{ t('ui.send_message') }} </ion-button>
         </div>
       </ion-content>
     </ion-modal>
@@ -111,6 +109,8 @@
 </template>
 
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+const { t } = useI18n()
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonSearchbar,
   IonList, IonListHeader, IonItem, IonLabel, IonAvatar, IonButton,
@@ -212,13 +212,13 @@ async function sendRequest(profile: PeerProfile) {
     await nostrService.sendConnectionRequest(profile.publicKey)
     await conversationsStore.saveContact(profile)
     const toast = await toastController.create({
-      message: `${profile.displayName} に接続リクエストを送信しました`,
+      message: t('ui.connection_request_sent_to', { p0: profile.displayName }),
       duration: 2500, color: 'success', position: 'top',
     })
     await toast.present()
   } catch {
     const toast = await toastController.create({
-      message: '送信に失敗しました。ネットワーク接続を確認してください。',
+      message: t('ui.could_not_send_check_your_network_connection'),
       duration: 3000, color: 'danger', position: 'top',
     })
     await toast.present()

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ic_background_channel">ImmuneChat background service</string>
+    <string name="ic_background_description">Keeps BLE communication and message reception running</string>
+    <string name="ic_background_running">Running in the background</string>
+    <string name="ic_message_channel">Messages</string>
+    <string name="ic_new_message">You have a new message</string>
+    <string name="ic_wake_channel">Nearby device discovery</string>
+    <string name="ic_nearby_device">A nearby device was detected. Tap to open.</string>
+    <string name="ic_request_channel">Connection requests</string>
+</resources>

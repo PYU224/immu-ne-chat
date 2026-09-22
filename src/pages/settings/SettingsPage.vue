@@ -8,11 +8,11 @@
 
     <ion-content>
       <!-- 表示設定 -->
-      <ion-list-header><ion-label>表示</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.display') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
           <ion-label>{{ t('settings.language') }}</ion-label>
-          <ion-select v-model="settings.language" @ionChange="onLanguageChange" slot="end">
+          <ion-select v-model="settings.language" @ionChange="onLanguageChange" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
             <ion-select-option value="ja">日本語</ion-select-option>
             <ion-select-option value="en">English</ion-select-option>
           </ion-select>
@@ -24,33 +24,29 @@
       </ion-list>
 
       <!-- 通信経路ポリシー -->
-      <ion-list-header><ion-label>通信経路</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.transports') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label class="ion-text-wrap">
-            通信モード
-            <p>{{ transportModeDescription }}</p>
+          <ion-label class="ion-text-wrap"> {{ t('ui.transport_mode') }} <p>{{ transportModeDescription }}</p>
           </ion-label>
-          <ion-select v-model="settings.transportMode" @ionChange="onTransportModeChange" slot="end">
-            <ion-select-option value="auto">自動</ion-select-option>
-            <ion-select-option value="local-only">ローカルのみ</ion-select-option>
-            <ion-select-option value="ble-only">診断: BLEのみ</ion-select-option>
-            <ion-select-option value="wifi-aware-only">診断: Wi‑Fi Awareのみ</ion-select-option>
-            <ion-select-option value="nostr-only">診断: Nostrのみ</ion-select-option>
+          <ion-select v-model="settings.transportMode" @ionChange="onTransportModeChange" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
+            <ion-select-option value="auto"> {{ t('ui.automatic') }} </ion-select-option>
+            <ion-select-option value="local-only"> {{ t('ui.local_only') }} </ion-select-option>
+            <ion-select-option value="ble-only"> {{ t('ui.diagnostic_ble_only') }} </ion-select-option>
+            <ion-select-option value="wifi-aware-only"> {{ t('ui.diagnostic_wi_fi_aware_only') }} </ion-select-option>
+            <ion-select-option value="nostr-only"> {{ t('ui.diagnostic_nostr_only') }} </ion-select-option>
           </ion-select>
         </ion-item>
         <ion-item lines="none">
-          <ion-label class="ion-text-wrap" color="medium" style="font-size: 12px">
-            単一経路モードは問題の切り分け用です。変更後は全経路を一度安全に停止してアプリを再読み込みします。デバッグログは再読み込み後も保持されます。
-          </ion-label>
+          <ion-label class="ion-text-wrap" color="medium" style="font-size: 12px"> {{ t('ui.single_transport_modes_help_diagnose_problems_changing') }} </ion-label>
         </ion-item>
       </ion-list>
 
       <!-- 探索設定 -->
-      <ion-list-header><ion-label>探索 (Nostr)</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.discovery_nostr') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label>探索距離 ({{ settings.discoveryRangeKm ?? 10 }}km)</ion-label>
+          <ion-label> {{ t('ui.discovery_radius_km', { p0: settings.discoveryRangeKm ?? 10 }) }} </ion-label>
           <ion-range
             v-model="settings.discoveryRangeKm"
             :min="5" :max="40" :step="5"
@@ -59,21 +55,17 @@
           />
         </ion-item>
         <ion-item button @click="editRelays" :disabled="!nostrAllowed">
-          <ion-label>
-            Nostrリレー
-            <p>{{ (settings.nostrRelays?.length ?? 0) }}個のリレー</p>
+          <ion-label> {{ t('ui.nostr_relays') }} <p> {{ t('ui.relays', { p0: (settings.nostrRelays?.length ?? 0) }) }} </p>
           </ion-label>
           <ion-icon :icon="chevronForwardOutline" slot="end" />
         </ion-item>
       </ion-list>
 
       <!-- 通知設定 -->
-      <ion-list-header><ion-label>通知</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.notifications') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label>
-            メッセージ通知
-            <p>新着メッセージをバックグラウンドで通知します</p>
+          <ion-label> {{ t('ui.message_notifications') }} <p> {{ t('ui.notify_you_of_new_messages_in_the') }} </p>
           </ion-label>
           <ion-toggle
             v-model="messageNotificationsEnabled"
@@ -82,9 +74,7 @@
           />
         </ion-item>
         <ion-item>
-          <ion-label>
-            接続リクエスト通知
-            <p>近くのユーザーからの接続リクエストを通知します</p>
+          <ion-label> {{ t('ui.connection_request_notifications') }} <p> {{ t('ui.notify_you_of_connection_requests_from_nearby') }} </p>
           </ion-label>
           <ion-toggle
             v-model="connectionNotificationsEnabled"
@@ -95,69 +85,59 @@
       </ion-list>
 
       <!-- メッセージ設定 -->
-      <ion-list-header><ion-label>メッセージ</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.messages') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label>
-            メッセージ取り消し可能時間
-            <p>この時間以内なら送信済みメッセージを取り消せます</p>
+          <ion-label> {{ t('ui.message_retraction_window') }} <p> {{ t('ui.sent_messages_can_be_retracted_within_this') }} </p>
           </ion-label>
-          <ion-select v-model="settings.messageRetractHours" @ionChange="save" slot="end">
-            <ion-select-option :value="1">1時間</ion-select-option>
-            <ion-select-option :value="3">3時間</ion-select-option>
-            <ion-select-option :value="6">6時間</ion-select-option>
-            <ion-select-option :value="12">12時間</ion-select-option>
-            <ion-select-option :value="24">24時間</ion-select-option>
+          <ion-select v-model="settings.messageRetractHours" @ionChange="save" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
+            <ion-select-option :value="1"> {{ t('ui.1_hour') }} </ion-select-option>
+            <ion-select-option :value="3"> {{ t('ui.3_hours') }} </ion-select-option>
+            <ion-select-option :value="6"> {{ t('ui.6_hours') }} </ion-select-option>
+            <ion-select-option :value="12"> {{ t('ui.12_hours') }} </ion-select-option>
+            <ion-select-option :value="24"> {{ t('ui.24_hours') }} </ion-select-option>
           </ion-select>
         </ion-item>
       </ion-list>
 
 
       <!-- デバイス間同期 -->
-      <ion-list-header><ion-label>デバイス間同期</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.device_synchronization') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label>
-            同一アカウント端末間の自動同期
-            <p>同じアカウントが入った別端末が近くにいるとき、フォロー・ブロック・コンタクトを自動で同期します</p>
+          <ion-label> {{ t('ui.automatically_sync_devices_using_the_same_account') }} <p> {{ t('ui.sync_follows_blocks_and_contacts_when_another') }} </p>
           </ion-label>
-          <ion-select v-model="settings.deviceSyncInterval" @ionChange="save" slot="end">
-            <ion-select-option value="off">なし</ion-select-option>
-            <ion-select-option value="1h">1時間ごと</ion-select-option>
-            <ion-select-option value="6h">6時間ごと</ion-select-option>
-            <ion-select-option value="1d">1日ごと</ion-select-option>
+          <ion-select v-model="settings.deviceSyncInterval" @ionChange="save" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
+            <ion-select-option value="off"> {{ t('ui.off') }} </ion-select-option>
+            <ion-select-option value="1h"> {{ t('ui.every_hour') }} </ion-select-option>
+            <ion-select-option value="6h"> {{ t('ui.every_6_hours') }} </ion-select-option>
+            <ion-select-option value="1d"> {{ t('ui.every_day') }} </ion-select-option>
           </ion-select>
         </ion-item>
 
         <!-- 手動プロフィール同期 -->
         <ion-item>
-          <ion-label>
-            今すぐ同期
-            <p>近くの同一アカウント端末にプロフィール・フォロー情報を今すぐ送信します</p>
+          <ion-label> {{ t('ui.sync_now') }} <p> {{ t('ui.send_your_profile_and_social_data_to') }} </p>
           </ion-label>
           <ion-button slot="end" @click="syncNow" :disabled="isSyncing" size="small">
             <ion-icon :icon="isSyncing ? hourglassOutline : syncOutline" slot="start" />
-            {{ isSyncing ? '同期中...' : '同期' }}
+            {{ isSyncing ? t('ui.syncing') : t('ui.sync') }}
           </ion-button>
         </ion-item>
 
         <!-- Nostrプロフィール再公開 -->
         <ion-item>
-          <ion-label>
-            プロフィールをNostrに再送信
-            <p>bio・ハンドル名の変更がWiFi Awareや相手の画面に反映されない場合に使用してください</p>
+          <ion-label> {{ t('ui.republish_profile_to_nostr') }} <p> {{ t('ui.use_this_if_your_updated_bio_or') }} </p>
           </ion-label>
           <ion-button slot="end" @click="republishProfile" :disabled="isPublishing || !nostrAllowed" size="small" color="secondary">
             <ion-icon :icon="cloudUploadOutline" slot="start" />
-            {{ isPublishing ? '送信中...' : '再送信' }}
+            {{ isPublishing ? t('ui.sending') : t('ui.resend') }}
           </ion-button>
         </ion-item>
 
         <!-- リンクプレビュー -->
         <ion-item>
-          <ion-label>
-            リンクプレビュー（OGP）
-            <p>受信メッセージのURLを自動でプレビュー表示します。あなたのIPがリンク先サーバーに送信されます。</p>
+          <ion-label> {{ t('ui.link_previews_ogp') }} <p> {{ t('ui.enable_link_previews_loading_a_preview_reveals') }} </p>
           </ion-label>
           <ion-toggle
             v-model="settings.ogpAutoPreview"
@@ -168,71 +148,61 @@
 
         <!-- 未送信メッセージ保留 -->
         <ion-item>
-          <ion-label>
-            未送信メッセージの保留時間
-            <p>通信が確立できなかったとき、接続が復活するまでメッセージを保持します。「なし」は保留しません。</p>
+          <ion-label> {{ t('ui.keep_undelivered_messages') }} <p> {{ t('ui.keep_messages_until_connectivity_returns_off_disables') }} </p>
           </ion-label>
-          <ion-select v-model="settings.messagePendingHours" @ionChange="save" slot="end">
-            <ion-select-option :value="0">なし（保留しない）</ion-select-option>
-            <ion-select-option :value="1">1時間</ion-select-option>
-            <ion-select-option :value="6">6時間</ion-select-option>
-            <ion-select-option :value="24">1日</ion-select-option>
-            <ion-select-option :value="72">3日</ion-select-option>
-            <ion-select-option :value="168">1週間</ion-select-option>
-            <ion-select-option :value="null">無期限</ion-select-option>
+          <ion-select v-model="settings.messagePendingHours" @ionChange="save" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
+            <ion-select-option :value="0"> {{ t('ui.off_do_not_keep') }} </ion-select-option>
+            <ion-select-option :value="1"> {{ t('ui.1_hour') }} </ion-select-option>
+            <ion-select-option :value="6"> {{ t('ui.6_hours') }} </ion-select-option>
+            <ion-select-option :value="24"> {{ t('ui.1_day') }} </ion-select-option>
+            <ion-select-option :value="72"> {{ t('ui.3_days') }} </ion-select-option>
+            <ion-select-option :value="168"> {{ t('ui.1_week') }} </ion-select-option>
+            <ion-select-option :value="null"> {{ t('ui.no_expiry') }} </ion-select-option>
           </ion-select>
         </ion-item>
       </ion-list>
 
       <!-- Torネットワーク -->
-      <ion-list-header><ion-label>Torネットワーク</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.tor_network') }} </ion-label></ion-list-header>
       <ion-list>
       <ion-item lines="none">
-        <ion-label class="ion-text-wrap" color="warning" style="font-size: 12px">
-          ⚠️ 現在のバージョンでは、この設定はアプリの通信に適用されません（実装準備中）。
-          Tor経由で通信するには、Orbotアプリの「VPNモード」を有効にして
-          端末全体の通信をTorに通してください。
-        </ion-label>
+        <ion-label class="ion-text-wrap" color="warning" style="font-size: 12px"> {{ t('ui.these_settings_do_not_yet_route_app') }} </ion-label>
       </ion-item>
         <ion-item>
-          <ion-label>
-            Tor経由で通信
-            <p>Orbotが必要です</p>
+          <ion-label> {{ t('ui.route_traffic_through_tor') }} <p> {{ t('ui.requires_orbot') }} </p>
           </ion-label>
           <ion-toggle v-model="settings.torEnabled" @ionChange="save" slot="end" />
         </ion-item>
         <ion-item v-if="settings.torEnabled">
-          <ion-input v-model="settings.torSocksHost" label="Torホスト" label-placement="stacked" @ionBlur="save" />
+          <ion-input v-model="settings.torSocksHost" :label="t('ui.tor_host')" label-placement="stacked" @ionBlur="save" />
         </ion-item>
         <ion-item v-if="settings.torEnabled">
-          <ion-input v-model.number="settings.torSocksPort" label="Torポート" label-placement="stacked" type="number" @ionBlur="save" />
+          <ion-input v-model.number="settings.torSocksPort" :label="t('ui.tor_port')" label-placement="stacked" type="number" @ionBlur="save" />
         </ion-item>
       </ion-list>
 
       <!-- データ -->
-      <ion-list-header><ion-label>データ</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.data') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label>ログ保持期間 ({{ settings.logRetentionDays ?? 30 }}日)</ion-label>
-          <ion-select v-model="settings.logRetentionDays" @ionChange="save" slot="end">
-            <ion-select-option :value="30">30日</ion-select-option>
-            <ion-select-option :value="90">90日</ion-select-option>
-            <ion-select-option :value="180">180日</ion-select-option>
-            <ion-select-option :value="365">1年</ion-select-option>
-            <ion-select-option :value="0">無制限</ion-select-option>
+          <ion-label> {{ t('ui.log_retention_days', { p0: settings.logRetentionDays ?? 30 }) }} </ion-label>
+          <ion-select v-model="settings.logRetentionDays" @ionChange="save" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
+            <ion-select-option :value="30"> {{ t('ui.30_days') }} </ion-select-option>
+            <ion-select-option :value="90"> {{ t('ui.90_days') }} </ion-select-option>
+            <ion-select-option :value="180"> {{ t('ui.180_days') }} </ion-select-option>
+            <ion-select-option :value="365"> {{ t('ui.1_year') }} </ion-select-option>
+            <ion-select-option :value="0"> {{ t('ui.unlimited') }} </ion-select-option>
           </ion-select>
         </ion-item>
       </ion-list>
 
 
       <!-- デバッグ -->
-      <ion-list-header><ion-label>開発・デバッグ</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.development_and_debugging') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item button @click="openDebugLog">
           <ion-icon :icon="terminalOutline" slot="start" color="warning" />
-          <ion-label>
-            デバッグログ
-            <p>BLE/Nostr通信ログを表示・エクスポート</p>
+          <ion-label> {{ t('ui.debug_log') }} <p> {{ t('ui.view_and_export_communication_logs') }} </p>
           </ion-label>
           <ion-badge v-if="errorCount > 0" color="danger" slot="end">{{ errorCount }}</ion-badge>
           <ion-icon :icon="chevronForwardOutline" slot="end" />
@@ -240,16 +210,24 @@
       </ion-list>
 
       <!-- このアプリについて -->
-      <ion-list-header><ion-label>このアプリについて</ion-label></ion-list-header>
+      <ion-list-header><ion-label> {{ t('ui.about_this_app') }} </ion-label></ion-list-header>
       <ion-list>
-        <ion-item><ion-label>バージョン 1.0.0</ion-label></ion-item>
+        <ion-item><ion-label> {{ t('settings.version', { version: appVersion }) }} </ion-label></ion-item>
         <ion-item>
-          <ion-label>開発者</ion-label>
-          <ion-note slot="end" class="about-value">PYU224</ion-note>
+          <ion-label> {{ t('ui.developer') }} </ion-label>
+          <ion-note slot="end" class="about-value">PYU</ion-note>
         </ion-item>
         <ion-item>
-          <ion-label>ライセンス</ion-label>
-          <ion-note slot="end" class="about-value">MIT</ion-note>
+          <ion-label> {{ t('ui.license') }} </ion-label>
+          <ion-note slot="end" class="about-value">{{ t('about.license_pending') }}</ion-note>
+        </ion-item>
+        <ion-item lines="none">
+          <ion-label class="ion-text-wrap about-background">
+            <h2>{{ t('about.purpose') }}</h2>
+            <p>{{ t('about.support') }}</p>
+            <p>{{ t('about.offline') }}</p>
+            <p>{{ t('about.status') }}</p>
+          </ion-label>
         </ion-item>
       </ion-list>
     </ion-content>
@@ -271,7 +249,8 @@ import { useRouter } from 'vue-router'
 import { debugLogger } from '@/services/debugLogger'
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
-import { i18n } from '@/main'
+import { applyLanguage } from '@/i18n'
+import { version as appVersion } from '../../../package.json'
 import { useAccountStore } from '@/stores/account'
 import { useConversationsStore } from '@/stores/conversations'
 import { nostrService } from '@/services/nostrService'
@@ -298,11 +277,11 @@ const isPublishing = ref(false)
 const enabledRoutes = computed(() => routesForMode(settings.value.transportMode))
 const nostrAllowed = computed(() => enabledRoutes.value.nostr)
 const transportModeDescription = computed(() => ({
-  auto: '近距離通信を優先し、届かない場合だけNostrへフォールバックします。',
-  'local-only': 'インターネットを使わず、BLEとWi‑Fi Awareだけを使います。',
-  'ble-only': 'BLEだけを起動・送受信します。',
-  'wifi-aware-only': 'Wi‑Fi Awareだけを起動・送受信します。',
-  'nostr-only': 'Nostrだけを起動・送受信します。',
+  auto: t('ui.prefer_nearby_transports_and_fall_back_to'),
+  'local-only': t('ui.use_ble_and_wi_fi_aware_without'),
+  'ble-only': t('ui.start_send_and_receive_using_ble_only'),
+  'wifi-aware-only': t('ui.start_send_and_receive_using_wi_fi'),
+  'nostr-only': t('ui.start_send_and_receive_using_nostr_only'),
 }[settings.value.transportMode ?? 'auto']))
 
 onMounted(() => {
@@ -337,12 +316,9 @@ function onDarkModeChange() {
   save()
 }
 
-function onLanguageChange() {
-  const lang = settings.value.language
-  if (lang) {
-    ;(i18n.global.locale as any).value = lang
-  }
-  save()
+async function onLanguageChange() {
+  await save()
+  await applyLanguage(settings.value.language)
 }
 
 async function onConnectionNotifChange() {
@@ -421,6 +397,7 @@ function openDebugLog() {
 </script>
 
 <style scoped>
+.about-background p { margin-top: 0.75rem; line-height: 1.5; }
 /* 「このアプリについて」の値(開発者・ライセンス)は ion-note の既定色が
    薄すぎて読みにくかった。本文と同じ明るさ・サイズに揃える。
    色はテーマ変数を使うので、ライト/ダークどちらでも自動で追従する。 */

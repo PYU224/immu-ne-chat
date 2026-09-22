@@ -10,7 +10,7 @@
 
         <ion-tab-button tab="search" href="/tabs/search">
           <ion-icon :icon="searchOutline" />
-          <ion-label>検索</ion-label>
+          <ion-label> {{ t('ui.search') }} </ion-label>
         </ion-tab-button>
 
         <ion-tab-button tab="conversations" href="/tabs/conversations">

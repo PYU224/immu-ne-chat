@@ -12,7 +12,7 @@
     >
       <ion-header>
         <ion-toolbar>
-          <ion-title>接続リクエスト</ion-title>
+          <ion-title> {{ t('ui.connection_request') }} </ion-title>
         </ion-toolbar>
       </ion-header>
       <ion-content class="ion-padding modal-body" v-if="incomingRequest">
@@ -29,13 +29,13 @@
           <!-- トランスポート表示 -->
           <ion-chip :color="incomingRequest.transport === 'ble' ? 'primary' : 'tertiary'" size="small">
             <ion-icon :icon="incomingRequest.transport === 'ble' ? bluetoothOutline : globeOutline" />
-            <ion-label>{{ incomingRequest.transport === 'ble' ? 'BLE経由' : 'Nostr経由' }}</ion-label>
+            <ion-label>{{ incomingRequest.transport === 'ble' ? t('ui.via_ble') : t('ui.via_nostr') }}</ion-label>
           </ion-chip>
-          <p class="request-desc">この人からの接続リクエストです。承認するとメッセージのやり取りができます。</p>
+          <p class="request-desc"> {{ t('ui.this_person_wants_to_connect_with_you') }} </p>
         </div>
         <div class="request-actions">
-          <ion-button expand="block" color="success" @click="acceptRequest">承認する</ion-button>
-          <ion-button expand="block" fill="outline" color="danger" @click="rejectRequest">拒否する</ion-button>
+          <ion-button expand="block" color="success" @click="acceptRequest"> {{ t('ui.accept') }} </ion-button>
+          <ion-button expand="block" fill="outline" color="danger" @click="rejectRequest"> {{ t('ui.decline') }} </ion-button>
           <!-- ナビゲーションバー分の余白（safe-area対応） -->
           <div style="height: env(safe-area-inset-bottom, 16px); min-height: 16px;"></div>
         </div>
@@ -45,6 +45,8 @@
 </template>
 
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+const { t } = useI18n()
 import { AttachmentOffers, verifyAttachmentCancel } from '@/services/attachmentCancellation'
 const attachmentOffers = new AttachmentOffers()
 
@@ -112,7 +114,7 @@ async function acceptRequestFor(req: IncomingRequestState, interactive = false) 
     if (req.transport === 'ble' && req.fromDeviceAddress) {
       // BLE経由で承認を返す
       const sent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey, req.requestId)
-      if (!sent) throw new Error('BLE接続承認を相手へ送信できませんでした')
+      if (!sent) throw new Error(t('ui.could_not_send_the_ble_connection_acceptance'))
       // BLEアドレスをpeerCapabilitiesに登録（承認後すぐに送信できるようにする）
       updatePeerBle(req.fromPubkey, req.fromDeviceAddress)
       debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
@@ -139,7 +141,7 @@ async function acceptRequestFor(req: IncomingRequestState, interactive = false) 
     debugLogger.success('APP', `acceptRequest: conversation created, navigating to chat with ${req.handle}`)
     router.push(`/chat/${req.fromPubkey}`)
     ;(await toastController.create({
-      message: `${req.displayName} と繋がりました！チャットを始めましょう`,
+      message: t('ui.connected_with_you_can_start_chatting', { p0: req.displayName }),
       duration: 3000, color: 'success', position: 'top',
     })).present()
   } catch (e: any) {
@@ -238,7 +240,7 @@ async function handleConnectResponse(fromPubkey: string, accepted: boolean, _pay
     const contact = conversationsStore.contacts.get(fromPubkey)
     const name = contact?.displayName ?? fromPubkey.slice(0, 12)
     ;(await toastController.create({
-      message: `${name} があなたの接続リクエストを承認しました`,
+      message: t('ui.accepted_your_connection_request', { p0: name }),
       duration: 3000, color: 'success', position: 'top',
     })).present()
     debugLogger.success('APP', `handleConnectResponse: conversation created, navigating to chat ${fromPubkey.slice(0,16)}`)
@@ -248,7 +250,7 @@ async function handleConnectResponse(fromPubkey: string, accepted: boolean, _pay
   const contact = conversationsStore.contacts.get(fromPubkey)
   const name = contact?.displayName ?? fromPubkey.slice(0, 12)
   ;(await toastController.create({
-    message: `${name} があなたの接続リクエストを拒否しました`,
+    message: t('ui.declined_your_connection_request', { p0: name }),
     duration: 3000, color: 'medium', position: 'top',
   })).present()
 }
@@ -270,7 +272,7 @@ const PROFILE_RESOLVE_RETRY_MS = 5 * 60_000
 
 function hasResolvedProfile(peerId: string): boolean {
   const p = conversationsStore.contacts.get(peerId)
-  return !!p && !!p.handle && !!p.displayName && !p.displayName.startsWith('ユーザー ')
+  return !!p && !!p.handle && !!p.displayName && !['ユーザー ', 'User '].some(prefix => p.displayName.startsWith(prefix))
 }
 
 function resolvePeerProfile(peerId: string): Promise<void> {
@@ -290,7 +292,7 @@ function resolvePeerProfile(peerId: string): Promise<void> {
       await conversationsStore.saveContact({
         publicKey: peerId,
         handle: peerId.slice(0, 12),
-        displayName: `ユーザー ${peerId.slice(0, 8)}`,
+        displayName: t('ui.user_f2d008', { p0: peerId.slice(0, 8) }),
         following: false,
         blocked: false,
       })
@@ -746,10 +748,10 @@ onMounted(async () => {
   // Android通知チャンネル作成
   try {
     await LocalNotifications.createChannel({
-      id: 'messages', name: 'メッセージ', importance: 4, sound: 'default',
+      id: 'messages', name: t('ui.messages'), importance: 4, sound: 'default',
     })
     await LocalNotifications.createChannel({
-      id: 'requests', name: '接続リクエスト', importance: 5, sound: 'default',
+      id: 'requests', name: t('ui.connection_request'), importance: 5, sound: 'default',
     })
   } catch { /* iOS / Web は無視 */ }
   await conversationsStore.load()
@@ -1116,13 +1118,13 @@ async function initializeWithAccount(acc: any) {
               if (attachmentOffers.cancelled(peerId, gid)) return
               const sender = conversationsStore.contacts.get(peerId)
               const decision = await alertController.create({
-                header: 'ファイルを受信しますか？',
+                header: t('ui.receive_this_file'),
                 subHeader: sender?.displayName ?? `@${sender?.handle ?? peerId.slice(0, 12)}`,
                 message: `${fileName}\n${(size / 1024).toFixed(size >= 1024 * 1024 ? 0 : 1)} KB`,
                 backdropDismiss: false,
                 buttons: [
-                  { text: '拒否', role: 'cancel' },
-                  { text: '受信', role: 'confirm' },
+                  { text: t('ui.decline_589a7d'), role: 'cancel' },
+                  { text: t('ui.receive'), role: 'confirm' },
                 ],
               })
               debugLogger.info('WIFI_AWARE', `[offer_dialog_present_requested] gid=${gid}`,

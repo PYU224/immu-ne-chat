@@ -115,7 +115,7 @@ object MessageNotifier {
             ) {
                 nm.createNotificationChannel(
                     NotificationChannel(
-                        MESSAGE_CHANNEL_ID, "メッセージ", NotificationManager.IMPORTANCE_HIGH
+                        MESSAGE_CHANNEL_ID, AppLanguage.text(context, R.string.ic_message_channel), NotificationManager.IMPORTANCE_HIGH
                     )
                 )
             }
@@ -135,7 +135,7 @@ object MessageNotifier {
             // 起動後にJSが表示名つきの通知で上書きする。
             val notification = NotificationCompat.Builder(context, MESSAGE_CHANNEL_ID)
                 .setContentTitle("ImmuneChat")
-                .setContentText("新着メッセージがあります")
+                .setContentText(AppLanguage.text(context, R.string.ic_new_message))
                 .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)

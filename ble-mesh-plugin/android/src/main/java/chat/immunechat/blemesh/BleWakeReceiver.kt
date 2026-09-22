@@ -150,7 +150,7 @@ class BleWakeReceiver : BroadcastReceiver() {
             ) {
                 nm.createNotificationChannel(
                     NotificationChannel(
-                        WAKE_CHANNEL_ID, "近くのピア検知", NotificationManager.IMPORTANCE_HIGH
+                        WAKE_CHANNEL_ID, AppLanguage.text(context, R.string.ic_wake_channel), NotificationManager.IMPORTANCE_HIGH
                     )
                 )
             }
@@ -163,7 +163,7 @@ class BleWakeReceiver : BroadcastReceiver() {
             )
             val notification = NotificationCompat.Builder(context, WAKE_CHANNEL_ID)
                 .setContentTitle("ImmuneChat")
-                .setContentText("近くにピアを検知しました。タップして開く")
+                .setContentText(AppLanguage.text(context, R.string.ic_nearby_device))
                 .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)

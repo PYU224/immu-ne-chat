@@ -91,6 +91,7 @@ export interface MessageReceivedEvent {
 }
 
 export interface BleMeshPlugin {
+  setAppLanguage(options: { language: 'en' | 'ja' }): Promise<void>
   getBackgroundDiagnostics(): Promise<Record<string, unknown>>
   clearBackgroundDiagnostics(): Promise<void>
   /** 権限を確認 */

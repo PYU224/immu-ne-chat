@@ -14,42 +14,32 @@
         <div v-if="step === 'permissions'" class="actions">
           <div class="perm-card">
             <div class="perm-icon">📡</div>
-            <h3>近くのデバイスとの通信</h3>
-            <p class="perm-desc">
-              WiFi Direct / WiFi Aware を使った高速通信のために<strong>「付近のデバイス」権限</strong>が必要です。
-              BLE通信は権限なしでも動作しますが、より広い範囲・高速な通信には許可が必要です。
-            </p>
+            <h3> {{ t('ui.nearby_communication') }} </h3>
+            <p class="perm-desc"> {{ t('ui.for_high_speed_communication_using_wi_fi') }} <strong> {{ t('ui.nearby_devices') }} </strong> {{ t('ui.permissions_bluetooth_permissions_are_also_required_for') }} </p>
           </div>
           <div class="perm-card">
             <div class="perm-icon">📍</div>
-            <h3>位置情報（Nostr範囲検索）</h3>
-            <p class="perm-desc">
-              Nostrを使った周辺ユーザー検索のために位置情報が使われます。
-              BLE通信には影響しません。
-            </p>
+            <h3> {{ t('ui.location_and_nearby_discovery') }} </h3>
+            <p class="perm-desc"> {{ t('ui.location_is_used_for_nearby_nostr_searches') }} </p>
           </div>
-          <ion-button expand="block" class="ion-margin-top" @click="requestPermsAndProceed">
-            権限を許可して始める
-          </ion-button>
-          <ion-button expand="block" fill="clear" @click="step = 'done'; finalize()">
-            スキップ（BLEのみで使用）
-          </ion-button>
+          <ion-button expand="block" class="ion-margin-top" @click="requestPermsAndProceed"> {{ t('ui.grant_permissions_and_continue') }} </ion-button>
+          <ion-button expand="block" fill="clear" @click="step = 'done'; finalize()"> {{ t('ui.continue_without_granting_permissions') }} </ion-button>
         </div>
 
         <!-- 新規作成 -->
         <div v-else-if="step === 'create'" class="actions">
           <div class="field-group">
-            <label class="field-label">表示名</label>
+            <label class="field-label"> {{ t('ui.display_name') }} </label>
             <input
               v-model="displayName"
               class="field-input"
               type="text"
-              placeholder="例: てすやする"
+              :placeholder="t('ui.e_g_alex')"
               @input="suggestId"
             />
           </div>
           <div class="field-group">
-            <label class="field-label">ID（検索・接続に使用）</label>
+            <label class="field-label"> {{ t('ui.id_used_for_search_and_connections') }} </label>
             <div class="at-input-wrapper">
               <span class="at-prefix">@</span>
               <input
@@ -65,7 +55,7 @@
               />
             </div>
           </div>
-          <p class="id-hint">半角英数字・アンダースコアのみ。後から変更可能です。</p>
+          <p class="id-hint"> {{ t('ui.use_letters_numbers_and_underscores_you_can') }} </p>
 
           <ion-button
             expand="block"
@@ -83,11 +73,11 @@
 
         <!-- インポート（秘密鍵テキスト or QRスキャン） -->
         <div v-else-if="step === 'import'" class="actions">
-          <p class="import-hint">他の端末からアカウントを移行します</p>
+          <p class="import-hint"> {{ t('ui.import_your_account_from_another_device') }} </p>
 
           <!-- QRスキャンモード -->
           <div v-if="scanning" class="qr-scan-area">
-            <p class="scan-label">カメラをQRコードに向けてください</p>
+            <p class="scan-label"> {{ t('ui.point_the_camera_at_a_qr_code') }} </p>
             <div class="video-wrapper">
               <video ref="videoRef" class="scan-video" autoplay playsinline muted />
               <canvas ref="canvasRef" class="scan-canvas" />
@@ -95,32 +85,28 @@
                 <div class="scan-frame" />
               </div>
             </div>
-            <ion-button expand="block" fill="outline" @click="stopScan">
-              キャンセル
-            </ion-button>
+            <ion-button expand="block" fill="outline" @click="stopScan"> {{ t('ui.cancel') }} </ion-button>
           </div>
 
           <!-- 手動入力モード -->
           <div v-else>
-            <ion-button expand="block" fill="outline" class="ion-margin-bottom" @click="startScan">
-              📷　QRコードをスキャン
-            </ion-button>
-            <div class="or-divider"><span>または</span></div>
+            <ion-button expand="block" fill="outline" class="ion-margin-bottom" @click="startScan"> {{ t('ui.scan_qr_code') }} </ion-button>
+            <div class="or-divider"><span> {{ t('ui.or') }} </span></div>
             <div class="field-group">
-              <label class="field-label">秘密鍵（16進数64文字）</label>
+              <label class="field-label"> {{ t('ui.private_key_64_hexadecimal_characters') }} </label>
               <textarea
                 v-model="importKey"
                 class="field-input field-textarea"
-                placeholder="64文字の秘密鍵..."
+                :placeholder="t('ui.64_character_private_key')"
                 rows="3"
               />
             </div>
             <div class="field-group">
-              <label class="field-label">表示名</label>
-              <input v-model="displayName" class="field-input" type="text" placeholder="例: てすやする" />
+              <label class="field-label"> {{ t('ui.display_name') }} </label>
+              <input v-model="displayName" class="field-input" type="text" :placeholder="t('ui.e_g_alex')" />
             </div>
             <div class="field-group">
-              <label class="field-label">ID（検索・接続に使用）</label>
+              <label class="field-label"> {{ t('ui.id_used_for_search_and_connections') }} </label>
               <div class="at-input-wrapper">
                 <span class="at-prefix">@</span>
                 <input
@@ -237,7 +223,7 @@ async function startScan() {
     }, 300)
   } catch (e: any) {
     scanning.value = false
-    errorMsg.value = 'カメラにアクセスできませんでした'
+    errorMsg.value = t('ui.could_not_access_the_camera')
   }
 }
 
@@ -259,7 +245,7 @@ async function handleScannedData(data: string) {
       if (parsed.following || parsed.blocked || parsed.contacts) {
         await conversationsStore.importSocialData(parsed)
       }
-      ;(toastController.create({ message: 'QRコードを読み込みました', duration: 1500, color: 'success', position: 'top' }))
+      ;(toastController.create({ message: t('ui.qr_code_scanned'), duration: 1500, color: 'success', position: 'top' }))
         .then(t => t.present())
       return
     }
@@ -267,11 +253,11 @@ async function handleScannedData(data: string) {
   // 64文字hex文字列（秘密鍵のみ）
   if (/^[0-9a-fA-F]{64}$/.test(data.trim())) {
     importKey.value = data.trim()
-    ;(toastController.create({ message: '秘密鍵を読み込みました', duration: 1500, color: 'success', position: 'top' }))
+    ;(toastController.create({ message: t('ui.private_key_imported'), duration: 1500, color: 'success', position: 'top' }))
       .then(t => t.present())
     return
   }
-  errorMsg.value = 'ImmuneChat用のQRコードではありません'
+  errorMsg.value = t('ui.this_is_not_an_immunechat_qr_code')
 }
 
 async function createNew() {

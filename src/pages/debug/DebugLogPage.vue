@@ -3,9 +3,9 @@
     <ion-header>
       <ion-toolbar>
         <ion-buttons slot="start">
-          <ion-back-button default-href="/tabs/settings" />
+          <ion-back-button :text="t('common.back')" default-href="/tabs/settings" />
         </ion-buttons>
-        <ion-title>デバッグログ</ion-title>
+        <ion-title> {{ t('ui.debug_log') }} </ion-title>
         <ion-buttons slot="end">
           <ion-button @click="exportLog">
             <ion-icon :icon="shareOutline" />
@@ -42,14 +42,14 @@
       <!-- ステータスサマリー -->
       <ion-toolbar class="summary-bar">
         <div class="summary-row">
-          <span class="summary-item policy">経路: {{ policy.mode }}</span>
+          <span class="summary-item policy"> {{ t('ui.transport', { p0: policy.mode }) }} </span>
           <span class="summary-item error">❌ {{ counts.ERROR }}</span>
           <span class="summary-item warn">⚠️ {{ counts.WARN }}</span>
           <span class="summary-item success">✅ {{ counts.SUCCESS }}</span>
           <span class="summary-item info">ℹ️ {{ counts.INFO }}</span>
-          <span class="summary-item total">計{{ filteredEntries.length }}件</span>
+          <span class="summary-item total"> {{ t('ui.entries', { p0: filteredEntries.length }) }} </span>
           <ion-toggle v-model="autoScroll" size="small" class="autoscroll-toggle">
-            <ion-label>自動</ion-label>
+            <ion-label> {{ t('ui.automatic') }} </ion-label>
           </ion-toggle>
         </div>
       </ion-toolbar>
@@ -76,8 +76,8 @@
           </div>
         </div>
         <div v-if="filteredEntries.length === 0" class="empty-log">
-          <p>ログがありません</p>
-          <p style="font-size:0.8rem;color:var(--ion-color-medium)">「再スキャン」を実行してBLE/Nostr動作を確認してください</p>
+          <p> {{ t('ui.no_log_entries') }} </p>
+          <p style="font-size:0.8rem;color:var(--ion-color-medium)"> {{ t('ui.use_rescan_to_check_discovery_in_the') }} </p>
         </div>
       </div>
     </ion-content>
@@ -86,23 +86,19 @@
     <ion-modal :is-open="showExport" @didDismiss="showExport = false">
       <ion-header>
         <ion-toolbar>
-          <ion-title>ログをエクスポート</ion-title>
+          <ion-title> {{ t('ui.export_logs') }} </ion-title>
           <ion-buttons slot="end">
-            <ion-button @click="showExport = false">閉じる</ion-button>
+            <ion-button @click="showExport = false"> {{ t('ui.close') }} </ion-button>
           </ion-buttons>
         </ion-toolbar>
       </ion-header>
       <ion-content class="ion-padding">
         <ion-button expand="block" @click="copyToClipboard">
-          <ion-icon :icon="copyOutline" slot="start" />
-          クリップボードにコピー (テキスト)
-        </ion-button>
+          <ion-icon :icon="copyOutline" slot="start" /> {{ t('ui.copy_to_clipboard_json') }} </ion-button>
         <ion-button expand="block" fill="outline" @click="shareFile" class="ion-margin-top">
-          <ion-icon :icon="shareOutline" slot="start" />
-          ファイルとして共有 (JSON)
-        </ion-button>
+          <ion-icon :icon="shareOutline" slot="start" /> {{ t('ui.share_as_file_json') }} </ion-button>
         <div class="export-preview">
-          <p class="preview-label">プレビュー (最新20件)</p>
+          <p class="preview-label"> {{ t('ui.preview_latest_20_entries') }} </p>
           <pre class="preview-text">{{ exportPreview }}</pre>
         </div>
       </ion-content>
@@ -111,6 +107,8 @@
 </template>
 
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n'
+const { t } = useI18n()
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonButtons, IonButton,
   IonIcon, IonModal, IonBackButton, IonToggle, IonLabel,
@@ -211,7 +209,7 @@ async function clearLog() {
     await debugLogger.clear()
     allEntries.value = []
   } catch {
-    ;(await toastController.create({ message: 'ログを消去できませんでした', duration: 2500, color: 'danger', position: 'top' })).present()
+    ;(await toastController.create({ message: t('ui.could_not_clear_logs'), duration: 2500, color: 'danger', position: 'top' })).present()
   }
 }
 
@@ -221,7 +219,7 @@ async function copyToClipboard() {
   const text = await debugLogger.exportFullJSON({ transportPolicy: transportPolicy.snapshot() })
   await Clipboard.write({ string: text })
   showExport.value = false
-  ;(await toastController.create({ message: 'クリップボードにコピーしました', duration: 1500, color: 'success', position: 'top' })).present()
+  ;(await toastController.create({ message: t('ui.copied_to_clipboard'), duration: 1500, color: 'success', position: 'top' })).present()
 }
 
 async function shareFile() {
@@ -251,9 +249,9 @@ async function shareFile() {
       // どの端末・どの時刻のログをエクスポートしても外部ストレージ上で同じ名前に見えてしまい
       // 判別できなくなるため、実ファイルと同じ一意なファイル名(拡張子なし)をtitleにも使う。
       title: filename.replace(/\.json$/, ''),
-      text: 'デバッグログ',
+      text: t('ui.debug_log'),
       url: result.uri,
-      dialogTitle: 'ログを共有',
+      dialogTitle: t('ui.share_logs'),
     })
   } catch (e: any) {
     // Share非対応環境はクリップボードにフォールバック
