@@ -5,6 +5,10 @@ export class BleMeshWeb extends WebPlugin implements BleMeshPlugin {
   async setAppLanguage(_options: { language: 'en' | 'ja' }): Promise<void> {}
   async getBackgroundDiagnostics(): Promise<Record<string, unknown>> { return { supported: false, events: [] } }
   async clearBackgroundDiagnostics(): Promise<void> {}
+  async getPendingMessages(): Promise<{ messages: any[] }> { return { messages: [] } }
+  async acknowledgePendingMessage(_options: { wireId: string }): Promise<{ removed: boolean }> {
+    return { removed: false }
+  }
   async startForegroundService(): Promise<void> {
     console.log('startForegroundService: web stub')
   }

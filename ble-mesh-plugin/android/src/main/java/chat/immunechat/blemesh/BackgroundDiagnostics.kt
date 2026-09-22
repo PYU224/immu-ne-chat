@@ -114,6 +114,8 @@ object BackgroundDiagnostics {
     @Synchronized
     fun snapshot(context: Context): JSONObject {
         val result = environment(context).put("limit", LIMIT).put("writeFailuresThisProcess", writeFailures)
+        try { result.put("pendingBleInbox", PendingBleInbox.count(context)) }
+        catch (e: Exception) { result.put("pendingBleInboxErrorType", e.javaClass.simpleName) }
         val events = JSONArray()
         try {
             db(context).rawQuery("SELECT id, data FROM events ORDER BY id", null).use { cursor ->

@@ -1672,6 +1672,20 @@ class BleMeshService(private val context: Context) {
             MeshMessageType.MESSAGE, MeshMessageType.WD_INVITE -> {
                 val hopCount = maxHops - msg.ttl
                 if (msg.dstPubkey == null || msg.dstPubkey == myPubkey) {
+                    // WebViewが破棄済みでも失わないよう、bridge通知より先に暗号化済み
+                    // ペイロードを永続化する。JSが処理完了を返すまで削除しない。
+                    if (msg.type == MeshMessageType.MESSAGE) {
+                        try {
+                            val inserted = PendingBleInbox.enqueue(context, msg, fromAddress, hopCount)
+                            BackgroundDiagnostics.record(context, "pending_inbox_enqueued", "ble", msg.msgId,
+                                "inserted=$inserted pending=${PendingBleInbox.count(context)}")
+                        } catch (e: Exception) {
+                            // 保存できない受信を成功扱いにしない。通知は診断のため出せるが、
+                            // JSへのlive配送は維持し、前面中の通信まで止めない。
+                            BackgroundDiagnostics.record(context, "pending_inbox_enqueue_failed", "ble", msg.msgId,
+                                "errorType=${e.javaClass.simpleName}")
+                        }
+                    }
                     onMessageReceived?.invoke(msg, fromAddress, hopCount)
                     // v3: ACKはJS層の暗号化ACK(t:'ack')に統一。ネイティブは送らない。
                     // WebView凍結対策のネイティブ通知は「実際のチャットメッセージ

@@ -90,10 +90,17 @@ export interface MessageReceivedEvent {
   hopCount: number
 }
 
+export interface PendingMessageEntry extends MessageReceivedEvent {
+  wireId: string
+  receivedAt: number
+}
+
 export interface BleMeshPlugin {
   setAppLanguage(options: { language: 'en' | 'ja' }): Promise<void>
   getBackgroundDiagnostics(): Promise<Record<string, unknown>>
   clearBackgroundDiagnostics(): Promise<void>
+  getPendingMessages(): Promise<{ messages: PendingMessageEntry[] }>
+  acknowledgePendingMessage(options: { wireId: string }): Promise<{ removed: boolean }>
   /** 権限を確認 */
   startForegroundService(): Promise<void>
   stopForegroundService(): Promise<void>

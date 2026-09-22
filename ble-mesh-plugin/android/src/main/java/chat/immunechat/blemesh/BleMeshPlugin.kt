@@ -191,6 +191,43 @@ class BleMeshPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun getPendingMessages(call: PluginCall) {
+        try {
+            val messages = PendingBleInbox.list(context)
+            BackgroundDiagnostics.record(context, "pending_inbox_replay_listed", "ble",
+                detail = "count=${messages.length()} pending=${PendingBleInbox.count(context)}")
+            val result = JSObject()
+            result.put("messages", messages)
+            call.resolve(result)
+        } catch (e: Exception) {
+            BackgroundDiagnostics.record(context, "pending_inbox_replay_failed", "ble",
+                detail = "errorType=${e.javaClass.simpleName}")
+            call.reject("Unable to read pending BLE messages", e)
+        }
+    }
+
+    @PluginMethod
+    fun acknowledgePendingMessage(call: PluginCall) {
+        val wireId = call.getString("wireId")
+        if (wireId.isNullOrBlank() || wireId.length > 128) {
+            call.reject("wireId required")
+            return
+        }
+        try {
+            val removed = PendingBleInbox.acknowledge(context, wireId)
+            BackgroundDiagnostics.record(context, "pending_inbox_acknowledged", "ble", wireId,
+                "removed=$removed pending=${PendingBleInbox.count(context)}")
+            val result = JSObject()
+            result.put("removed", removed)
+            call.resolve(result)
+        } catch (e: Exception) {
+            BackgroundDiagnostics.record(context, "pending_inbox_ack_failed", "ble", wireId,
+                "errorType=${e.javaClass.simpleName}")
+            call.reject("Unable to acknowledge pending BLE message", e)
+        }
+    }
+
+    @PluginMethod
     fun startForegroundService(call: PluginCall) {
         try {
             BleMeshForegroundService.start(context)

@@ -2,7 +2,7 @@
  * bleService.ts — DebugLogger統合版
  */
 import { BleMesh } from '../../ble-mesh-plugin/src/index'
-import type { DiscoveredPeer, MeshMessage } from '../../ble-mesh-plugin/src/definitions'
+import type { DiscoveredPeer, MeshMessage, PendingMessageEntry } from '../../ble-mesh-plugin/src/definitions'
 import { debugLogger } from './debugLogger'
 import { transportPolicy } from './transportPolicy'
 
@@ -37,7 +37,7 @@ export class BleService {
 
   onPeersChanged?: (peers: NearbyBLEPeer[]) => void
   onPeerLost?: (pubkey?: string, address?: string) => void
-  onMessageReceived?: (msg: MeshMessage, fromAddress: string, hopCount: number) => void
+  onMessageReceived?: (msg: MeshMessage, fromAddress: string, hopCount: number) => void | Promise<void>
   onPeerFound?: (peer: NearbyBLEPeer) => void
   onWifiDirectMessage?: (msg: any, fromPubkey: string) => void
   onWifiDirectPeerConnected?: (pubkey: string, isGroupOwner: boolean) => void
@@ -209,7 +209,7 @@ export class BleService {
       debugLogger.info('BLE', `messageReceived type=${event.message.type}`,
         `from=${event.fromAddress} hops=${event.hopCount}`)
       debugLogger.info('DIAG', 'bridge_received', JSON.stringify({ transport: 'ble', wireId: debugLogger.diagnosticId(event.message.msgId), handlerAttached: !!this.onMessageReceived }))
-      this.onMessageReceived?.(event.message, event.fromAddress, event.hopCount)
+      void this._deliverAndAcknowledge(event.message, event.fromAddress, event.hopCount, event.message.msgId)
     })
 
     // WiFi Direct イベントリスナー
@@ -313,6 +313,47 @@ export class BleService {
     } catch (e: any) {
       debugLogger.warn('BLE', 'Connected peer snapshot failed', e?.message ?? String(e))
       return this._getSorted()
+    }
+  }
+
+  /**
+   * WebView停止中にネイティブSQLiteへ退避された暗号化メッセージを再配送する。
+   * JSハンドラが正常完了した行だけ削除し、例外時は次回起動へ残す。
+   */
+  async replayPendingMessages(): Promise<number> {
+    if (!this.onMessageReceived || !transportPolicy.isAllowed('ble')) return 0
+    let entries: PendingMessageEntry[] = []
+    try {
+      entries = (await BleMesh.getPendingMessages()).messages ?? []
+    } catch (e: any) {
+      debugLogger.warn('BLE', 'Pending inbox read failed', e?.message ?? String(e))
+      return 0
+    }
+    let completed = 0
+    for (const entry of entries) {
+      const ok = await this._deliverAndAcknowledge(
+        entry.message, entry.fromAddress, entry.hopCount, entry.wireId
+      )
+      if (ok) completed++
+    }
+    debugLogger.info('DIAG', 'pending_inbox_replay_completed', JSON.stringify({ listed: entries.length, completed }))
+    return completed
+  }
+
+  private async _deliverAndAcknowledge(
+    message: MeshMessage, fromAddress: string, hopCount: number, wireId: string,
+  ): Promise<boolean> {
+    const handler = this.onMessageReceived
+    if (!handler) return false
+    try {
+      await handler(message, fromAddress, hopCount)
+      await BleMesh.acknowledgePendingMessage({ wireId })
+      debugLogger.info('DIAG', 'pending_inbox_js_ack', JSON.stringify({ wireId: debugLogger.diagnosticId(wireId) }))
+      return true
+    } catch (e: any) {
+      debugLogger.warn('BLE', 'Pending inbox delivery retained',
+        `wireId=${debugLogger.diagnosticId(wireId)} error=${e?.message ?? String(e)}`)
+      return false
     }
   }
 
