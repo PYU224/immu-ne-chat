@@ -1,7 +1,10 @@
 # スワイプ終了・画面消灯時の受信診断
 
-この変更は受信停止点を調べる計測です。受信データの保持・再処理や、
-プロセス終了後の通信エンジンの再構築はまだ実装しません。
+BLEで受け取った暗号化ペイロードは、WebViewが停止していてもネイティブ受信箱へ
+最大128件・24時間保存する。アプリ復帰後にJSへ再配送し、会話DBの保存が完了してから
+配達ACKを要求し、最後にネイティブ受信箱から削除する。復号・保存が失敗した行は
+次回起動へ残す。強制停止後の無線受信や、OSがプロセスを完全終了した後のBLEエンジン
+再構築を保証するものではない。
 
 ## 実機テスト
 
@@ -38,7 +41,11 @@ PIDは再利用され得るためプロセス識別には `processSession` も�
 | `ble_payload_parsed` | BLEの外側 `wireId` とアプリの `messageId` を対応付ける。まだ認証成功とは限らない |
 | `aware_reassembly` | Awareチャンクの再構成結果。partialには重複も含む |
 | `message_decrypted` | 復号処理が成功した |
-| `delivery_ack_requested_before_save` | 現行の保存前ACK呼び出し。送信完了を意味しない |
+| `pending_inbox_enqueued` | BLE暗号化ペイロードをネイティブ受信箱へ保存した |
+| `pending_inbox_replay_listed/completed` | 起動時に再配送対象を列挙／JS側で処理完了した |
+| `pending_inbox_acknowledged` / `pending_inbox_js_ack` | JS処理完了後にネイティブ行を削除した |
+| `pending_inbox_enqueue_failed/replay_failed/ack_failed` | 受信箱の保存・読出し・削除に失敗した。本文の到達保証なし |
+| `delivery_ack_requested_after_save` | 会話DB保存または既存行確認後に配達ACKを要求した |
 | `message_save_started/completed/failed` | 会話ストアの保存処理開始／完了／例外。completedは保存APIの成功であり画面描画完了ではない |
 | `message_duplicate_in_memory` | メモリ上の重複判定。永続化済みの証明ではない |
 | `ack_retry_selected` | ACK待ちから再送対象になったアプリのメッセージID |
@@ -60,5 +67,9 @@ Awareのnative側IDはチャンクID。TCPへ回ったテキストは
 `onDestroy` が呼ばれる保証がないため、終了イベントがないことも生存の証拠にならない。
 現行wake処理は通知と常駐サービスの開始であり、BLE受信エンジンの再構築を保証しない。
 
-診断のSQLite書き込みは件数制限付き・同期実行であり、測定自体のI/O負荷はある。
-通知送信、通信、重複排除、ACK順序、権限要求の動作は変更しない。
+`_diagnostics.nativeBackground.pendingBleInbox` は共有時点の未処理件数。正常に復帰・保存
+できた後は0になる。送信側が「受信済み」になる前に、受信側で
+`message_save_completed` → `delivery_ack_requested_after_save` の順になっていることを確認する。
+
+診断と受信箱のSQLite書き込みは件数制限付き・同期実行であり、測定自体のI/O負荷はある。
+通知送信、TransportPolicy、暗号方式、権限要求は変更しない。

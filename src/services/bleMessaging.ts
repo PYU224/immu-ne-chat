@@ -76,14 +76,14 @@ export interface IncomingBleMessage {
 }
 
 export class BleMessagingService {
-  onConnectRequest?: (req: IncomingBleRequest) => void
-  onConnectResponse?: (fromPubkey: string, accepted: boolean) => void
+  onConnectRequest?: (req: IncomingBleRequest) => void | Promise<void>
+  onConnectResponse?: (fromPubkey: string, accepted: boolean) => void | Promise<void>
   /** 復号済みチャットメッセージ */
-  onMessage?: (msg: IncomingBleMessage) => void
+  onMessage?: (msg: IncomingBleMessage) => void | Promise<void>
   /** 暗号化ACK受信: 元メッセージmid */
-  onAck?: (fromPubkey: string, mid: string) => void
+  onAck?: (fromPubkey: string, mid: string) => void | Promise<void>
   /** 同一アカウント端末からの同期ペイロード(復号済み) */
-  onSyncMessage?: (payload: string) => void
+  onSyncMessage?: (payload: string) => void | Promise<void>
 
   private myPubkey = ''
 
@@ -94,7 +94,7 @@ export class BleMessagingService {
   /** bleServiceのmessageReceivedハンドラに登録 */
   attachToBleService() {
     bleService.onMessageReceived = (msg: MeshMessage, fromAddress: string, hopCount: number) => {
-      void this.handleIncoming(msg, fromAddress, hopCount)
+      return this.handleIncoming(msg, fromAddress, hopCount)
     }
     debugLogger.info('BLE', 'BleMessaging: attached to bleService.onMessageReceived (v3)')
   }
@@ -151,7 +151,8 @@ export class BleMessagingService {
 
     switch (payload.t) {
       case 'msg':
-        this.onMessage?.({
+        if (!this.onMessage) throw new Error('message handler unavailable')
+        await this.onMessage({
           fromPubkey: msg.srcPubkey,
           fromDeviceAddress: fromAddress,
           content: plain,
@@ -163,13 +164,16 @@ export class BleMessagingService {
 
       case 'ack': {
         // plain = JSON {mid}
+        let ack: { mid?: string }
         try {
-          const ack = JSON.parse(plain)
-          if (typeof ack.mid === 'string' && ack.mid) {
-            this.onAck?.(msg.srcPubkey, ack.mid)
-          }
+          ack = JSON.parse(plain)
         } catch {
           debugLogger.warn('BLE', 'BleMessaging: malformed ack — discarded')
+          break
+        }
+        if (typeof ack.mid === 'string' && ack.mid) {
+          if (!this.onAck) throw new Error('ack handler unavailable')
+          await this.onAck(msg.srcPubkey, ack.mid)
         }
         break
       }
@@ -178,7 +182,8 @@ export class BleMessagingService {
         // plain = JSON {dn, h, av?}
         let meta = { dn: '', h: '', av: undefined as string | undefined }
         try { meta = { ...meta, ...JSON.parse(plain) } } catch { /* メタなしでも受理 */ }
-        this.onConnectRequest?.({
+        if (!this.onConnectRequest) throw new Error('connect request handler unavailable')
+        await this.onConnectRequest({
           fromPubkey: msg.srcPubkey,
           fromDeviceAddress: fromAddress,
           displayName: meta.dn,
@@ -192,16 +197,19 @@ export class BleMessagingService {
 
       case 'ca':
         debugLogger.success('BLE', `connect_accept from ${msg.srcPubkey.slice(0, 12)}`)
-        this.onConnectResponse?.(msg.srcPubkey, true)
+        if (!this.onConnectResponse) throw new Error('connect response handler unavailable')
+        await this.onConnectResponse(msg.srcPubkey, true)
         break
 
       case 'cd':
         debugLogger.info('BLE', `connect_decline from ${msg.srcPubkey.slice(0, 12)}`)
-        this.onConnectResponse?.(msg.srcPubkey, false)
+        if (!this.onConnectResponse) throw new Error('connect response handler unavailable')
+        await this.onConnectResponse(msg.srcPubkey, false)
         break
 
       case 'sync':
-        this.onSyncMessage?.(plain)
+        if (!this.onSyncMessage) throw new Error('sync handler unavailable')
+        await this.onSyncMessage(plain)
         break
     }
   }

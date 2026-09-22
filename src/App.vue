@@ -634,10 +634,6 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   // mid がない場合は送信元pubkey+タイムスタンプで安定したIDを生成
   // ※ Math.random()を使うと再送のたびに異なるIDになり重複チェックをすり抜けるため使用しない
   const bleMessageId = msg.mid ?? `ble-${msg.fromPubkey.slice(0, 16)}-${msg.ts}`
-  // 配達ACKはisNew判定の「前」に送る: 重複受信=送信側の再送=初回ACKが
-  // 届いていない可能性が高いため、重複にも必ず再ACKする。
-  debugLogger.info('DIAG', 'delivery_ack_requested_before_save', JSON.stringify({ messageId: debugLogger.diagnosticId(bleMessageId), transport: route }))
-  sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   const isNew = await conversationsStore.addMessage(conv.id, {
     id: bleMessageId,
     senderPubkey: msg.fromPubkey,
@@ -651,6 +647,10 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
     transport: (msg.transport ?? 'ble') as any,
     createdAt: msg.ts,
   })
+  // DB保存（または既存行の確認）が完了してからACKを返す。WebView終了中の
+  // ネイティブ受信箱も、このハンドラの正常完了後にだけ削除される。
+  debugLogger.info('DIAG', 'delivery_ack_requested_after_save', JSON.stringify({ messageId: debugLogger.diagnosticId(bleMessageId), transport: route, isNew }))
+  sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   // 重複メッセージ（既存）の場合は通知しない
   if (!isNew) return
   // アクティブチャット時: 既読にして通知しない
@@ -832,8 +832,8 @@ async function initializeWithAccount(acc: any) {
     // BLEチャット受信(復号済み)
     bleMessaging.onMessage = handleBleMessage
     // BLE暗号化ACK受信 (v3: ネイティブMSG_ACK廃止に伴う置き換え)
-    bleMessaging.onAck = (_fromPubkey: string, mid: string) => {
-      void conversationsStore.handleAck(mid)
+    bleMessaging.onAck = async (_fromPubkey: string, mid: string) => {
+      await conversationsStore.handleAck(mid)
     }
     // BLEピア発見時フック（保留キュー + プロフィール同期）
     bleService.onPeerFound = (peer: NearbyBLEPeer) => { handleBlePeerFound(peer) }
@@ -849,6 +849,9 @@ async function initializeWithAccount(acc: any) {
       const applied = await conversationsStore.applySyncPayload(payload)
       if (applied) debugLogger.info('APP', 'Social sync received and applied')
     }
+    // すべての復号・保存ハンドラを接続した後で、スワイプ終了中にネイティブ側へ
+    // 退避された暗号化ペイロードを再配送する。
+    await bleService.replayPendingMessages()
 
     // WiFi Aware診断ログ（WifiAwarePluginからのdiagnosticLogイベント）
     try {
