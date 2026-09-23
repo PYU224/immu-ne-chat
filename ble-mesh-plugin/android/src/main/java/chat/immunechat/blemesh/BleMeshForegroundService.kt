@@ -45,7 +45,19 @@ class BleMeshForegroundService : Service() {
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, buildNotification())
-        BackgroundDiagnostics.record(this, "foreground_started", detail = "bleEngineActive=${BleMeshService.isActive}")
+        val restored = try {
+            BleMeshService.restoreAndStart(applicationContext)
+        } catch (e: Exception) {
+            BackgroundDiagnostics.record(
+                this, "ble_runtime_restore_failed", "ble",
+                detail = "errorType=${e.javaClass.simpleName}"
+            )
+            false
+        }
+        BackgroundDiagnostics.record(
+            this, "foreground_started",
+            detail = "bleEngineActive=${BleMeshService.isActive} restored=$restored"
+        )
         return START_STICKY
     }
 
