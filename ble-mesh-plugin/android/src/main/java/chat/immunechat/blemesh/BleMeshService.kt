@@ -24,6 +24,12 @@ private const val TAG = "BleMeshService"
 private const val BLE_DISCOVERY_PROTOCOL_VERSION = 4
 private const val BLE_IDENTITY_PREFS = "immunechat_ble_identity"
 private const val BLE_DEVICE_ID_KEY = "device_id"
+private const val BLE_RUNTIME_PUBKEY_KEY = "runtime_pubkey"
+private const val BLE_RUNTIME_HANDLE_KEY = "runtime_handle"
+private const val BLE_RUNTIME_DISPLAY_NAME_KEY = "runtime_display_name"
+private const val BLE_RUNTIME_ANNOUNCE_INTERVAL_KEY = "runtime_announce_interval"
+private const val BLE_RUNTIME_MAX_HOPS_KEY = "runtime_max_hops"
+private const val BLE_RUNTIME_ENABLED_KEY = "runtime_enabled"
 
 /**
  * メッセージ通知チャンネルID。JS側(App.vue)がLocalNotifications.createChannel({id:'messages',...})
@@ -50,6 +56,7 @@ class BleMeshService(private val context: Context) {
     companion object {
         private val ownerLock = Any()
         @Volatile private var activeOwner: BleMeshService? = null
+        @Volatile private var sharedInstance: BleMeshService? = null
         // プロセスが生きていて既にBLEメッシュが動いている間は、BleWakeReceiverが
         // 同じスキャン結果を重複して受け取ってもアプリを前面に起こさないようにする
         // ためのフラグ。プロセスが完全終了すればこの値は自動的にfalseへ戻る
@@ -58,6 +65,49 @@ class BleMeshService(private val context: Context) {
         @Volatile
         var isActive: Boolean = false
             private set
+
+        /**
+         * PluginとForegroundServiceが同じBLEエンジンを共有する。
+         * WebView再生成時に別インスタンスを作ると、バックグラウンドで復元した
+         * GATT server/advertiserを停止してしまうため、プロセス内の所有者を返す。
+         */
+        fun getOrCreate(context: Context): BleMeshService = synchronized(ownerLock) {
+            activeOwner ?: sharedInstance ?: BleMeshService(context.applicationContext).also {
+                sharedInstance = it
+            }
+        }
+
+        /**
+         * プロセス終了後にForegroundServiceだけが再生成された場合の復元入口。
+         * 秘密鍵は保存せず、BLEアナウンスに元々載せている公開情報だけを使う。
+         */
+        fun restoreAndStart(context: Context): Boolean {
+            val appContext = context.applicationContext
+            val prefs = appContext.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(BLE_RUNTIME_ENABLED_KEY, false)) {
+                BackgroundDiagnostics.record(appContext, "ble_runtime_restore_skipped", "ble", detail = "enabled=false")
+                return false
+            }
+            val pubkey = prefs.getString(BLE_RUNTIME_PUBKEY_KEY, "").orEmpty()
+            if (!pubkey.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+                BackgroundDiagnostics.record(appContext, "ble_runtime_restore_skipped", "ble", detail = "identity=missing")
+                return false
+            }
+            val engine = getOrCreate(appContext)
+            engine.initialize(
+                pubkey,
+                prefs.getString(BLE_RUNTIME_HANDLE_KEY, "").orEmpty(),
+                prefs.getString(BLE_RUNTIME_DISPLAY_NAME_KEY, "").orEmpty(),
+                prefs.getLong(BLE_RUNTIME_ANNOUNCE_INTERVAL_KEY, 30_000L),
+                prefs.getInt(BLE_RUNTIME_MAX_HOPS_KEY, 3),
+            )
+            val restored = engine.start(persistEnabled = false)
+            BackgroundDiagnostics.record(
+                appContext, "ble_runtime_restored", "ble",
+                detail = "started=$restored engine=${engine.engineId}"
+            )
+            return restored
+        }
     }
 
     /**
@@ -350,6 +400,13 @@ class BleMeshService(private val context: Context) {
         this.myDisplayName = displayName
         this.announceIntervalMs = announceInterval
         this.maxHops = maxHops.coerceIn(1, 3)
+        context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putString(BLE_RUNTIME_PUBKEY_KEY, pubkey)
+            .putString(BLE_RUNTIME_HANDLE_KEY, handle)
+            .putString(BLE_RUNTIME_DISPLAY_NAME_KEY, displayName)
+            .putLong(BLE_RUNTIME_ANNOUNCE_INTERVAL_KEY, announceInterval)
+            .putInt(BLE_RUNTIME_MAX_HOPS_KEY, this.maxHops)
+            .apply()
         wifiDirectManager.myPubkey = pubkey  // Bug 4 fix: required for TCP handshake
         // WiFi Direct は Android 13 以下で BLE ラジオと干渉するため一時無効化
         // discoverServices() が BLE スキャンを破壊する (Bug 20)
@@ -359,9 +416,17 @@ class BleMeshService(private val context: Context) {
     }
 
     @Synchronized
-    fun start(): Boolean {
+    fun start(): Boolean = start(persistEnabled = true)
+
+    @Synchronized
+    private fun start(persistEnabled: Boolean): Boolean {
         BackgroundDiagnostics.record(context, "ble_start_requested", "ble", detail = "engine=$engineId enabled=${bluetoothAdapter.isEnabled}")
         if (!bluetoothAdapter.isEnabled) return false
+        if (persistEnabled) {
+            context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(BLE_RUNTIME_ENABLED_KEY, true)
+                .apply()
+        }
         val displacedOwner = synchronized(ownerLock) {
             if (activeOwner === this && started) {
                 Log.d(TAG, "start() ignored: BLE mesh already active (engine=$engineId)")
@@ -402,7 +467,12 @@ class BleMeshService(private val context: Context) {
         }
     }
 
-    fun stop() = stopInternal("explicit_stop")
+    fun stop() {
+        context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(BLE_RUNTIME_ENABLED_KEY, false)
+            .apply()
+        stopInternal("explicit_stop")
+    }
 
     @Synchronized
     private fun stopInternal(reason: String) {
