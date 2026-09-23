@@ -39,7 +39,7 @@ class BleMeshPlugin : Plugin() {
 
     override fun load() {
         BackgroundDiagnostics.record(context, "plugin_load", detail = BackgroundDiagnostics.environment(context).toString())
-        service = BleMeshService(context)
+        service = BleMeshService.getOrCreate(context)
 
         // イベントをCapacitor経由でJSに通知
         service.onPeerFound = { peer ->
