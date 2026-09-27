@@ -57,3 +57,9 @@ java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 \
   "$repo_root/android/app/src/main/java/chat/immunechat/app/AttachmentTerminals.kt" \
   "$script_dir/AttachmentTerminalsTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.AttachmentTerminalsTestKt
+
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleScanOwnership.kt" \
+  "$script_dir/BleScanOwnershipTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleScanOwnershipTestKt

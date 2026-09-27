@@ -1,3 +1,17 @@
+# ImmuneChat 0.1.0-alpha.2 — Unreleased
+
+Android `versionCode 3`。BLEの通常スキャンと復帰用スキャンの重複を抑止し、
+検出結果0件の切り分けに必要なネイティブ診断を追加しました。
+電池消費の改善、長時間待受・プロセス終了後の復帰は実機での確認待ちです。
+
+検証手順: [BLE待受・重複登録の回帰試験](docs/BLE_SCAN_OWNERSHIP_TEST_JA.md)
+
+Update both devices to alpha.2 before comparing results. This release prevents overlapping
+normal/wake scan registrations and adds native discovery diagnostics. Physical-device
+reliability and battery improvements remain unverified; the batching interval is unchanged.
+
+---
+
 # ImmuneChat 0.1.0-alpha.1 Release Notes
 
 ## 日本語
@@ -88,3 +102,4 @@ Manual runs publish a dry-run artifact only. A matching `v<versionName>` tag cre
 Delivery, persistence, and reconnection are not guaranteed. Long text, BLE chunking, attachments, Wi-Fi Aware, Nostr, dense environments, congestion, and battery use require more testing. The app has not received an independent security audit and must not be used for emergency, life-safety, disaster-response, or otherwise essential communication.
 
 See [ROADMAP.md](ROADMAP.md) and [GitHub Issues](https://github.com/PYU224/immu-ne-chat/issues) for current work.
+

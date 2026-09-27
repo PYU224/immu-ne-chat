@@ -77,10 +77,11 @@ class BleMeshService(private val context: Context) {
             }
         }
 
-        /**
-         * プロセス終了後にForegroundServiceだけが再生成された場合の復元入口。
-         * 秘密鍵は保存せず、BLEアナウンスに元々載せている公開情報だけを使う。
-         */
+        fun isRuntimeEnabled(context: Context): Boolean =
+            context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(BLE_RUNTIME_ENABLED_KEY, false)
+
+        /** Restore the native engine after foreground-service process recreation. */
         fun restoreAndStart(context: Context): Boolean {
             val appContext = context.applicationContext
             val prefs = appContext.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE)
@@ -298,6 +299,13 @@ class BleMeshService(private val context: Context) {
     @Volatile private var scanActive = false
     @Volatile private var scanPhase = ScanPhase.STOPPED
     private var lastScanResultAt: Long = 0L
+    private var lastActualResultElapsed: Long = 0L
+    private var scanStartedElapsed: Long = 0L
+    private var lastNativeScanSnapshotElapsed: Long = 0L
+    private var batchCallbackCount = 0
+    private var emptyBatchCount = 0
+    private var scanReportDelayMs = 0L
+    private var advertisingState = "stopped"
     private var totalScanResultsSeen: Int = 0
     private var scanWindowId: Int = 0
     private var scanWindowStartedAt: Long = 0L
@@ -429,6 +437,7 @@ class BleMeshService(private val context: Context) {
         }
         val displacedOwner = synchronized(ownerLock) {
             if (activeOwner === this && started) {
+                BleWakeReceiver.unregisterBackgroundScan(context)
                 Log.d(TAG, "start() ignored: BLE mesh already active (engine=$engineId)")
                 onBleDebug?.invoke("startSkipped", "already_active engine=$engineId")
                 return true
@@ -450,6 +459,10 @@ class BleMeshService(private val context: Context) {
         return try {
             lastScanResultAt = System.currentTimeMillis()
             totalScanResultsSeen = 0
+            lastActualResultElapsed = 0L
+            batchCallbackCount = 0
+            emptyBatchCount = 0
+            lastNativeScanSnapshotElapsed = 0L
             traceSection("IC_BLE_START") {
                 startGattServer()
                 startAdvertising()
@@ -502,6 +515,7 @@ class BleMeshService(private val context: Context) {
         stopScanning("service_stop")
         BleWakeReceiver.unregisterBackgroundScan(context)
         try { bleAdvertiser.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
+        advertisingState = "stopped"
         connectedClients.values.forEach {
             try { it.disconnect() } catch (_: Exception) {}
             try { it.close() } catch (_: Exception) {}
@@ -1361,6 +1375,8 @@ class BleMeshService(private val context: Context) {
     private var advertiseRetryScheduled = false
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+            advertisingState = "started"
+            BackgroundDiagnostics.record(context, "ble_advertising", "ble", detail = "state=started engine=$engineId")
             Log.d(TAG, "Advertising started")
             onBleDebug?.invoke("advertiseOk", "")
         }
@@ -1370,6 +1386,8 @@ class BleMeshService(private val context: Context) {
                 3 -> "ALREADY_STARTED"; 4 -> "INTERNAL_ERROR"; 5 -> "FEATURE_UNSUPPORTED"
                 else -> "code=$errorCode"
             }
+            advertisingState = "failed:$reason"
+            BackgroundDiagnostics.record(context, "ble_advertising", "ble", detail = "state=$advertisingState engine=$engineId")
             Log.e(TAG, "Advertising failed: $reason")
             // ★ 2026-07-19: 実機で「相手のスキャンに自分の広告が一切映らない」
             // (Pixel側total=0)事象を確認。従来この失敗はLogcatにしか出ず
@@ -1393,6 +1411,7 @@ class BleMeshService(private val context: Context) {
     }
 
     private fun startAdvertising() {
+        advertisingState = "starting"
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
@@ -1421,11 +1440,14 @@ class BleMeshService(private val context: Context) {
         }
 
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            batchCallbackCount++
+            if (results.isEmpty()) emptyBatchCount++
             results.forEach(::handleScanResult)
         }
 
         override fun onScanFailed(errorCode: Int) {
             val reason = scanErrorReason(errorCode)
+            BackgroundDiagnostics.record(context, "ble_scan_failed", "ble", detail = "engine=$engineId code=$errorCode window=$scanWindowId")
             Log.e(TAG, "Scan failed: $errorCode ($reason)")
             onScanFailedCallback?.invoke(errorCode, reason)
             when (errorCode) {
@@ -1454,6 +1476,7 @@ class BleMeshService(private val context: Context) {
 
     private fun handleScanResult(result: ScanResult) {
         lastScanResultAt = System.currentTimeMillis()
+        lastActualResultElapsed = android.os.SystemClock.elapsedRealtime()
         totalScanResultsSeen++
         if (totalScanResultsSeen % 25 == 0) {
             traceCounter("IC_BLE_SCAN_RESULTS", totalScanResultsSeen)
@@ -1530,15 +1553,7 @@ class BleMeshService(private val context: Context) {
             .setReportDelay(reportDelay)
             .build()
 
-        // ★ 修正: 以前はここでPendingIntentベースのバックグラウンドスキャンも
-        // 同時に登録していたが、同じフィルタでScanCallbackベースと並行させると
-        // 端末によっては干渉し、通常のpeerFound自体が丸ごと止まってしまう
-        // (BLEでピアが一切見つからなくなる)不具合につながっている可能性が高い。
-        // PendingIntentベースのスキャンは「タスクスワイプで完全終了した時」の
-        // 保険としてのみ意味があるので、BleMeshForegroundService.onTaskRemoved()
-        // からだけ登録するようにし、通常起動時はここで確実に停止しておく
-        // (前回セッションでの登録が残っていた場合の掃除も兼ねる)。
-        BleWakeReceiver.unregisterBackgroundScan(context)
+        // Wake registration and normal scan start share one lock below.
 
         if (scanActive) stopScanning("mode_transition")
         scanModeTransitionRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1546,12 +1561,17 @@ class BleMeshService(private val context: Context) {
 
         lastScanStartAttemptAt = System.currentTimeMillis()
         scanWindowStartedAt = lastScanStartAttemptAt
+        scanStartedElapsed = android.os.SystemClock.elapsedRealtime()
+        scanReportDelayMs = reportDelay
         scanWindowStartResultCount = totalScanResultsSeen
         scanWindowId++
         scanPhase = phase
         try {
             traceSection("IC_BLE_START_SCAN") {
-                bleScanner.startScan(filters, settings, scanCallback)
+                BleScanOwnership.startNormal(
+                    { BleWakeReceiver.unregisterBackgroundScan(context, strict = true) },
+                    { bleScanner.startScan(filters, settings, scanCallback) }
+                )
             }
             scanActive = true
             traceCounter("IC_BLE_SCAN_ACTIVE", 1)
@@ -1570,6 +1590,8 @@ class BleMeshService(private val context: Context) {
             )
             throw e
         }
+        BackgroundDiagnostics.record(context, "ble_scan_started", "ble",
+            detail = "engine=$engineId window=$scanWindowId phase=$phase reason=$reason reportDelayMs=$reportDelay")
         Log.d(TAG, "Scanning started (phase=$phase reason=$reason)")
 
         if (phase == ScanPhase.DISCOVERY_BURST) {
@@ -1602,6 +1624,8 @@ class BleMeshService(private val context: Context) {
             "id=$scanWindowId phase=${scanPhase.name} reason=$reason " +
                 "duration=${duration}ms results=$windowResults"
         )
+        BackgroundDiagnostics.record(context, "ble_scan_stopped", "ble",
+            detail = "engine=$engineId window=$scanWindowId reason=$reason results=$windowResults")
         scanActive = false
         scanPhase = ScanPhase.STOPPED
         traceCounter("IC_BLE_SCAN_ACTIVE", 0)
@@ -1661,6 +1685,7 @@ class BleMeshService(private val context: Context) {
     private fun scheduleScanHeartbeat() {
         val runnable = object : Runnable {
             override fun run() {
+                if (!ownsBleEngine()) return
                 val heartbeatNow = System.currentTimeMillis()
                 for ((addr, cooldownDeadline) in retryCooldownUntil) {
                     if (cooldownDeadline <= heartbeatNow) {
@@ -1689,6 +1714,18 @@ class BleMeshService(private val context: Context) {
                 onScanHeartbeat?.invoke(elapsed, totalScanResultsSeen)
                 onBleDebug?.invoke("connectionState", stateDetail)
                 emitConnectionMetrics("heartbeat")
+                // Persist independently of WebView. A missing result is not proof of failure.
+                val elapsedNow = android.os.SystemClock.elapsedRealtime()
+                if (lastNativeScanSnapshotElapsed == 0L ||
+                    elapsedNow - lastNativeScanSnapshotElapsed >= 300_000L) {
+                    lastNativeScanSnapshotElapsed = elapsedNow
+                    val resultAge = if (lastActualResultElapsed == 0L) -1L else elapsedNow - lastActualResultElapsed
+                    BackgroundDiagnostics.record(context, "ble_scan_snapshot", "ble", detail =
+                        "engine=$engineId $stateDetail advertising=$advertisingState " +
+                        "windowAgeMs=${elapsedNow - scanStartedElapsed} lastActualResultAgeMs=$resultAge " +
+                        "batchCallbacks=$batchCallbackCount emptyBatches=$emptyBatchCount " +
+                        "reportDelayMs=$scanReportDelayMs")
+                }
 
                 // フィルタ付きでは「結果0件=相手不在(正常)」。従来の3分ごとの
                 // stop/startは開始頻度制限と余計な無線起動を招くため廃止し、
@@ -2108,3 +2145,4 @@ class BleMeshService(private val context: Context) {
     }
 
 }
+

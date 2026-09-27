@@ -67,4 +67,11 @@ $terminalTest = Join-Path $here 'AttachmentTerminalsTest.kt'
 & $kotlinc -nowarn -d $testOut $terminalSource $terminalTest
 if ($LASTEXITCODE -ne 0) { exit 1 }
 & java -cp $classpath 'chat.immunechat.app.AttachmentTerminalsTestKt'
-exit $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $src 'BleScanOwnership.kt') `
+    (Join-Path $here 'BleScanOwnershipTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp "$testOut;$stdlib" chat.immunechat.blemesh.BleScanOwnershipTestKt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

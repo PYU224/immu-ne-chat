@@ -18,31 +18,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import android.util.Log
 
-/**
- * PendingIntentベースのBLEバックグラウンドスキャン専用レシーバー。
- *
- * 通常のScanCallbackベースのスキャン(BleMeshService.startScanning)はアプリの
- * プロセスが生きている間しか動かない。タスクからスワイプで完全終了させると
- * プロセスごと消えるため、それだけでは「近くにピアが現れても気づけない」。
- *
- * このレシーバーはOSのBluetoothスタックに直接登録されるため、アプリの
- * プロセスが終了していても、対象のservice UUIDを広告するピアが検出された
- * 時点でAndroidがこのレシーバーだけを一時的に起動して呼び出してくれる
- * (これは公開APIであり、特別な権限や契約は不要)。
- *
- * ★ 重要: この登録(registerBackgroundScan)は必ずBleMeshForegroundService.
- * onTaskRemoved()からだけ呼ぶこと。通常のBleMeshService.startScanning()と
- * 同時に(同じフィルタで)動かすと、端末によってはBLEスキャン自体が丸ごと
- * 干渉して機能しなくなる不具合が実際に確認されている。あくまで「タスクが
- * スワイプされ、通常のスキャンが今後止まる可能性が高いタイミング」でだけ
- * 保険として登録する。
- *
- * 注意: Android 10+はバックグラウンドコンテキストからのActivity起動を
- * 原則ブロックするため(このレシーバーもその「バックグラウンド」に該当する)、
- * ここから直接アプリ画面を強制的に前面に出すことはしない。信頼性が高く
- * 許可されているのは「フォアグラウンドサービスの起動」と「通知の表示」なので、
- * フォアグラウンドサービスをすぐ起動しつつ、ユーザーにタップで開いてもらう
- * ための通知を出す形にとどめている。
+/** Process-independent discovery fallback. Never register alongside a running engine.
+ * Task removal does not imply process death; the foreground service may keep BLE alive.
  */
 class BleWakeReceiver : BroadcastReceiver() {
     companion object {
@@ -58,21 +35,32 @@ class BleWakeReceiver : BroadcastReceiver() {
             )
         }
 
-        /** タスクスワイプ時(onTaskRemoved)からだけ呼ぶこと。通常起動時には呼ばない。 */
+        /** Fallback only when local BLE is enabled and no normal engine owns it. */
         @SuppressLint("MissingPermission")
         fun registerBackgroundScan(context: Context) {
             try {
-                val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-                val scanner: BluetoothLeScanner = adapter?.bluetoothLeScanner ?: run {
-                    Log.w(TAG, "registerBackgroundScan: no BluetoothLeScanner available")
-                    return
-                }
-                val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(BleUuids.SERVICE)).build()
-                // 常時は動かさない前提なので消費電力優先の設定でよい
-                val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
-                val result = scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
-                BackgroundDiagnostics.record(context, "wake_scan_registration", "ble", detail = "result=$result")
-                Log.d(TAG, "Background scan registered (task removed)")
+                BleScanOwnership.registerWake(
+                    allowed = { BleMeshService.isRuntimeEnabled(context) && !BleMeshService.isActive },
+                    clearWake = {
+                        unregisterBackgroundScan(context)
+                        BackgroundDiagnostics.record(context, "wake_scan_skipped", "ble", detail = "normalActive=${BleMeshService.isActive} enabled=${BleMeshService.isRuntimeEnabled(context)}")
+                    },
+                    register = {
+                        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                        val scanner: BluetoothLeScanner = adapter?.bluetoothLeScanner ?: run {
+                            Log.w(TAG, "registerBackgroundScan: no BluetoothLeScanner available")
+                            throw IllegalStateException("Bluetooth scanner unavailable")
+                        }
+                        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(BleUuids.SERVICE)).build()
+                        // 常時は動かさない前提なので消費電力優先の設定でよい
+                        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
+                        val result = scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
+                        BackgroundDiagnostics.record(context, "wake_scan_registration", "ble", detail = "result=$result")
+                        if (result != 0) {
+                            BackgroundDiagnostics.record(context, "wake_scan_registration_failed", "ble", detail = "code=$result")
+                        }
+                    }
+                )
             } catch (e: Exception) {
                 BackgroundDiagnostics.record(context, "wake_scan_registration_failed", "ble", detail = e.javaClass.simpleName)
                 Log.w(TAG, "registerBackgroundScan failed: ${e.message}")
@@ -81,19 +69,28 @@ class BleWakeReceiver : BroadcastReceiver() {
 
         /** アプリが通常起動した際、前回セッションの登録が残っていれば掃除する。 */
         @SuppressLint("MissingPermission")
-        fun unregisterBackgroundScan(context: Context) {
+        fun unregisterBackgroundScan(context: Context, strict: Boolean = false) {
             try {
                 val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
                 val scanner = adapter?.bluetoothLeScanner ?: return
-                scanner.stopScan(pendingIntentFor(context))
+                synchronized(BleScanOwnership) {
+                    scanner.stopScan(pendingIntentFor(context))
+                }
             } catch (e: Exception) {
-                Log.d(TAG, "unregisterBackgroundScan: nothing to clean up (${e.message})")
+                BackgroundDiagnostics.record(context, "wake_scan_cleanup_failed", "ble", detail = e.javaClass.simpleName)
+                if (strict) throw e
+                Log.w(TAG, "unregisterBackgroundScan failed: ${e.javaClass.simpleName}")
             }
         }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         try {
+            if (BleMeshService.isActive || !BleMeshService.isRuntimeEnabled(context)) {
+                unregisterBackgroundScan(context)
+                BackgroundDiagnostics.record(context, "wake_scan_discarded", "ble", detail = "normalActive=${BleMeshService.isActive} enabled=${BleMeshService.isRuntimeEnabled(context)}")
+                return
+            }
             BackgroundDiagnostics.record(context, "wake_receiver", "ble", detail = BackgroundDiagnostics.environment(context).toString())
             val errorCode = intent.getIntExtra(BluetoothLeScanner.EXTRA_ERROR_CODE, -1)
             if (errorCode != -1) {
@@ -113,7 +110,8 @@ class BleWakeReceiver : BroadcastReceiver() {
             // 同じ結果を既に処理しているはずなので、ここで何もする必要はない。
             // (プロセスが完全終了していればisActiveはfalseに戻っている)
             if (BleMeshService.isActive) {
-                Log.d(TAG, "BleMeshService already active in this process, ignoring wake (no-op)")
+                unregisterBackgroundScan(context)
+                Log.d(TAG, "BleMeshService active; removed redundant wake scan")
                 return
             }
 
@@ -175,3 +173,4 @@ class BleWakeReceiver : BroadcastReceiver() {
         }
     }
 }
+

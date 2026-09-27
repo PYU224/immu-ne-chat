@@ -77,6 +77,9 @@ object BackgroundDiagnostics {
         val result = JSONObject().put("processSession", processSession)
             .put("pid", android.os.Process.myPid()).put("bleEngineActive", BleMeshService.isActive)
         try {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            result.put("versionName", info.versionName)
+                .put("versionCode", if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong())
             val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
             val state = ActivityManager.RunningAppProcessInfo()
             ActivityManager.getMyMemoryState(state)
@@ -131,3 +134,4 @@ object BackgroundDiagnostics {
         writeFailures = 0
     }
 }
+

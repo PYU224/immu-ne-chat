@@ -71,10 +71,8 @@ class BleMeshForegroundService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         BackgroundDiagnostics.record(this, "task_removed", detail = BackgroundDiagnostics.environment(this).toString())
         super.onTaskRemoved(rootIntent)
-        // タスクがスワイプされ、プロセスが今後死ぬ可能性が高いタイミング。
-        // ここでだけPendingIntentベースの保険スキャンを登録する
-        // (通常運転中のScanCallbackベースのスキャンと同時に動かすと干渉する
-        // 不具合が確認されているため、常時ではなくこのタイミング限定にしている)。
+        // A swipe need not stop this service or the normal scanner. The receiver
+        // registers a fallback only when BLE is enabled and the engine is inactive.
         BleWakeReceiver.registerBackgroundScan(applicationContext)
     }
 
@@ -125,3 +123,4 @@ class BleMeshForegroundService : Service() {
         }
     }
 }
+
