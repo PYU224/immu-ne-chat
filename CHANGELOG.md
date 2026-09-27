@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.0-alpha.2] - Unreleased
+
+- 通常BLE処理が稼働中のタスクスワイプで、復帰用スキャンを重複登録しないよう修正。
+- 通常スキャン開始と復帰用登録を直列化し、残留登録・ローカル通信無効時の復帰通知を解除。
+- WebView停止中も取得できるBLEスキャン開始・停止・広告状態と5分間隔の待受診断を追加。
+- Android versionCodeを3へ更新。診断情報にインストール済みアプリの版数を追加。
+- 検出0件の完全解消と実機の消費電力改善は未検証。5秒の結果回収間隔は変更していません。
+
+
 このプロジェクトの利用者向け変更履歴です。開発上の判断と未解決事項は [HANDOFF.md](HANDOFF.md)、配布時の説明は [RELEASE_NOTES.md](RELEASE_NOTES.md) を参照してください。
 
 This file records user-facing changes. See [HANDOFF.md](HANDOFF.md) for engineering decisions and [RELEASE_NOTES.md](RELEASE_NOTES.md) for distribution notes.
@@ -66,3 +75,4 @@ This file records user-facing changes. See [HANDOFF.md](HANDOFF.md) for engineer
 - 無線上の発見後、画面のピア一覧へ反映されるまで数秒かかる場合があります。
 - Debug APKは正式なリリース署名版ではありません。
 - 緊急通報、救命、防災、業務上必須の連絡には使用しないでください。
+
