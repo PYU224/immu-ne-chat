@@ -1,3 +1,23 @@
+# ImmuneChat 0.1.0-alpha.3 — Unreleased
+
+Android versionCode 4。文章はNAN優先、BLEへ切り替える場合は暗号化本文4KiBまで。
+画像・ファイル本体は専用NAN転送のみとし、旧インライン添付の自動再送を停止します。
+スワイプ時は通常スキャンからPendingIntentスキャンへ排他的に切り替えます。
+
+実機検証手順: [alpha.3のローカル通信試験](docs/LOCAL_DELIVERY_ALPHA3_JA.md)
+
+プロセス終了後の復旧はOSの制約も受けます。強制停止中は対象外です。
+復号と受領ACKはまだJS依存であり、画面を再表示するまで完了しない場合があります。
+NANのBLE経由オンデマンド起動・転送打診は今後の実装です。
+
+Text prefers NAN and falls back to BLE within a 4 KiB encrypted-content budget.
+Attachment bodies use the dedicated NAN transfer only. Swipe-away discovery hands off
+exclusively to a PendingIntent scan. Device recovery and battery impact need testing;
+message decryption/delivery ACKs still depend on the WebView. BLE-triggered NAN startup
+and transfer negotiation remain future work.
+
+---
+
 # ImmuneChat 0.1.0-alpha.2 — Unreleased
 
 Android `versionCode 3`。BLEの通常スキャンと復帰用スキャンの重複を抑止し、

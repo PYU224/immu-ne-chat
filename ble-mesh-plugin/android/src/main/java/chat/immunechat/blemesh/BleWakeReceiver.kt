@@ -18,8 +18,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import android.util.Log
 
-/** Process-independent discovery fallback. Never register alongside a running engine.
- * Task removal does not imply process death; the foreground service may keep BLE alive.
+/** Process-independent discovery scanner. Never register alongside a callback scanner.
+ * A live engine can keep GATT connections while discovery uses this PendingIntent.
  */
 class BleWakeReceiver : BroadcastReceiver() {
     companion object {
@@ -35,12 +35,12 @@ class BleWakeReceiver : BroadcastReceiver() {
             )
         }
 
-        /** Fallback only when local BLE is enabled and no normal engine owns it. */
+        /** Allowed only after the callback scanner stops, or when no engine exists. */
         @SuppressLint("MissingPermission")
-        fun registerBackgroundScan(context: Context) {
+        fun registerBackgroundScan(context: Context): Boolean {
             try {
-                BleScanOwnership.registerWake(
-                    allowed = { BleMeshService.isRuntimeEnabled(context) && !BleMeshService.isActive },
+                return BleScanOwnership.registerWake(
+                    allowed = { BleMeshService.isRuntimeEnabled(context) && (!BleMeshService.isActive || BleMeshService.usesWakeScan()) },
                     clearWake = {
                         unregisterBackgroundScan(context)
                         BackgroundDiagnostics.record(context, "wake_scan_skipped", "ble", detail = "normalActive=${BleMeshService.isActive} enabled=${BleMeshService.isRuntimeEnabled(context)}")
@@ -57,13 +57,14 @@ class BleWakeReceiver : BroadcastReceiver() {
                         val result = scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
                         BackgroundDiagnostics.record(context, "wake_scan_registration", "ble", detail = "result=$result")
                         if (result != 0) {
-                            BackgroundDiagnostics.record(context, "wake_scan_registration_failed", "ble", detail = "code=$result")
+                            throw IllegalStateException("scan_registration_code=$result")
                         }
                     }
                 )
             } catch (e: Exception) {
                 BackgroundDiagnostics.record(context, "wake_scan_registration_failed", "ble", detail = e.javaClass.simpleName)
                 Log.w(TAG, "registerBackgroundScan failed: ${e.message}")
+                return false
             }
         }
 
@@ -86,7 +87,7 @@ class BleWakeReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         try {
-            if (BleMeshService.isActive || !BleMeshService.isRuntimeEnabled(context)) {
+            if (!BleMeshService.isRuntimeEnabled(context) || (BleMeshService.isActive && !BleMeshService.usesWakeScan())) {
                 unregisterBackgroundScan(context)
                 BackgroundDiagnostics.record(context, "wake_scan_discarded", "ble", detail = "normalActive=${BleMeshService.isActive} enabled=${BleMeshService.isRuntimeEnabled(context)}")
                 return
@@ -96,6 +97,7 @@ class BleWakeReceiver : BroadcastReceiver() {
             if (errorCode != -1) {
                 BackgroundDiagnostics.record(context, "wake_scan_error", "ble", detail = "code=$errorCode")
                 Log.w(TAG, "Background BLE scan error: $errorCode")
+                BleMeshService.resumeForegroundDiscovery()
                 return
             }
             val results: List<ScanResult>? =
@@ -110,8 +112,7 @@ class BleWakeReceiver : BroadcastReceiver() {
             // 同じ結果を既に処理しているはずなので、ここで何もする必要はない。
             // (プロセスが完全終了していればisActiveはfalseに戻っている)
             if (BleMeshService.isActive) {
-                unregisterBackgroundScan(context)
-                Log.d(TAG, "BleMeshService active; removed redundant wake scan")
+                BleMeshService.acceptWakeResults(results)
                 return
             }
 

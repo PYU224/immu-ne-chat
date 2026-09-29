@@ -25,6 +25,19 @@ fun main() {
     runCatching { BleScanOwnership.startNormal({ error("cleanup failed") }) { started = true } }
     check(!started) // don't add a normal scanner when cleanup failed
 
+    // An active native engine hands discovery over without overlapping scanners.
+    var callbackScanning = true
+    wake = false
+    BleScanOwnership.startWake({ callbackScanning = false }) {
+        check(!callbackScanning)
+        wake = true
+    }
+    check(wake && !callbackScanning)
+    BleScanOwnership.startNormal(clear) { callbackScanning = true }
+    check(callbackScanning && !wake)
+    runCatching { BleScanOwnership.startWake({ error("stop failed") }) { wake = true } }
+    check(!wake && callbackScanning)
+
     // A fallback registration already in flight must finish before normal startup clears it.
     val entered = CountDownLatch(1)
     val release = CountDownLatch(1)

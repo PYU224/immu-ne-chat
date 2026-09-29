@@ -151,6 +151,7 @@ class BleMeshPlugin : Plugin() {
 
     override fun handleOnResume() {
         super.handleOnResume()
+        BleMeshService.resumeForegroundDiscovery()
         BackgroundDiagnostics.record(context, "activity_resume", detail = BackgroundDiagnostics.environment(context).toString())
     }
 
