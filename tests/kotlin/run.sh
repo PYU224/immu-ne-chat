@@ -63,3 +63,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.app.AttachmentTerminalsTestKt
   "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleScanOwnership.kt" \
   "$script_dir/BleScanOwnershipTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleScanOwnershipTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/LocalCipher.kt" \
+  "$script_dir/LocalCipherTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.LocalCipherTestKt

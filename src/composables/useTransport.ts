@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core'
+import { sendNativeText } from '@/services/nativeLocal'
 /**
  * useTransport.ts — 統一トランスポート層
  *
@@ -389,6 +391,18 @@ export async function transportSend(
     peerPubkey: dstPubkey, messageId: mid, outcome: 'success',
     reason: JSON.stringify(transportPolicy.snapshot().enabled),
   })
+
+  if (Capacitor.getPlatform() === 'android') {
+    if (opts.preferNostr && allowNostr) {
+      if (await _sendViaNostr(dstPubkey, content, mid)) return 'nostr'
+      if (opts.nostrOnlyOnPreferredFailure) return null
+    }
+    if (transportPolicy.isAllowed('ble') || transportPolicy.isAllowed('aware')) {
+      try { return (await sendNativeText(dstPubkey,content,mid)).route }
+      catch (e) { debugLogger.warn('TRANSPORT','Native local send pending',String(e)) }
+    }
+    return allowNostr && await _sendViaNostr(dstPubkey,content,mid) ? 'nostr' : null
+  }
 
   // ── 暗号化(1回だけ・fail-closed) ──
   let sealed: string

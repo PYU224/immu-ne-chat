@@ -1813,6 +1813,7 @@ class BleMeshService(private val context: Context) {
     // ============================================================
 
     private fun handleIncomingMessage(msg: MeshMessage, fromAddress: String) {
+        if (msg.type == MeshMessageType.MESSAGE && NativeDelivery.receive?.invoke(msg, fromAddress) == true) return
         val isNew = dedup.isNew(msg.msgId)
         if (msg.type == MeshMessageType.MESSAGE) {
             BackgroundDiagnostics.record(context, "native_receive", "ble", msg.msgId,

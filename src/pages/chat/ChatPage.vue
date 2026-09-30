@@ -186,6 +186,7 @@
 </template>
 
 <script setup lang="ts">
+import { transportPolicy } from '@/services/transportPolicy'
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonFooter,
   IonButtons, IonButton, IonBackButton, IonTextarea, IonChip,
@@ -527,7 +528,7 @@ async function attachFile() {
     })).present()
     return
   }
-  if (!isAwareConnected.value) {
+  if (!transportPolicy.isAllowed('aware')) {
     ;(await toastController.create({
       message: t('ui.file_transfers_require_a_wi_fi_aware'),
       duration: 4000, color: 'warning', position: 'top',

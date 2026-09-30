@@ -1,0 +1,328 @@
+package chat.immunechat.app
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import com.getcapacitor.JSObject
+import org.json.JSONObject
+import org.json.JSONArray
+import chat.immunechat.blemesh.*
+import java.util.UUID
+import java.util.Base64
+import java.lang.ref.WeakReference
+
+/** Main-thread owner of local delivery. Activity owns only rendering and SAF selection. */
+class LocalRuntime private constructor(private val context: Context) {
+    companion object {
+        @Volatile private var instance: LocalRuntime? = null
+        @Synchronized fun get(context: Context): LocalRuntime = instance ?: LocalRuntime(context.applicationContext).also { instance=it }
+    }
+    private val handler=Handler(Looper.getMainLooper())
+    private val store=LocalStore(context)
+    private var config=store.config()
+    private var owner: WeakReference<Any>?=null
+    private var sink: ((String,JSObject)->Unit)?=null
+    private var foreground=false
+    private var engine: WifiAwareEngine?=null
+    private var lastUse=0L
+    private val wakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:local-transfer").apply { setReferenceCounted(false) }
+    private data class Offer(val peer:String,val data:JSONObject,val expires:Long,var approved:Boolean=false)
+    private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false)
+    private val offers=mutableMapOf<String,Offer>()
+    init {
+        try { store.loadOffers().forEach { data ->
+            val remaining=data.optLong("expiresAt")-System.currentTimeMillis()
+            val peer=data.optString("peerId");val gid=data.optString("gid")
+            if(remaining>0) offers["$peer:$gid"]=Offer(peer,data,SystemClock.elapsedRealtime()+remaining)
+            else store.deleteOffer("$peer:$gid")
+        } }catch(_:Exception){diag("offer_restore_failed")}
+    }
+    private fun retainOffer(peer:String,gid:String,data:JSONObject,ttl:Long) {
+        data.put("expiresAt",System.currentTimeMillis()+ttl)
+        store.saveOffer("$peer:$gid",data)
+        offers["$peer:$gid"]=Offer(peer,data,SystemClock.elapsedRealtime()+ttl)
+    }
+    private fun removeOffer(peer:String,gid:String):Offer? { store.deleteOffer("$peer:$gid");return offers.remove("$peer:$gid") }
+    private val sending=mutableMapOf<String,Sending>()
+    private val negotiations=mutableMapOf<String,Pair<String,Long>>()
+    private val recentControl=mutableMapOf<String,Long>()
+    private var tickScheduled=false
+    private val self get()=config.optString("pubkey")
+    private fun allowed(route:String)=config.optJSONObject("enabled")?.optBoolean(route)==true
+    private fun peerKey(peer:String):ByteArray? = try {
+        if(config.optJSONArray("blocked")?.let { a -> (0 until a.length()).any { a.optString(it)==peer } }==true) null
+        else config.optJSONObject("keys")?.optString(peer)?.takeIf { it.isNotEmpty() }?.let { Base64.getDecoder().decode(it).takeIf { b->b.size==32 } }
+    } catch(_:Exception){null}
+    private fun diag(stage:String,id:String?=null,detail:String="")=BackgroundDiagnostics.record(context,stage,"local",id,detail)
+    fun attach(owner:Any, sink:(String,JSObject)->Unit) { this.owner=WeakReference(owner);this.sink=sink }
+    fun detach(owner:Any) { if(this.owner?.get()===owner){this.owner=null;sink=null;setForeground(false)} }
+    fun setForeground(value:Boolean) { handler.post { foreground=value;if(value&&allowed("aware")) startAware();scheduleTick() } }
+    fun configure(call:NativeCall) { handler.post {
+        try {
+            val next=call.data
+            require(next.optString("pubkey").matches(Regex("[0-9a-f]{64}")))
+            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
+            config=JSONObject(next.toString());store.configure(config)
+            if(!allowed("aware")){stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("NAN disabled") };sending.clear()}
+            if(foreground&&allowed("aware"))startAware()
+            call.resolve()
+        }catch(e:Exception){call.reject(e.message?:"local configuration failed")}
+    } }
+    private fun stopAware() { val old=engine;engine=null;old?.eventSink=null;old?.close() }
+    private fun aware():WifiAwareEngine = engine ?: WifiAwareEngine(context).also { e -> engine=e;e.load()
+        e.persistAttachment={ data -> store.put("file:${data.optString("peerId")}:${data.optString("gid")}",JSONObject().put("name","fileReceived").put("data",data));Unit }
+        e.eventSink={name,data->handler.post { onAwareEvent(name,data) }} }
+    private fun startAware() {
+        if(!allowed("aware")||self.isBlank())return
+        lastUse=SystemClock.elapsedRealtime()
+        try {
+            BleMeshForegroundService.start(context)
+            val args=JSONObject().put("peerId",self)
+            aware().startPublish(NativeCall(args,{ aware().startSubscribe(NativeCall(args)) },{diag("aware_start_failed",detail=it)}))
+        }catch(e:Exception){diag("aware_start_failed",detail=e.javaClass.simpleName)}
+        scheduleTick()
+    }
+    private fun scheduleTick() {
+        if(tickScheduled)return
+        tickScheduled=true
+        handler.postDelayed({
+            tickScheduled=false
+            val now=SystemClock.elapsedRealtime()
+            offers.filterValues { now>it.expires }.keys.toList().forEach { key->store.deleteOffer(key);offers.remove(key) }
+            negotiations.entries.removeAll { now>it.value.second }
+            recentControl.entries.removeAll { now-it.value>120_000 }
+            sending.toMap().forEach { (gid,s)->
+                if(now>s.expires&&!s.started){sending.remove(gid);s.call.reject("offer expired");sendControl(s.peer,JSONObject().put("t","cancel").put("gid",gid))}
+                else if(s.ready&&!s.started&&engine?.hasPeer(s.peer)==true){s.started=true;engine!!.sendAttachment(s.call)}
+            }
+            val busy=engine?.isBusy()==true || negotiations.isNotEmpty() || sending.values.any { it.ready }
+            if(busy){wakeLock.acquire(120_000)}else if(wakeLock.isHeld)wakeLock.release()
+            if(!foreground&&!busy&&now-lastUse>30_000){stopAware();diag("aware_idle_stopped")}
+            if(engine!=null||offers.isNotEmpty()||sending.isNotEmpty()||negotiations.isNotEmpty())scheduleTick()
+        },1000)
+    }
+    private fun controlCipher(peer:String,body:JSONObject):String {
+        body.put("issued",System.currentTimeMillis()).put("nonce",UUID.randomUUID().toString())
+        return LocalCipher.seal(peerKey(peer)?:error("peer key missing"),self,peer,body.toString())
+    }
+    private fun sendBle(peer:String,sealed:String):Boolean {
+        if(!allowed("ble"))return false
+        val message=MeshMessage(ttl=3,type=MeshMessageType.MESSAGE,srcPubkey=self,dstPubkey=peer,
+            payload=JSONObject().put("v",4).put("c",sealed).toString())
+        return BleMeshService.getOrCreate(context).sendToPubkey(peer,message)
+    }
+    private fun sendControl(peer:String,body:JSONObject):Boolean = try {
+        val sealed=controlCipher(peer,body)
+        if(sendBle(peer,sealed)) true
+        else if(allowed("aware") && engine?.hasPeer(peer)==true) {
+            val gid=UUID.randomUUID().toString()
+            aware().sendFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("messageId",gid)
+                .put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4")
+                .put("mimeType","application/octet-stream").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))))
+            true
+        }else false
+    }catch(_:Exception){false}
+    /** Called before the legacy JS path. v4 never falls through to an unauthenticated notification. */
+    fun receiveBle(msg:MeshMessage,address:String):Boolean {
+        val env=try { JSONObject(msg.payload) }catch(_:Exception){return false}
+        if(env.optInt("v")!=4)return false
+        if(msg.dstPubkey!=self)return false
+        if(!allowed("ble"))return true
+        handler.post { try { receive(msg.srcPubkey,env.getString("c"),"ble") }catch(e:Exception){diag("local_receive_rejected",detail=e.javaClass.simpleName)} }
+        return true
+    }
+    private fun persist(name:String,data:JSONObject,id:String) {
+        val fresh=store.put(id,JSONObject().put("name",name).put("data",data))
+        sink?.invoke("localEventsAvailable",JSObject())
+    }
+    private fun receive(peer:String,sealed:String,route:String) {
+        val key=peerKey(peer)?:return
+        val body=JSONObject(LocalCipher.open(key,peer,self,sealed))
+        val t=body.getString("t")
+        val mid=body.optString("mid")
+        if(t=="text") {
+            require(mid.matches(Regex("[A-Za-z0-9_.:-]{1,96}")))
+            val text=body.getString("text")
+            require(text.toByteArray().size<=LocalCipher.MAX_TEXT_BYTES&&!text.startsWith("__IMG__")&&!text.startsWith("__FILE__"))
+            val id="text:$peer:$mid"
+            val fresh=store.put(id,JSONObject().put("name","localText").put("data",JSONObject().put("fromPubkey",peer).put("content",text).put("mid",mid).put("ts",System.currentTimeMillis()).put("transport",if(route=="aware")"wifiaware" else "ble").put("nativeReceipt",true)))
+            // A receipt is only sent after durable storage; duplicates can retry a lost receipt.
+            sendControl(peer,JSONObject().put("t","ack").put("mid",mid))
+            if(fresh){MessageNotifier.notifyNewMessage(context,peer,route,mid);sink?.invoke("localEventsAvailable",JSObject())}
+            diag("native_text_saved",mid,"route=$route duplicate=${!fresh}")
+            return
+        }
+        if(t=="ack") {
+            require(mid.matches(Regex("[A-Za-z0-9_.:-]{1,96}")))
+            persist("localAck",JSONObject().put("peerId",peer).put("mid",mid),"ack:$peer:$mid")
+            return
+        }
+        require(kotlin.math.abs(System.currentTimeMillis()-body.getLong("issued"))<120_000)
+        val nonce="$peer:${body.getString("nonce")}"
+        if(recentControl.containsKey(nonce))return
+        if(recentControl.size>=512)return
+        recentControl[nonce]=SystemClock.elapsedRealtime()
+        if(!allowed("aware"))return
+        when(t) {
+            "wake" -> { if(negotiations.size<8){negotiations[peer]=Pair(peer,SystemClock.elapsedRealtime()+30_000);startAware()} }
+            "file" -> {
+                val gid=body.getString("gid")
+                require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
+                require(body.getInt("size") in 1..(5*1024*1024))
+                require(body.getString("sha256").matches(Regex("[0-9a-f]{64}")))
+                if(offers.size>=16||offers.containsKey("$peer:$gid"))return
+                val offer=JSONObject(body.toString()).put("peerId",peer).put("messageId",gid).put("protocolVersion",2)
+                retainOffer(peer,gid,offer,90_000)
+                MessageNotifier.notifyNewMessage(context,peer,"ble",gid)
+                sink?.invoke("fileOffer",JSObject(offer.toString()))
+                scheduleTick()
+            }
+            "ready" -> sending[body.optString("gid")]?.takeIf { it.peer==peer }?.let { it.ready=true;startAware() }
+            "decline" -> sending[body.optString("gid")]?.takeIf { it.peer==peer }?.let { sending.remove(body.optString("gid"));it.call.reject("recipient declined") }
+            "cancel" -> {
+                val gid=body.optString("gid");removeOffer(peer,gid)
+                val fk=LocalCipher.derive(key,"immunechat-aware-file-v2:$gid")
+                val mac=javax.crypto.Mac.getInstance("HmacSHA256").apply { init(javax.crypto.spec.SecretKeySpec(fk,"HmacSHA256")) }
+                val auth=Base64.getEncoder().encodeToString(mac.doFinal("immunechat-file-cancel-v1:$gid:$peer".toByteArray()))
+                engine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false).put("fileKey",Base64.getEncoder().encodeToString(fk))))
+                sink?.invoke("fileCancel",JSObject().put("peerId",peer).put("gid",gid).put("auth",auth))
+            }
+        }
+    }
+    private fun psk(peer:String)=LocalCipher.derive(peerKey(peer)?:error("missing peer key"),"immunechat-aware-psk-v1").joinToString(""){"%02x".format(it)}.take(32)
+    fun sendText(call:NativeCall) { handler.post {
+        try {
+            val peer=call.getString("peerId")?:error("peer required")
+            val mid=call.getString("mid")?:error("mid required")
+            val text=call.getString("content")?:error("content required")
+            require(text.toByteArray().size<=LocalCipher.MAX_TEXT_BYTES&&!text.startsWith("__IMG__")&&!text.startsWith("__FILE__"))
+            val sealed=controlCipher(peer,JSONObject().put("t","text").put("mid",mid).put("text",text))
+            fun fallback() { if(sealed.toByteArray().size<=4096&&sendBle(peer,sealed))call.resolve(JSObject().put("route","ble"))else call.reject("local message pending") }
+            if(!allowed("aware")){fallback();return@post}
+            if(!foreground&&sealed.toByteArray().size<=4096&&engine?.hasPeer(peer)!=true){fallback();return@post}
+            if(sealed.toByteArray().size<=4096 && engine?.hasPeer(peer)!=true && allowed("ble")) {
+                if(foreground){startAware();sendControl(peer,JSONObject().put("t","wake"))}
+                fallback();return@post
+            }
+            val deadline=SystemClock.elapsedRealtime()+20_000
+            negotiations[mid]=Pair(peer,deadline)
+            startAware()
+            sendControl(peer,JSONObject().put("t","wake"))
+            fun attempt() {
+                if(!allowed("aware")){negotiations.remove(mid);fallback();return}
+                if(engine?.hasPeer(peer)==true){
+                    val args=JSONObject().put("peerId",peer).put("gid",UUID.randomUUID().toString()).put("messageId",mid).put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4").put("mimeType","application/x-immunechat-text-v4").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))
+                    engine!!.sendFile(NativeCall(args,{negotiations.remove(mid);call.resolve(JSObject().put("route","aware"))},{negotiations.remove(mid);fallback()}))
+                }else if(SystemClock.elapsedRealtime()>deadline){negotiations.remove(mid);fallback()}
+                else handler.postDelayed({attempt()},300)
+            }
+            attempt()
+        }catch(e:Exception){call.reject(e.message?:"local send failed")}
+    } }
+    fun invoke(method:String,call:NativeCall) { handler.post {
+        try {
+            val peer=call.getString("peerId").orEmpty();val gid=call.getString("gid").orEmpty()
+            when(method) {
+                "sendAttachment" -> {
+                    check(allowed("aware")&&peerKey(peer)!=null){"NAN unavailable or peer unknown"}
+                    check(!sending.containsKey(gid)&&sending.values.none{it.peer==peer}){"peer busy"}
+                    val args=JSONObject(call.data.toString())
+                    val op=NativeCall(args,{sending.remove(gid);call.resolve(it)},{sending.remove(gid);call.reject(it)})
+                    sending[gid]=Sending(peer,args,op,SystemClock.elapsedRealtime()+90_000)
+                    val request=JSONObject().put("t","file").put("gid",gid).put("size",args.getInt("size")).put("fileName",args.getString("fileName").take(120)).put("mimeType",args.getString("mimeType").take(128)).put("sha256",args.getString("sha256"))
+                    // If BLE is out of range, foreground NAN discovery can carry the offer.
+                    if(!sendControl(peer,request)&&engine?.hasPeer(peer)==true){sending[gid]?.started=true;aware().sendAttachment(op)}
+                    scheduleTick()
+                }
+                "acceptFile" -> {
+                    val offer=offers["$peer:$gid"]
+                    if(offer!=null && !offer.data.optBoolean("nativeDirect")){offer.approved=true;startAware();sendControl(peer,JSONObject().put("t","ready").put("gid",gid));call.resolve()}
+                    else if(offer!=null){removeOffer(peer,gid);aware().acceptFile(call)}
+                    else call.reject("offer expired or not found")
+                }
+                "rejectFile" -> { removeOffer(peer,gid);sendControl(peer,JSONObject().put("t","decline").put("gid",gid));engine?.rejectFile(NativeCall(call.data));call.resolve() }
+                "cancelFile" -> {
+                    sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
+                    sending.remove(gid)?.call?.reject("cancelled_by_user")
+                    removeOffer(peer,gid)
+                    if(engine!=null)engine!!.cancelFile(call)else call.resolve(JSObject().put("status","cancelled"))
+                }
+                "stopSession" -> {stopAware();call.resolve()}
+                else -> {
+                    if(method!="isAvailable"&&method!="getDiagnostics")check(allowed("aware")){"NAN disabled"}
+                    when(method) {
+                        "isAvailable" -> aware().isAvailable(call)
+                        "getDiagnostics" -> aware().getDiagnostics(call)
+                        "startPublish" -> { lastUse=SystemClock.elapsedRealtime(); BleMeshForegroundService.start(context);aware().startPublish(call);scheduleTick() }
+                        "startSubscribe" -> aware().startSubscribe(call)
+                        "sendMessage" -> aware().sendMessage(call)
+                        "sendFile" -> aware().sendFile(call)
+                        "prepareFile" -> aware().prepareFile(call)
+                        "sendPreparedFile" -> aware().sendPreparedFile(call)
+                        "getFileTransferStatus" -> aware().getFileTransferStatus(call)
+                        else -> call.reject("unknown native operation")
+                    }
+                }
+            }
+        }catch(e:Exception){call.reject(e.message?:"native operation failed")}
+    } }
+    private fun onAwareEvent(name:String,data:JSObject) {
+        try {
+            val peer=data.optString("peerId");val gid=data.optString("gid")
+            when(name) {
+                "fileOffer" -> {
+                    val key=peerKey(peer)?:return
+                    if(data.optInt("protocolVersion",1)==2) {
+                        val offer=offers["$peer:$gid"]
+                        if(offer?.approved==true && offer.data.optInt("size")==data.optInt("size") && offer.data.optString("sha256")==data.optString("sha256")) {
+                            val args=JSONObject(data.toString()).put("psk",psk(peer)).put("expectedSize",data.optInt("size")).put("attachmentV2",true).put("srcPubkey",self)
+                                .put("fileKey",Base64.getEncoder().encodeToString(LocalCipher.derive(key,"immunechat-aware-file-v2:$gid")))
+                            aware().acceptFile(NativeCall(args))
+                            removeOffer(peer,gid)
+                        }else if(offer==null){
+                            data.put("nativeDirect",true)
+                            retainOffer(peer,gid,JSONObject(data.toString()),45_000)
+                            MessageNotifier.notifyNewMessage(context,peer,"aware",gid)
+                            sink?.invoke(name,data)
+                        }
+                    }else if(data.optString("fileName")=="local-v4" && data.optInt("size") in 1..LocalCipher.MAX_WIRE_BYTES) {
+                        aware().acceptFile(NativeCall(JSONObject(data.toString()).put("psk",psk(peer)).put("expectedSize",data.optInt("size")).put("srcPubkey",self)))
+                        lastUse=SystemClock.elapsedRealtime();scheduleTick()
+                    }else sink?.invoke(name,data)
+                    return
+                }
+                "fileReceived" -> {
+                    if(data.optInt("protocolVersion",1)!=2 && data.optString("fileName")=="local-v4") {
+                        receive(peer,String(Base64.getDecoder().decode(data.getString("data")),Charsets.UTF_8),"aware")
+                        return
+                    }
+                    persist(name,data,"file:$peer:$gid")
+                    MessageNotifier.notifyNewMessage(context,peer,"aware",gid)
+                    return
+                }
+                "fileSent","fileError" -> {
+                    if (data.optString("messageId").isNotEmpty() || sending.containsKey(gid) || data.optInt("protocolVersion")==2) persist(name,data,"$name:$peer:$gid")
+                    return
+                }
+                "sessionTerminated" -> { if(foreground||negotiations.isNotEmpty()) handler.postDelayed({startAware()},2000) }
+            }
+            sink?.invoke(name,data)
+        }catch(e:Exception){diag("local_event_rejected",detail="$name:${e.javaClass.simpleName}")}
+    }
+    fun drain(call:NativeCall) { handler.post {
+        try {
+            // Offer metadata is replayed only while the sender is still awaiting a decision.
+            val a=store.list()
+            offers.values.filter { !it.approved && it.expires>SystemClock.elapsedRealtime() }.forEach { o ->
+                a.put(JSONObject().put("name","fileOffer").put("data",o.data))
+            }
+            call.resolve(JSObject().put("events",a))
+        }catch(e:Exception){call.reject("native inbox read failed")}
+    } }
+    fun acknowledge(call:NativeCall) { handler.post {
+        try {store.acknowledge(call.getString("eventId")?:error("event id required"));call.resolve()}
+        catch(e:Exception){call.reject("native inbox acknowledgement failed")}
+    } }
+}

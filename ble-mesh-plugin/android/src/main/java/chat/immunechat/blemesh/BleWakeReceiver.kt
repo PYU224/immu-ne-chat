@@ -92,7 +92,10 @@ class BleWakeReceiver : BroadcastReceiver() {
                 BackgroundDiagnostics.record(context, "wake_scan_discarded", "ble", detail = "normalActive=${BleMeshService.isActive} enabled=${BleMeshService.isRuntimeEnabled(context)}")
                 return
             }
-            BackgroundDiagnostics.record(context, "wake_receiver", "ble", detail = BackgroundDiagnostics.environment(context).toString())
+            // Live discovery can produce many callbacks; the engine heartbeat records counts.
+            if (!BleMeshService.isActive) {
+                BackgroundDiagnostics.record(context, "wake_receiver", "ble", detail = BackgroundDiagnostics.environment(context).toString())
+            }
             val errorCode = intent.getIntExtra(BluetoothLeScanner.EXTRA_ERROR_CODE, -1)
             if (errorCode != -1) {
                 BackgroundDiagnostics.record(context, "wake_scan_error", "ble", detail = "code=$errorCode")
@@ -106,18 +109,14 @@ class BleWakeReceiver : BroadcastReceiver() {
                 Log.d(TAG, "onReceive: no scan results in intent, ignoring")
                 return
             }
-            Log.d(TAG, "Woken by background BLE scan: ${results.size} result(s) nearby")
-
-            // アプリのプロセスが既に生きていて通常運転中なら、ScanCallback側で
-            // 同じ結果を既に処理しているはずなので、ここで何もする必要はない。
-            // (プロセスが完全終了していればisActiveはfalseに戻っている)
+            // In wake-scan mode discovery feeds the surviving native engine.
             if (BleMeshService.isActive) {
                 BleMeshService.acceptWakeResults(results)
                 return
             }
 
-            // 1) フォアグラウンドサービスをすぐ起動(通知だけでも即座に出す)。
-            //    バックグラウンドからのフォアグラウンドサービス起動は許可された操作。
+            // A cold process requests foreground-service restoration. Android may reject
+            // background startup; record failures and keep a tap-to-open notification.
             try {
                 val svcIntent = Intent(context, BleMeshForegroundService::class.java)
                     .setAction(BleMeshForegroundService.ACTION_START)

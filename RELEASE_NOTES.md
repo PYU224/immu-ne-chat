@@ -1,3 +1,7 @@
+# 0.1.0-alpha.4
+
+Native local text receipt/ACK, BLE-coordinated NAN setup, consent-gated NAN attachments, durable inbox replay, and screen-independent transfer ownership. Update both devices. Physical-device background delivery remains to be verified. See [test procedure](docs/LOCAL_DELIVERY_ALPHA4_JA.md).
+
 # ImmuneChat 0.1.0-alpha.3 — Unreleased
 
 Android versionCode 4。文章はNAN優先、BLEへ切り替える場合は暗号化本文4KiBまで。
