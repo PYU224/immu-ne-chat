@@ -599,11 +599,11 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   }
   debugLogger.info('APP', `inbound message from ${msg.fromPubkey.slice(0,16)}`, `via=${msg.transport ?? 'ble'}`)
   // 復号済みコンテンツの内包JSON型ルーティング(全トランスポート共通)
-  if (!msg.nativeReceipt && msg.content.startsWith('{')) {
+  if (msg.content.startsWith('{')) {
     try {
       const parsed = JSON.parse(msg.content)
       // 統一配達ACK
-      if (parsed.type === 'ack' && parsed.mid) {
+      if (!msg.nativeReceipt && parsed.type === 'ack' && parsed.mid) {
         // 配達確認が取れたので、awareの遅延失敗によるフォールバックを止める
         // (AWARE_PENDING_TTL_MS延長に伴う二重送信の防止)
         notifyAwareDelivered(parsed.mid)
@@ -611,7 +611,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
         return
       }
       // awareチャンク欠損の再要求(NACK) → キャッシュから該当チャンク再送
-      if (parsed.type === 'nack' && typeof parsed.m === 'string' && Array.isArray(parsed.need)) {
+      if (!msg.nativeReceipt && parsed.type === 'nack' && typeof parsed.m === 'string' && Array.isArray(parsed.need)) {
         void resendChunks(parsed.m, parsed.need, msg.fromPubkey)
         return
       }
@@ -619,7 +619,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
         const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
         const msgs = conversationsStore.getMessages(conv.id)
         const target = msgs.find((m: any) => m.id === parsed.msgId)
-        if (target) {
+        if (target && (target.senderPublicKey ?? target.senderPubkey) === msg.fromPubkey) {
           target.content = '(このメッセージは取り消されました)'
           target.status = 'retracted' as any
           // 直接上書き保存（addMessageは重複チェックでスキップされる可能性があるため）
