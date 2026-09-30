@@ -15,7 +15,7 @@ class NativeCall(
     private val completed = AtomicBoolean(false)
     fun getString(key: String): String? = if (data.isNull(key)) null else data.optString(key)
     fun getInt(key: String): Int? = if (data.isNull(key)) null else data.optInt(key)
-    fun getBoolean(key: String): Boolean? = if (data.isNull(key)) null else data.optBoolean(key)
+    fun getBoolean(key: String, defaultValue: Boolean? = null): Boolean? = if (data.isNull(key)) defaultValue else data.optBoolean(key)
     fun resolve(value: JSObject = JSObject()) { if (completed.compareAndSet(false, true)) success(value) }
     fun reject(reason: String) { if (completed.compareAndSet(false, true)) failure(reason) }
     fun setKeepAlive(value: Boolean) = Unit

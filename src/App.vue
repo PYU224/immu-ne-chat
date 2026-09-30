@@ -67,7 +67,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
-import { configureNativeLocal, setNativeLocalSync } from '@/services/nativeLocal'
+import { configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwareFileKey, getAwarePsk } from '@/services/transportCrypto'
@@ -806,6 +806,7 @@ async function initializeWithAccount(acc: any) {
       ...conversationsStore.followList,
       ...Array.from(conversationsStore.conversations.values()).map(c => c.peerPublicKey ?? c.peerPubkey ?? ''),
     ], [...conversationsStore.blockList])
+    watch(() => accountStore.account?.publicKey, key => { if (!key) void clearNativeLocal().catch(console.warn) })
     setNativeLocalSync(syncLocal)
     await syncLocal()
     watch(() => [
@@ -1088,6 +1089,7 @@ async function initializeWithAccount(acc: any) {
 
         await WifiAware.addListener('fileOffer' as any, async (data: any) => {
           if (!transportPolicy.isAllowed('aware')) return
+          if (data.expiresAt && Date.now() >= data.expiresAt) return
           const peerId = data.peerId ?? ''
           const gid = data.gid ?? ''
           const messageId = data.messageId ?? `awf_${gid}`
@@ -1157,7 +1159,7 @@ async function initializeWithAccount(acc: any) {
               await decision.present()
               await attachmentOffers.bind(peerId, gid, () => decision.dismiss(undefined, 'remote_cancel'))
               // The sender's handshake also expires. Never leave an orphaned confirmation open.
-              const expiry = setTimeout(() => { void decision.dismiss(undefined, 'expired') }, 45_000)
+              const expiry = setTimeout(() => { void decision.dismiss(undefined, 'expired') }, Math.min(45_000, Math.max(0, (data.expiresAt ?? Date.now()+45_000)-Date.now())))
               debugLogger.info('WIFI_AWARE', `[offer_dialog_presented] gid=${gid}`)
               const result = await dismissed
               clearTimeout(expiry)

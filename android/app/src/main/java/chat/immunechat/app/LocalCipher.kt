@@ -13,7 +13,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 object LocalCipher {
     const val MAX_TEXT_BYTES = 1024 * 1024
-    const val MAX_WIRE_BYTES = 2 * 1024 * 1024
+    const val MAX_WIRE_BYTES = 10 * 1024 * 1024
     fun derive(key: ByteArray, domain: String): ByteArray {
         require(key.size == 32)
         return MessageDigest.getInstance("SHA-256").digest(key + domain.toByteArray(Charsets.UTF_8))

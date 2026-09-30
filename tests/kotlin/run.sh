@@ -68,3 +68,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleScanOwnershipTestKt
   "$repo_root/android/app/src/main/java/chat/immunechat/app/LocalCipher.kt" \
   "$script_dir/LocalCipherTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.LocalCipherTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/LocalOfferPolicy.kt" \
+  "$script_dir/LocalOfferPolicyTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.LocalOfferPolicyTestKt

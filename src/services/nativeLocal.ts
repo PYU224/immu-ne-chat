@@ -24,3 +24,8 @@ export async function configureNativeLocal(account: {publicKey:string;privateKey
   }
   await NativeLocal.configureLocal({ pubkey:account.publicKey,keys,blocked,enabled:transportPolicy.snapshot().enabled })
 }
+
+export async function clearNativeLocal() {
+  sync = undefined
+  if (Capacitor.getPlatform() === 'android') await NativeLocal.configureLocal({pubkey:'',keys:{},blocked:[],enabled:{ble:false,aware:false,nostr:false}})
+}
