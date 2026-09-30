@@ -15,6 +15,7 @@ import { marked } from 'marked'
 import type { Attachment, Conversation, Message, PeerProfile, ExportFormat } from '@/types'
 import { nostrService } from '@/services/nostrService'
 import { bleService } from '@/services/bleService'
+import { isAttachmentContent } from '@/services/localPayloadPolicy'
 import { transportSend } from '@/composables/useTransport'
 import { useSettingsStore } from '@/stores/settings'
 import {
@@ -509,6 +510,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     const toRetry = [...ackWaitingMap.value.entries()]
       .filter(([, v]) => {
         if (v.peerPublicKey !== targetPubkey) return false
+        if (isAttachmentContent(v.content)) return false
         if (v.expiresAt <= now) return false
         // クールダウン: 最後の送信から2分未満は再送しない
         if (now - v.sentAt < RETRY_COOLDOWN_MS) return false
@@ -534,9 +536,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         // WiFi Aware経路も使われなかった。
         const via = await transportSend(targetPubkey, entry.content, msgId, {
           allowNostr: true,
-          preferNostr: true,
-          nostrOnlyOnPreferredFailure:
-            entry.content.startsWith('__IMG__') || entry.content.startsWith('__FILE__'),
+          preferNostr: false,
         })
         if (via) {
           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)

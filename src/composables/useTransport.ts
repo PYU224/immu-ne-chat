@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core'
+import { sendNativeText } from '@/services/nativeLocal'
 /**
  * useTransport.ts — 統一トランスポート層
  *
@@ -18,6 +20,7 @@
  * モジュールレベル単一所有。「所有者不明の失敗」は構造的に存在しない。
  */
 
+import { isAttachmentContent } from '@/services/localPayloadPolicy'
 import { ref, reactive, computed } from 'vue'
 import {
   sendChunkedAwareMessage, registerAwareSendFailed, waitForAwarePeerIdle,
@@ -33,7 +36,7 @@ import { transportPolicy } from '@/services/transportPolicy'
 
 // ── 定数 ────────────────────────────────────────────────────
 /** aware follow-upで送る暗号化済みコンテンツの上限。
- * 超過分(添付等)はBLE/Nostrへ。(将来はWifiAware.sendFileのTCP経路) */
+ * 超過する文章はNAN DataPathへ。添付本体は専用sendAttachment経路のみ。 */
 const AWARE_MAX_SEALED_BYTES = 256
 /** aware送信後、非同期のmessageSendFailedを待つ猶予。
  * チャンク送信+NACK再送を考慮して8秒。 */
@@ -362,6 +365,11 @@ export async function transportSend(
     debugLogger.error('TRANSPORT', `transportSend: invalid dstPubkey "${dstPubkey?.slice(0, 16)}"`)
     return null
   }
+  // Legacy inline attachments must never enter text fallback or automatic retries.
+  if (isAttachmentContent(content)) {
+    debugLogger.warn('TRANSPORT', 'Inline attachment rejected: use explicit Wi-Fi Aware attachment transfer')
+    return null
+  }
   const traceId = `msg:${mid}`
   const allowNostr = opts.allowNostr !== false && transportPolicy.isAllowed('nostr')
   const cap = _peerCapabilities.get(dstPubkey)
@@ -383,6 +391,18 @@ export async function transportSend(
     peerPubkey: dstPubkey, messageId: mid, outcome: 'success',
     reason: JSON.stringify(transportPolicy.snapshot().enabled),
   })
+
+  if (Capacitor.getPlatform() === 'android') {
+    if (opts.preferNostr && allowNostr) {
+      if (await _sendViaNostr(dstPubkey, content, mid)) return 'nostr'
+      if (opts.nostrOnlyOnPreferredFailure) return null
+    }
+    if (transportPolicy.isAllowed('ble') || transportPolicy.isAllowed('aware')) {
+      try { return (await sendNativeText(dstPubkey,content,mid)).route }
+      catch (e) { debugLogger.warn('TRANSPORT','Native local send pending',String(e)) }
+    }
+    return allowNostr && await _sendViaNostr(dstPubkey,content,mid) ? 'nostr' : null
+  }
 
   // ── 暗号化(1回だけ・fail-closed) ──
   let sealed: string

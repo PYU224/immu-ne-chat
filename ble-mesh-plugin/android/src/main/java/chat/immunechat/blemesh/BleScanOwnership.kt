@@ -9,6 +9,12 @@ object BleScanOwnership {
     }
 
     @Synchronized
+    fun startWake(stopNormal: () -> Unit, register: () -> Unit) {
+        stopNormal()
+        register()
+    }
+
+    @Synchronized
     fun registerWake(allowed: () -> Boolean, clearWake: () -> Unit, register: () -> Unit): Boolean {
         if (!allowed()) {
             clearWake()

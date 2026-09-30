@@ -71,9 +71,8 @@ class BleMeshForegroundService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         BackgroundDiagnostics.record(this, "task_removed", detail = BackgroundDiagnostics.environment(this).toString())
         super.onTaskRemoved(rootIntent)
-        // A swipe need not stop this service or the normal scanner. The receiver
-        // registers a fallback only when BLE is enabled and the engine is inactive.
-        BleWakeReceiver.registerBackgroundScan(applicationContext)
+        // Keep native GATT delivery but leave a process-independent discovery registration.
+        BleMeshService.enterBackgroundDiscovery(applicationContext)
     }
 
     private fun createNotificationChannel() {

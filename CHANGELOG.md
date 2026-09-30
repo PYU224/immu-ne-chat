@@ -1,4 +1,18 @@
+# 0.1.0-alpha.4
+
+Native local text receipt/ACK, BLE-coordinated NAN setup, consent-gated NAN attachments, durable inbox replay, and screen-independent transfer ownership. Update both devices. Physical-device background delivery remains to be verified. See [test procedure](docs/LOCAL_DELIVERY_ALPHA4_JA.md).
+
 # Changelog
+
+## [0.1.0-alpha.3] - Unreleased
+
+- 文章はNANを優先し、NAN失敗・利用不可時のBLE送信を暗号化本文4KiB以内に制限。
+- 旧インライン添付本体を文章送信APIとBLE送信APIで拒否し、自動再送の対象外に変更。新規ファイルは専用NAN転送のみ。
+- スワイプ時、通常スキャンを停止してからPendingIntentスキャンへ切り替える。GATT接続と受信保管は維持し、再表示で通常スキャンへ戻す。
+- スキャン登録失敗時は通常スキャンへ復帰。二重登録防止を維持。
+- versionName 0.1.0-alpha.3 / versionCode 4。
+- 実機でのプロセス終了後の復旧は未確認。受信後の復号・受領ACKは引き続きJS処理に依存。
+
 
 ## [0.1.0-alpha.2] - Unreleased
 

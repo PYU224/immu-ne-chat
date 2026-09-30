@@ -186,6 +186,7 @@
 </template>
 
 <script setup lang="ts">
+import { transportPolicy } from '@/services/transportPolicy'
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonFooter,
   IonButtons, IonButton, IonBackButton, IonTextarea, IonChip,
@@ -527,7 +528,7 @@ async function attachFile() {
     })).present()
     return
   }
-  if (!isAwareConnected.value) {
+  if (!transportPolicy.isAllowed('aware')) {
     ;(await toastController.create({
       message: t('ui.file_transfers_require_a_wi_fi_aware'),
       duration: 4000, color: 'warning', position: 'top',
@@ -621,173 +622,6 @@ async function attachFile() {
   } finally {
     attachmentSelectionBusy = false
   }
-}
-
-/** Phase 1以前のWebView/Base64経路。移行確認中の参照用で、新規送信からは呼ばない。 */
-async function attachFileLegacy() {
-  // WiFi Aware または Nostr が使える時のみ添付可能（BLEは容量制限で不可）
-  if (!isAwareConnected.value) {
-    // Nostrリレーへの接続確認（fallback可能かチェック）
-    const hasNostrFallback = true // Nostrは常時接続試行中のため許可
-    if (!hasNostrFallback) {
-      ;(await toastController.create({
-        message: t('ui.file_transfers_require_wi_fi_aware_high'),
-        duration: 4000, color: 'warning', position: 'top',
-      })).present()
-      return
-    }
-  }
-
-  const input = document.createElement('input')
-  input.type = 'file'
-  input.accept = 'image/*,.pdf,.txt,.md'
-  input.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0'
-  document.body.appendChild(input)
-
-  await new Promise<void>((resolve) => {
-    input.onchange = async (e: Event) => {
-      try {
-        const file = (e.target as HTMLInputElement).files?.[0]
-        if (!file) { resolve(); return }
-        const MAX = 5 * 1024 * 1024
-        if (file.size > MAX) {
-          ;(await toastController.create({
-            message: t('ui.file_too_large_maximum_5_mb_mb', { p0: (file.size/1024/1024).toFixed(1) }),
-            duration: 3000, color: 'warning', position: 'top',
-          })).present()
-          resolve(); return
-        }
-        const isImage = file.type.startsWith('image/')
-        debugLogger.info('APP', `attachFile: selected ${file.name}`,
-          `size=${file.size}B type=${file.type} isImage=${isImage}`)
-
-        // ── ファイル本体の読み込み (2026-08-07 改修) ──────────────────
-        // 実測(2026-08-06 20:43:55)で、選択直後に FileReader が
-        // NotFoundError「A requested file or directory could not be found」
-        // で失敗するケースを確認。ほぼ同サイズの別ファイルは同じ操作で
-        // 読めているため、サイズや形式ではなく
-        // SAF(Storage Access Framework)で得たURIが読み込み前に失効するのが原因。
-        // クラウド同期フォルダやギャラリーアプリ経由の選択で起きやすい。
-        //
-        // 完全には防げないため、(1)一度だけ即座に再試行し、
-        // (2)それでも駄目なら原因が分かるメッセージを出す。
-        // 「読み込みに失敗しました」だけでは利用者が次の行動を取れない。
-        const readAsDataUrl = (f: File) => new Promise<string>((res, rej) => {
-          const reader = new FileReader()
-          reader.onload  = () => res(reader.result as string)
-          reader.onerror = () => rej(reader.error ?? new Error('FileReader error'))
-          reader.readAsDataURL(f)
-        })
-
-        let dataUrl: string
-        try {
-          dataUrl = await readAsDataUrl(file)
-        } catch (e1: any) {
-          debugLogger.warn('APP', `attachFile: FileReader 1回目失敗 — 再試行します`,
-            `${e1?.name ?? ''}: ${e1?.message ?? e1}`)
-          try {
-            dataUrl = await readAsDataUrl(file)
-          } catch (e2: any) {
-            const notFound = e2?.name === 'NotFoundError'
-            debugLogger.error('APP', `attachFile: FileReader error (再試行も失敗)`,
-              `${e2?.name ?? ''}: ${e2?.message ?? e2}`)
-            ;(await toastController.create({
-              message: notFound
-                ? t('ui.could_not_access_the_file_choose_a')
-                : t('ui.could_not_read_file', { p0: e2?.message ?? t('common.unknown_error') }),
-              duration: 5000, color: 'danger', position: 'top',
-            })).present()
-            resolve(); return
-          }
-        }
-
-        try {
-          debugLogger.debug('APP', `attachFile: read OK`, `dataUrl=${dataUrl.length}chars`)
-          if (isImage) {
-            const t0 = Date.now()
-            dataUrl = await compressImage(dataUrl, 800, 0.7)
-            debugLogger.debug('APP', `attachFile: compressed in ${Date.now() - t0}ms`,
-              `dataUrl=${dataUrl.length}chars`)
-          }
-          const compressedSize = Math.round(dataUrl.length * 0.75)
-          if (isImage && compressedSize > 200 * 1024) {
-            debugLogger.warn('APP', `attachFile: rejected — over 200KB after compression`,
-              `${Math.round(compressedSize / 1024)}KB`)
-            ;(await toastController.create({
-              message: t('ui.image_too_large_kb_choose_a_smaller', { p0: Math.round(compressedSize/1024) }),
-              duration: 4000, color: 'warning', position: 'top',
-            })).present()
-            resolve(); return
-          }
-          const prefix = isImage ? '__IMG__' : '__FILE__'
-          const att = JSON.stringify({
-            id: `att_${Date.now()}`,
-            name: file.name,
-            mimeType: isImage ? 'image/jpeg' : file.type,
-            uri: isImage ? dataUrl : dataUrl,
-            size: compressedSize,
-          })
-          debugLogger.info('APP', `attachFile: → sendMessage`,
-            `payload=${(prefix + att).length}chars (${Math.round((prefix + att).length / 1024)}KB)`)
-          const payload = prefix + att
-          const messageId = await conversationsStore.sendMessage(peerPubkey.value, payload)
-          if (!messageId) {
-            debugLogger.error('APP', 'attachFile: sendMessage returned empty id — 送信されません')
-            resolve(); return
-          }
-
-          // ── 実送信 (2026-08-06 修正) ────────────────────────────
-          // conversationsStore.sendMessage は「保存のみ」で、電波には出さない
-          // (関数内コメントにも明記されている)。テキスト送信は sendMessage() 内で
-          // 別途 transport.sendMessage を呼んでいたが、添付経路はそれが抜けており、
-          // 保存だけされて status:'sending' のまま永久に止まっていた。
-          // ログ上 transportSend[IMG] が一度も出ないのがその証拠。
-          // テキスト送信と同じ経路に合流させる。
-          const deviceAddress = bleService.getDeviceAddressByPubkey(peerPubkey.value)
-          transport.sendMessage({
-            dstPubkey: peerPubkey.value,
-            deviceAddress: deviceAddress ?? undefined,
-            content: payload,
-            mid: messageId,
-          }).then(usedTransport => {
-            if (usedTransport) {
-              debugLogger.info('APP', `attachFile: sent via ${usedTransport}`)
-              conversationsStore.markSent(messageId, peerPubkey.value)
-            } else {
-              debugLogger.warn('APP', 'attachFile: all transports failed, queuing for retry')
-              conversationsStore.markSendFailed(messageId, peerPubkey.value)
-            }
-          }).catch(e => {
-            debugLogger.warn('APP', `attachFile: transport send failed: ${e}`)
-            conversationsStore.markSendFailed(messageId, peerPubkey.value)
-          })
-
-          await nextTick()
-          scrollToBottom()
-        } catch (err: any) {
-          debugLogger.error('APP', `attachFile: send failed`, err?.message ?? String(err))
-          ;(await toastController.create({
-            message: t('ui.send_failed_fca3e3', { p0: err?.message ?? t('common.unknown_error') }),
-            duration: 3000, color: 'danger', position: 'top',
-          })).present()
-        }
-      } catch (err: any) {
-        ;(await toastController.create({
-          message: t('ui.attachment_failed', { p0: err?.message ?? t('common.unknown_error') }),
-          duration: 3000, color: 'danger', position: 'top',
-        })).present()
-      } finally {
-        resolve()
-      }
-    }
-    input.oncancel = () => resolve()
-    // DOMから削除してからclickするとiOSで問題が起きるため、click後に削除
-    input.click()
-  })
-  // resolve後に安全に削除
-  setTimeout(() => {
-    if (document.body.contains(input)) document.body.removeChild(input)
-  }, 500)
 }
 
 function attachmentPreviewUrl(att: Attachment): string {
@@ -901,27 +735,6 @@ const exportButtons = [
     role: 'cancel',
   },
 ]
-
-// ── 画像圧縮: canvasでリサイズ+JPEG変換 ──
-function compressImage(dataUrl: string, maxPx: number, quality: number): Promise<string> {
-  return new Promise((resolve) => {
-    const img = new Image()
-    img.onload = () => {
-      let w = img.width, h = img.height
-      if (w > maxPx || h > maxPx) {
-        if (w > h) { h = Math.round(h * maxPx / w); w = maxPx }
-        else { w = Math.round(w * maxPx / h); h = maxPx }
-      }
-      const canvas = document.createElement('canvas')
-      canvas.width = w; canvas.height = h
-      const ctx = canvas.getContext('2d')!
-      ctx.drawImage(img, 0, 0, w, h)
-      resolve(canvas.toDataURL('image/jpeg', quality))
-    }
-    img.onerror = () => resolve(dataUrl) // 失敗したら元のまま
-    img.src = dataUrl
-  })
-}
 
 async function exportAs(format: 'markdown' | 'html', dest: 'share' | 'download' = 'share') {
   try {

@@ -66,7 +66,8 @@ import { LocalNotifications } from '@capacitor/local-notifications'
 import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
-import { WifiAware } from '@/plugins/WifiAware'
+import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
+import { configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwareFileKey, getAwarePsk } from '@/services/transportCrypto'
@@ -569,7 +570,7 @@ function retryPendingDeliveryAcks(peerId: string, preferredAddress?: string) {
 }
 
 // ── BLE経由チャットメッセージ受信 ──
-async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: string; content: string; ts: number; mid?: string; type?: string; transport?: string }) {
+async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: string; content: string; ts: number; mid?: string; type?: string; transport?: string; nativeReceipt?: boolean }) {
   const route = msg.transport === 'nostr' ? 'nostr'
     : msg.transport === 'wifiaware' ? 'aware' : 'ble'
   if (!transportPolicy.guard(route, 'receive_message', msg.mid ? `rx:${msg.mid}` : undefined, msg.fromPubkey)) return
@@ -602,7 +603,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
     try {
       const parsed = JSON.parse(msg.content)
       // 統一配達ACK
-      if (parsed.type === 'ack' && parsed.mid) {
+      if (!msg.nativeReceipt && parsed.type === 'ack' && parsed.mid) {
         // 配達確認が取れたので、awareの遅延失敗によるフォールバックを止める
         // (AWARE_PENDING_TTL_MS延長に伴う二重送信の防止)
         notifyAwareDelivered(parsed.mid)
@@ -610,7 +611,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
         return
       }
       // awareチャンク欠損の再要求(NACK) → キャッシュから該当チャンク再送
-      if (parsed.type === 'nack' && typeof parsed.m === 'string' && Array.isArray(parsed.need)) {
+      if (!msg.nativeReceipt && parsed.type === 'nack' && typeof parsed.m === 'string' && Array.isArray(parsed.need)) {
         void resendChunks(parsed.m, parsed.need, msg.fromPubkey)
         return
       }
@@ -618,7 +619,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
         const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
         const msgs = conversationsStore.getMessages(conv.id)
         const target = msgs.find((m: any) => m.id === parsed.msgId)
-        if (target) {
+        if (target && (target.senderPublicKey ?? target.senderPubkey) === msg.fromPubkey) {
           target.content = '(このメッセージは取り消されました)'
           target.status = 'retracted' as any
           // 直接上書き保存（addMessageは重複チェックでスキップされる可能性があるため）
@@ -650,7 +651,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   // DB保存（または既存行の確認）が完了してからACKを返す。WebView終了中の
   // ネイティブ受信箱も、このハンドラの正常完了後にだけ削除される。
   debugLogger.info('DIAG', 'delivery_ack_requested_after_save', JSON.stringify({ messageId: debugLogger.diagnosticId(bleMessageId), transport: route, isNew }))
-  sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
+  if (!msg.nativeReceipt) sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   // 重複メッセージ（既存）の場合は通知しない
   if (!isNew) return
   // アクティブチャット時: 既読にして通知しない
@@ -800,6 +801,26 @@ async function initializeWithAccount(acc: any) {
     bleMessaging.attachToBleService()
     // BLE/WiFi Aware 共通E2EE層(NIP-44)の鍵設定 — 2026-07-18導入
     setTransportKeys(acc.publicKey, acc.privateKey)
+    const syncLocal = () => accountStore.account?.publicKey !== acc.publicKey ? Promise.resolve() : configureNativeLocal(acc, [
+      ...conversationsStore.contacts.keys(),
+      ...conversationsStore.followList,
+      ...Array.from(conversationsStore.conversations.values()).map(c => c.peerPublicKey ?? c.peerPubkey ?? ''),
+    ], [...conversationsStore.blockList])
+    watch(() => accountStore.account?.publicKey, key => { if (!key) void clearNativeLocal().catch(console.warn) })
+    setNativeLocalSync(syncLocal)
+    await syncLocal()
+    watch(() => [
+      [...conversationsStore.contacts.keys()], [...conversationsStore.followList],
+      [...conversationsStore.blockList], [...conversationsStore.conversations.keys()],
+      transportPolicy.mode.value,
+    ], () => { void syncLocal().catch(e => debugLogger.error('TRANSPORT','native configuration failed',String(e))) }, {deep:true})
+    await (WifiAware.addListener as any)('localText', handleBleMessage)
+    await (WifiAware.addListener as any)('localAck', async (data: {peerId:string;mid:string}) => {
+      const conv = conversationsStore.getConversationByPeer(data.peerId)
+      if (!conv || !conversationsStore.getMessages(conv.id).some(m => m.id === data.mid && m.senderPublicKey === acc.publicKey)) return
+      await conversationsStore.handleAck(data.mid)
+    })
+
     // 全トランスポート失敗時のハンドラ(モジュール単一スロット)。
     // ChatPage表示中はChatPage側が同等の登録で上書きするが動作は同一。
     setTransportFailureHandler((mid: string, dstPubkey: string) => {
@@ -1068,6 +1089,7 @@ async function initializeWithAccount(acc: any) {
 
         await WifiAware.addListener('fileOffer' as any, async (data: any) => {
           if (!transportPolicy.isAllowed('aware')) return
+          if (data.expiresAt && Date.now() >= data.expiresAt) return
           const peerId = data.peerId ?? ''
           const gid = data.gid ?? ''
           const messageId = data.messageId ?? `awf_${gid}`
@@ -1137,7 +1159,7 @@ async function initializeWithAccount(acc: any) {
               await decision.present()
               await attachmentOffers.bind(peerId, gid, () => decision.dismiss(undefined, 'remote_cancel'))
               // The sender's handshake also expires. Never leave an orphaned confirmation open.
-              const expiry = setTimeout(() => { void decision.dismiss(undefined, 'expired') }, 45_000)
+              const expiry = setTimeout(() => { void decision.dismiss(undefined, 'expired') }, Math.min(45_000, Math.max(0, (data.expiresAt ?? Date.now()+45_000)-Date.now())))
               debugLogger.info('WIFI_AWARE', `[offer_dialog_presented] gid=${gid}`)
               const result = await dismissed
               clearTimeout(expiry)
@@ -1452,6 +1474,8 @@ async function initializeWithAccount(acc: any) {
       await WifiAware.stopSession().catch(() => {})
       debugLogger.info('POLICY', 'WiFi Aware initialization skipped', `mode=${transportPolicy.snapshot().mode}`)
     }
+
+    await startLocalEventPump()
 
     // Nostr接続リクエスト受信
     nostrService.onConnectRequest = async (fromPubkey: string, payload: ConnectRequestPayload) => {

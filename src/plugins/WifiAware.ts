@@ -1,4 +1,4 @@
-import { registerPlugin } from '@capacitor/core'
+import { Capacitor, registerPlugin } from '@capacitor/core'
 
 // ── 型定義 ────────────────────────────────────────────────
 
@@ -361,7 +361,7 @@ export interface WifiAwarePlugin {
 
 // ── プラグイン登録 ────────────────────────────────────────
 
-export const WifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
+const NativeWifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
   // Webフォールバック（実機のみ対応、ブラウザでは常に unavailable を返す）
   web: {
     isAvailable: async () => ({ available: false, reason: 'web_not_supported' }),
@@ -380,3 +380,55 @@ export const WifiAware = registerPlugin<WifiAwarePlugin>('WifiAware', {
     addListener: async () => ({ remove: () => {} }),
   },
 })
+
+// Live and persisted events share the same handlers. Remove a durable row only after
+// the application handler has completed its database write successfully.
+const localHandlers = new Map<string, Set<(data: any) => any>>()
+export const WifiAware: WifiAwarePlugin = new Proxy(NativeWifiAware, {
+  get(target, property) {
+    if (property !== 'addListener') return Reflect.get(target, property)
+    return async (name: string, listener: (data: any) => any) => {
+      let set = localHandlers.get(name)
+      if (!set) { set = new Set(); localHandlers.set(name,set) }
+      set.add(listener)
+      const subscription = await (target.addListener as any)(name,listener)
+      return { remove: () => { set!.delete(listener); return subscription.remove() } }
+    }
+  },
+})
+let draining = false
+let again = false
+export async function drainLocalEvents(): Promise<void> {
+  if (Capacitor.getPlatform() !== 'android') return
+  if (draining) { again = true; return }
+  draining = true
+  try {
+    do {
+      again = false
+      const { events } = await (NativeWifiAware as any).drainLocalEvents()
+      let imported = 0
+      for (const event of events ?? []) {
+        const handlers = localHandlers.get(event.name)
+        if (!handlers?.size) continue
+        if (!event.eventId) {
+          // A consent dialog must not block text receipt import.
+          for (const h of handlers) void Promise.resolve(h(event.data)).catch(console.warn)
+          continue
+        }
+        for (const h of handlers) await h(event.data)
+        await (NativeWifiAware as any).acknowledgeLocalEvent({eventId:event.eventId})
+        imported++
+      }
+      if (imported >= 16) again = true
+    } while (again)
+  } finally { draining = false }
+}
+let pumpStarted = false
+export async function startLocalEventPump() {
+  if (Capacitor.getPlatform() !== 'android' || pumpStarted) return
+  pumpStarted = true
+  await (NativeWifiAware.addListener as any)('localEventsAvailable', () => { void drainLocalEvents().catch(console.warn) })
+  const { App } = await import('@capacitor/app')
+  await App.addListener('appStateChange', ({isActive}) => { if(isActive) void drainLocalEvents().catch(console.warn) })
+  await drainLocalEvents()
+}

@@ -16,6 +16,7 @@
  *   - 旧NIP-04・平文受理・enc/encvフラグは全削除。
  */
 
+import { canSendTextOverBle, isAttachmentContent, BLE_MAX_SEALED_TEXT_BYTES } from './localPayloadPolicy'
 import { bleService } from './bleService'
 import { debugLogger } from './debugLogger'
 import { sealForPeer, openFromPeer, isSealed } from './transportCrypto'
@@ -255,6 +256,10 @@ export class BleMessagingService {
     fallbackAddress: string, dstPubkey: string, t: BlePayloadType,
     plain: string, mid: string | undefined, toAllDevices: boolean,
   ): Promise<boolean> {
+    if (t === 'msg' && isAttachmentContent(plain)) {
+      debugLogger.warn('BLE', 'Attachment body rejected: Wi-Fi Aware transfer required')
+      return false
+    }
     const wireMid = mid ?? `${t}_${crypto.randomUUID()}`
     if (!transportPolicy.guard('ble', `ble_${t}`, `msg:${wireMid}`, dstPubkey)) return false
     let sealed: string
@@ -262,6 +267,10 @@ export class BleMessagingService {
       sealed = await sealForPeer(dstPubkey, plain)
     } catch (e: any) {
       debugLogger.error('BLE', `E2EE encrypt failed (t=${t}) — send aborted (fail-closed)`, e?.message)
+      return false
+    }
+    if (t === 'msg' && !canSendTextOverBle(plain, new TextEncoder().encode(sealed).length)) {
+      debugLogger.warn('BLE', `Text exceeds encrypted BLE limit (${BLE_MAX_SEALED_TEXT_BYTES}B); deferred`)
       return false
     }
     const payload: BlePayload = { v: BLE_PROTOCOL_VERSION, t, c: sealed, mid: wireMid }

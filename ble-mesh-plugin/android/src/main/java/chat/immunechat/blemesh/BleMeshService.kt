@@ -81,6 +81,31 @@ class BleMeshService(private val context: Context) {
             context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE)
                 .getBoolean(BLE_RUNTIME_ENABLED_KEY, false)
 
+        fun usesWakeScan(): Boolean = activeOwner?.wakeScanMode == true
+
+        fun enterBackgroundDiscovery(context: Context) {
+            val engine = activeOwner
+            if (engine == null) BleWakeReceiver.registerBackgroundScan(context)
+            else if (Looper.myLooper() == Looper.getMainLooper()) engine.useWakeScan()
+            else engine.mainHandler.post { engine.useWakeScan() }
+        }
+
+        fun resumeForegroundDiscovery() {
+            activeOwner?.let { engine -> engine.mainHandler.post {
+                if (engine.ownsBleEngine() && engine.wakeScanMode) {
+                    engine.wakeScanMode = false
+                    try { engine.startScanning(ScanPhase.DISCOVERY_BURST, "activity_resume") }
+                    catch (e: Exception) { engine.scheduleScanRecovery(5_000L, "resume_failed") }
+                }
+            } }
+        }
+
+        fun acceptWakeResults(results: List<ScanResult>) {
+            activeOwner?.let { engine -> engine.mainHandler.post {
+                if (engine.ownsBleEngine() && engine.wakeScanMode) results.forEach(engine::handleScanResult)
+            } }
+        }
+
         /** Restore the native engine after foreground-service process recreation. */
         fun restoreAndStart(context: Context): Boolean {
             val appContext = context.applicationContext
@@ -296,6 +321,7 @@ class BleMeshService(private val context: Context) {
     /** このインスタンスがプロセス内で唯一のBLEエンジン所有者か。 */
     private fun ownsBleEngine(): Boolean = started && activeOwner === this
     private enum class ScanPhase { STOPPED, DISCOVERY_BURST, LOW_POWER }
+    @Volatile private var wakeScanMode = false
     @Volatile private var scanActive = false
     @Volatile private var scanPhase = ScanPhase.STOPPED
     private var lastScanResultAt: Long = 0L
@@ -437,7 +463,7 @@ class BleMeshService(private val context: Context) {
         }
         val displacedOwner = synchronized(ownerLock) {
             if (activeOwner === this && started) {
-                BleWakeReceiver.unregisterBackgroundScan(context)
+                if (!wakeScanMode) BleWakeReceiver.unregisterBackgroundScan(context)
                 Log.d(TAG, "start() ignored: BLE mesh already active (engine=$engineId)")
                 onBleDebug?.invoke("startSkipped", "already_active engine=$engineId")
                 return true
@@ -490,6 +516,7 @@ class BleMeshService(private val context: Context) {
     @Synchronized
     private fun stopInternal(reason: String) {
         BackgroundDiagnostics.record(context, "ble_stop", "ble", detail = "engine=$engineId reason=$reason started=$started")
+        wakeScanMode = false
         val wasStarted = started
         started = false
         synchronized(ownerLock) {
@@ -1529,7 +1556,33 @@ class BleMeshService(private val context: Context) {
         else -> "不明なエラーコード=$code"
     }
 
+    private fun useWakeScan() {
+        if (!ownsBleEngine() || !isRuntimeEnabled(context) || wakeScanMode) return
+        scanModeTransitionRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanModeTransitionRunnable = null
+        scanRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanRecoveryRunnable = null
+        linkLossDiscoveryRunnable?.let { mainHandler.removeCallbacks(it) }
+        linkLossDiscoveryRunnable = null
+        try {
+            BleScanOwnership.startWake({ stopScanning("handoff_to_wake", strict = true) }) {
+                wakeScanMode = true
+                if (!BleWakeReceiver.registerBackgroundScan(context)) {
+                    wakeScanMode = false
+                    startScanning(ScanPhase.LOW_POWER, "wake_registration_failed")
+                }
+            }
+            BackgroundDiagnostics.record(context, "ble_scan_handoff", "ble", detail = "wake=$wakeScanMode engine=$engineId")
+        } catch (e: Exception) {
+            wakeScanMode = false
+            BackgroundDiagnostics.record(context, "ble_scan_handoff_failed", "ble", detail = e.javaClass.simpleName)
+            // Never add a second scanner if stopping the first one failed.
+            if (!scanActive) scheduleScanRecovery(5_000L, "handoff_failed")
+        }
+    }
+
     private fun startScanning(phase: ScanPhase, reason: String) {
+        if (wakeScanMode) return
         // サービスUUIDフィルタは維持し、起動直後だけLOW_LATENCY、その後は
         // Androidに無線のデューティ比を委ねるLOW_POWERへ切り替える。
         val filters = listOf(
@@ -1610,10 +1663,11 @@ class BleMeshService(private val context: Context) {
         }
     }
 
-    private fun stopScanning(reason: String) {
+    private fun stopScanning(reason: String, strict: Boolean = false) {
         if (!scanActive && scanPhase == ScanPhase.STOPPED) return
         if (scanActive) {
             try { bleScanner.stopScan(scanCallback) } catch (e: Exception) {
+                if (strict) throw e
                 Log.d(TAG, "stopScanning: stopScan threw (ignoring): ${e.message}")
             }
         }
@@ -1649,6 +1703,7 @@ class BleMeshService(private val context: Context) {
      * bitchatのwatchdog実装を参考にしている。
      */
     private fun restartScanning(reason: String) {
+        if (wakeScanMode) return
         val now = System.currentTimeMillis()
         if (now - lastScanStartAttemptAt < minScanStartIntervalMs) {
             val delay = minScanStartIntervalMs - (now - lastScanStartAttemptAt)
@@ -1707,7 +1762,7 @@ class BleMeshService(private val context: Context) {
                     "queued=$queued retryScheduled=${retryScheduledAddresses.size} " +
                     "cooldown=${retryCooldownUntil.size} retired=${retiredAddressUntil.size} " +
                     "physical=${deviceIdToAddress.size} server=${serverConnectedAddresses.size} " +
-                    "peers=${peerTable.size} scanActive=$scanActive phase=${scanPhase.name} " +
+                    "peers=${peerTable.size} scanActive=$scanActive wakeScan=$wakeScanMode phase=${scanPhase.name} " +
                     "window=$scanWindowId windowResults=$windowResults " +
                     "connectSuppressed=$suppressedConnectAttempts"
                 Log.d(TAG, "scan heartbeat: ${elapsed}ms since last result, total=$totalScanResultsSeen $stateDetail")
@@ -1730,7 +1785,7 @@ class BleMeshService(private val context: Context) {
                 // フィルタ付きでは「結果0件=相手不在(正常)」。従来の3分ごとの
                 // stop/startは開始頻度制限と余計な無線起動を招くため廃止し、
                 // onScanFailedまたは明確な停止状態だけを復旧する。
-                if (ownsBleEngine() && !scanActive && scanRecoveryRunnable == null) {
+                if (ownsBleEngine() && !wakeScanMode && !scanActive && scanRecoveryRunnable == null) {
                     scheduleScanRecovery(minScanStartIntervalMs, "heartbeat_scan_inactive")
                 }
 
@@ -1758,6 +1813,7 @@ class BleMeshService(private val context: Context) {
     // ============================================================
 
     private fun handleIncomingMessage(msg: MeshMessage, fromAddress: String) {
+        if (msg.type == MeshMessageType.MESSAGE && NativeDelivery.receive?.invoke(msg, fromAddress) == true) return
         val isNew = dedup.isNew(msg.msgId)
         if (msg.type == MeshMessageType.MESSAGE) {
             BackgroundDiagnostics.record(context, "native_receive", "ble", msg.msgId,

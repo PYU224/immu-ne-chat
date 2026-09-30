@@ -7,7 +7,7 @@
 
 Immu(ne)Chat is an experimental messenger for nearby Android devices, designed to make local communication possible when internet access is unreliable or unavailable. It uses Bluetooth Low Energy (BLE) and Wi-Fi Aware for nearby communication. Remote communication through Nostr relays requires internet access.
 
-**Current test version:** 0.1.0-alpha.2 (Android versionCode 3).
+**Current test version:** 0.1.0-alpha.3 (Android versionCode 4).
 
 <img src="sample.jpg" width="320" alt="Immu(ne)Chat screenshot">
 <img src="sample2.jpg" width="320" alt="Immu(ne)Chat screenshot">
