@@ -295,12 +295,12 @@ async function loadOgpForMessage(msg: Message, manual = false) {
 
 // トランスポート状態は useTransport から取得
 // 自端末がWiFi Aware対応 かつ 相手がWiFi Awareで発見済みの場合のみ 'wifiaware' 表示
-const currentTransport = computed<MessageTransport>(() => {
-  if (transport.wifiAwareReady.value && transport.peerCapabilities.get(peerPubkey.value)?.wifiAware) {
+const currentTransport = computed<MessageTransport | 'waiting'>(() => {
+  if (transportPolicy.isAllowed('aware') && transport.wifiAwareReady.value && transport.peerCapabilities.get(peerPubkey.value)?.wifiAware) {
     return 'wifiaware'
   }
-  if (isBleAvailable.value) return 'ble'
-  return 'nostr'
+  if (transportPolicy.isAllowed('ble') && isBleAvailable.value) return 'ble'
+  return transportPolicy.isAllowed('nostr') ? 'nostr' : 'waiting'
 })
 
 const transportColor = computed(() => {

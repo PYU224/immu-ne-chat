@@ -84,3 +84,11 @@ foreach ($name in @('LocalCipher', 'LocalOfferPolicy')) {
     & java -cp $classpath "chat.immunechat.app.${name}TestKt"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'android/app/src/main/java/chat/immunechat/app/AwareOperation.kt') `
+    (Join-Path $src 'BleScanRefresh.kt') `
+    (Join-Path $here 'LocalRecoveryTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp $classpath 'chat.immunechat.app.LocalRecoveryTestKt'
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

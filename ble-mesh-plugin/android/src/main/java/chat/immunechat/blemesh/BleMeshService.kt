@@ -92,7 +92,10 @@ class BleMeshService(private val context: Context) {
 
         fun resumeForegroundDiscovery() {
             activeOwner?.let { engine -> engine.mainHandler.post {
-                if (engine.ownsBleEngine() && engine.wakeScanMode) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val stale = shouldRefreshBleScan(now, engine.scanStartedElapsed,
+                    engine.lastActualResultElapsed, engine.scanActive)
+                if (engine.ownsBleEngine() && (engine.wakeScanMode || stale)) {
                     engine.wakeScanMode = false
                     try { engine.startScanning(ScanPhase.DISCOVERY_BURST, "activity_resume") }
                     catch (e: Exception) { engine.scheduleScanRecovery(5_000L, "resume_failed") }

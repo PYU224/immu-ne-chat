@@ -845,22 +845,34 @@ class WifiAwareEngine(val context: Context) {
         onReady: (WifiAwareSession) -> Unit,
         onFail:  () -> Unit,
     ) {
+        // attach finishes asynchronously: an outer try/catch cannot protect publish/subscribe.
+        fun fail(error: Exception) {
+            Log.w(TAG, "WiFi Aware discovery start rejected", error)
+            chat.immunechat.blemesh.BackgroundDiagnostics.record(context,
+                "aware_discovery_start_rejected", "aware", detail = error.javaClass.simpleName)
+            onFail()
+        }
+        fun ready(session: WifiAwareSession) {
+            runAwareOperation(::fail) { onReady(session) }
+        }
         val existing = awareSession
         if (existing != null) {
-            onReady(existing)
+            ready(existing)
             return
         }
         val mgr = awareManager ?: run { onFail(); return }
-        mgr.attach(object : AttachCallback() {
-            override fun onAttached(session: WifiAwareSession) {
-                awareSession = session
-                onReady(session)
-            }
-            override fun onAttachFailed() {
-                Log.e(TAG, "WiFi Aware attach failed")
-                onFail()
-            }
-        }, mainHandler)
+        runAwareOperation(::fail) {
+            mgr.attach(object : AttachCallback() {
+                override fun onAttached(session: WifiAwareSession) {
+                    awareSession = session
+                    ready(session)
+                }
+                override fun onAttachFailed() {
+                    Log.e(TAG, "WiFi Aware attach failed")
+                    onFail()
+                }
+            }, mainHandler)
+        }
     }
 
     // ── startPublish ─────────────────────────────────────────────────
