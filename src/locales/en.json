@@ -42,6 +42,7 @@
     "status_sent": "Sent",
     "status_delivered": "Delivered",
     "status_failed": "Failed",
+    "transport_waiting": "Waiting for local connection",
     "transport_nostr": "via Nostr",
     "transport_ble": "via Bluetooth",
     "transport_wifidirect": "via Wi-Fi Direct",

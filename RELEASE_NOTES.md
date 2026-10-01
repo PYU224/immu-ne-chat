@@ -1,3 +1,11 @@
+## 0.1.0-alpha.5
+
+- Prevent Wi-Fi Aware permission failures in asynchronous discovery callbacks from crashing BLE and the app.
+- Declare nearby Wi-Fi usage as neverForLocation; Wi-Fi is used for communication, not location derivation.
+- Refresh stalled BLE discovery when returning to the foreground; avoid restarting healthy scans.
+- Show waiting for local connection instead of Nostr when internet transport is disabled.
+- Device validation is required for background discovery and delivery.
+
 # 0.1.0-alpha.4
 
 Native local text receipt/ACK, BLE-coordinated NAN setup, consent-gated NAN attachments, durable inbox replay, and screen-independent transfer ownership. Update both devices. Physical-device background delivery remains to be verified. See [test procedure](docs/LOCAL_DELIVERY_ALPHA4_JA.md).
