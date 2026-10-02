@@ -92,3 +92,10 @@ foreach ($name in @('LocalCipher', 'LocalOfferPolicy')) {
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & java -cp $classpath 'chat.immunechat.app.LocalRecoveryTestKt'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $src 'BleConnectionProbe.kt') `
+    (Join-Path $here 'BleConnectionProbeTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp $classpath 'chat.immunechat.blemesh.BleConnectionProbeTestKt'
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

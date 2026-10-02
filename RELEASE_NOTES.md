@@ -1,3 +1,10 @@
+## 0.1.0-alpha.7
+
+- Wire manual discovery to a bounded native BLE discovery burst with request coalescing.
+- Validate existing GATT connections on foreground return with a serialized remote announce read; discard stale connections and rediscover.
+- Attempt one inexact recovery after task removal, log OS startup rejection, and offer tap-to-open recovery. OEM restrictions may prevent recovery; no guarantee after process termination.
+- Add native recovery/probe diagnostics and probe regression tests.
+
 ## 0.1.0-alpha.6
 
 - Fix long pasted drafts overflowing the chat footer: use a bounded three-line input with native vertical scrolling, keeping attachment/send buttons accessible. No truncation of message text.

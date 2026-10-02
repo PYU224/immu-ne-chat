@@ -151,6 +151,7 @@ class BleMeshPlugin : Plugin() {
 
     override fun handleOnResume() {
         super.handleOnResume()
+        BleRecoveryReceiver.cancel(context, "activity_resume")
         BleMeshService.resumeForegroundDiscovery()
         BackgroundDiagnostics.record(context, "activity_resume", detail = BackgroundDiagnostics.environment(context).toString())
     }
@@ -307,6 +308,14 @@ class BleMeshPlugin : Plugin() {
         val result = JSObject()
         result.put("success", success)
         if (success) call.resolve(result) else call.reject("Failed to start BLE mesh")
+    }
+
+    @PluginMethod
+    fun requestDiscovery(call: PluginCall) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            val result = JSObject().put("success", service.requestDiscovery())
+            call.resolve(result)
+        }
     }
 
     @PluginMethod

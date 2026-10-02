@@ -111,6 +111,7 @@ export interface BleMeshPlugin {
   initialize(options: InitializeOptions): Promise<void>
   /** BLEメッシュを開始（アドバタイズ＋スキャン） */
   start(): Promise<StartResult>
+  requestDiscovery(): Promise<StartResult>
   /** BLEメッシュを停止 */
   stop(): Promise<void>
   /** 特定デバイスにメッセージ送信（GATT Write） */

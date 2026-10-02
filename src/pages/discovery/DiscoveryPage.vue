@@ -4,7 +4,7 @@
       <ion-toolbar>
         <ion-title>{{ t('discovery.title') }}</ion-title>
         <ion-buttons slot="end">
-          <ion-button @click="scan" :disabled="scanning">
+          <ion-button @click="scan(true)" :disabled="scanning">
             <ion-icon :icon="refreshOutline" />
           </ion-button>
         </ion-buttons>
@@ -128,7 +128,7 @@
       <div v-else class="empty-state">
         <ion-icon :icon="peopleOutline" class="empty-icon" />
         <p>{{ scanning ? t('ui.searching') : t('discovery.no_peers') }}</p>
-        <ion-button v-if="!scanning" fill="outline" @click="scan">
+        <ion-button v-if="!scanning" fill="outline" @click="scan(true)">
           <ion-icon :icon="refreshOutline" slot="start" /> {{ t('ui.rescan') }} </ion-button>
       </div>
     </ion-content>
@@ -499,7 +499,7 @@ async function blockPeer() {
 //  WiFi Aware → BLE → Nostr の順に並列起動し、
 //  近い範囲から順に結果を表示
 // ════════════════════════════════════════════════
-async function scan() {
+async function scan(manual = false) {
   // 子コンポーネントのonMountedはApp.vueのsettings読み込み完了前に走り得る。
   // policy確定前は既定値autoでNostrへ出ず、ここで必ず起動設定を待つ。
   if (!transportPolicy.isConfigured()) {
@@ -636,12 +636,13 @@ async function scan() {
     } catch(e: any) { layerStatus.nostr = 'idle'; debugLogger.error('APP', 'Nostr scan error', e?.message) }
   }
 
+  if (manual) await bleService.requestDiscovery()
   debugLogger.info('APP', '=== scan() END ===')
   scanning.value = false
 }
 
 async function refresh(event: { target: { complete: () => void } }) {
-  await scan()
+  await scan(true)
   event.target.complete()
 }
 
