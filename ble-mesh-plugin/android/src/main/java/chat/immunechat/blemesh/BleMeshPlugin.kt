@@ -312,7 +312,7 @@ class BleMeshPlugin : Plugin() {
 
     @PluginMethod
     fun requestDiscovery(call: PluginCall) {
-        activity.runOnUiThread {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
             val result = JSObject().put("success", service.requestDiscovery())
             call.resolve(result)
         }
