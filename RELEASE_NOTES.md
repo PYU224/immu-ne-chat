@@ -1,3 +1,7 @@
+## 0.1.0-alpha.6
+
+- Fix long pasted drafts overflowing the chat footer: use a bounded three-line input with native vertical scrolling, keeping attachment/send buttons accessible. No truncation of message text.
+
 ## 0.1.0-alpha.5
 
 - Prevent Wi-Fi Aware permission failures in asynchronous discovery callbacks from crashing BLE and the app.

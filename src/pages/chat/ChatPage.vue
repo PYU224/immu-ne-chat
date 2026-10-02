@@ -150,8 +150,8 @@
           <ion-textarea
             v-model="inputText"
             :placeholder="t('chat.placeholder')"
-            :rows="1"
-            :auto-grow="true"
+            :rows="3"
+            :auto-grow="false"
             class="message-input"
             @keydown.enter.exact="onEnterKey"
           />
@@ -1104,10 +1104,19 @@ ion-footer { background: #1c1c1e; }
   --padding-end: 14px;
   --padding-top: 8px;
   --padding-bottom: 8px;
-  max-height: 120px;
+  min-width: 0;
   border: 1px solid #3a3a3c;
   border-radius: 20px;
   font-size: 0.95rem;
+}
+/* Ionic auto-grow expands an internal grid beyond a host max-height.
+   Bound the editable native textarea itself and let it scroll. */
+.message-input :deep(.native-textarea) {
+  max-height: 120px;
+  max-height: min(120px, 25dvh);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  resize: none;
 }
 /* ボタン: 適度なサイズに縮小 */
 .attach-btn {
