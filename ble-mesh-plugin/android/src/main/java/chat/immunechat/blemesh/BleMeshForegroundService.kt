@@ -45,6 +45,7 @@ class BleMeshForegroundService : Service() {
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, buildNotification())
+        BleRecoveryReceiver.cancel(this, "foreground_service_started")
         val restored = try {
             BleMeshService.restoreAndStart(applicationContext)
         } catch (e: Exception) {
@@ -73,6 +74,7 @@ class BleMeshForegroundService : Service() {
         super.onTaskRemoved(rootIntent)
         // Keep native GATT delivery but leave a process-independent discovery registration.
         BleMeshService.enterBackgroundDiscovery(applicationContext)
+        BleRecoveryReceiver.schedule(applicationContext)
     }
 
     private fun createNotificationChannel() {
@@ -122,4 +124,3 @@ class BleMeshForegroundService : Service() {
         }
     }
 }
-

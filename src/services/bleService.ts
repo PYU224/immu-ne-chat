@@ -316,6 +316,17 @@ export class BleService {
     }
   }
 
+  async requestDiscovery(): Promise<void> {
+    if (!this.initialized || !transportPolicy.isAllowed('ble')) return
+    try {
+      const { success } = await BleMesh.requestDiscovery()
+      debugLogger.info('BLE', 'Manual discovery requested', `success=${success}`)
+      await this.refreshConnectedPeers()
+    } catch (e: any) {
+      debugLogger.warn('BLE', 'Manual discovery failed', e?.message ?? String(e))
+    }
+  }
+
   /**
    * WebView停止中にネイティブSQLiteへ退避された暗号化メッセージを再配送する。
    * JSハンドラが正常完了した行だけ削除し、例外時は次回起動へ残す。

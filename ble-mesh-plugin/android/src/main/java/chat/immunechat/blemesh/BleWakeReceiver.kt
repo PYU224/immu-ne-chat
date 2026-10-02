@@ -140,7 +140,7 @@ class BleWakeReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun showWakeNotification(context: Context) {
+    fun showWakeNotification(context: Context, recovery: Boolean = false) {
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -161,16 +161,18 @@ class BleWakeReceiver : BroadcastReceiver() {
             )
             val notification = NotificationCompat.Builder(context, WAKE_CHANNEL_ID)
                 .setContentTitle("ImmuneChat")
-                .setContentText(AppLanguage.text(context, R.string.ic_nearby_device))
+                .setContentText(AppLanguage.text(context, if (recovery) R.string.ic_recovery_required else R.string.ic_nearby_device))
                 .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .build()
             NotificationManagerCompat.from(context).notify(WAKE_NOTIFICATION_ID, notification)
+            BackgroundDiagnostics.record(context, "wake_notification_submitted", "ble", detail = "recovery=$recovery")
         } catch (e: Exception) {
+            BackgroundDiagnostics.record(context, "wake_notification_failed", "ble", detail = e.javaClass.simpleName)
             Log.w(TAG, "showWakeNotification failed: ${e.message}")
         }
     }
 }
-

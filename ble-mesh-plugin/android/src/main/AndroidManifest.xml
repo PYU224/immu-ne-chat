@@ -54,6 +54,8 @@
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
     <application>
+        <receiver android:name="chat.immunechat.blemesh.BleRecoveryReceiver"
+            android:enabled="true" android:exported="false" />
         <!-- BLEメッシュフォアグラウンドサービス（Android 14対応） -->
         <service
             android:name="chat.immunechat.blemesh.BleMeshForegroundService"

@@ -8,4 +8,5 @@
     <string name="ic_wake_channel">Nearby device discovery</string>
     <string name="ic_nearby_device">A nearby device was detected. Tap to open.</string>
     <string name="ic_request_channel">Connection requests</string>
+    <string name="ic_recovery_required">Local reception could not restart. Tap to open ImmuneChat.</string>
 </resources>

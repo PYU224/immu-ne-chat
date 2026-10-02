@@ -8,4 +8,5 @@
     <string name="ic_wake_channel">近くのピア検知</string>
     <string name="ic_nearby_device">近くにピアを検知しました。タップして開く</string>
     <string name="ic_request_channel">接続リクエスト</string>
+    <string name="ic_recovery_required">ローカル通信の待受を再開できませんでした。タップしてImmuneChatを開いてください。</string>
 </resources>

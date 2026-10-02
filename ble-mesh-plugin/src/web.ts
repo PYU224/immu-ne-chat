@@ -28,6 +28,7 @@ export class BleMeshWeb extends WebPlugin implements BleMeshPlugin {
     return { success: false }
   }
   async stop(): Promise<void> {}
+  async requestDiscovery(): Promise<StartResult> { return { success: false } }
   async send(_options: SendOptions): Promise<void> {}
   async broadcast(_options: BroadcastOptions): Promise<void> {}
   async getConnectedPeers() {

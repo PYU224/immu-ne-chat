@@ -79,3 +79,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.app.LocalOfferPolicyTestKt
   "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleScanRefresh.kt" \
   "$script_dir/LocalRecoveryTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.LocalRecoveryTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleConnectionProbe.kt" \
+  "$script_dir/BleConnectionProbeTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleConnectionProbeTestKt

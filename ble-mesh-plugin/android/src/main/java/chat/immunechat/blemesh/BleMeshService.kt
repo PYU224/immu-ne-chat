@@ -92,6 +92,7 @@ class BleMeshService(private val context: Context) {
 
         fun resumeForegroundDiscovery() {
             activeOwner?.let { engine -> engine.mainHandler.post {
+                engine.validateExistingConnections()
                 val now = android.os.SystemClock.elapsedRealtime()
                 val stale = shouldRefreshBleScan(now, engine.scanStartedElapsed,
                     engine.lastActualResultElapsed, engine.scanActive)
@@ -224,6 +225,87 @@ class BleMeshService(private val context: Context) {
     private val connectionReservations = ConcurrentHashMap.newKeySet<String>()
     /** MTU・service discovery・announce readまで完了した送信可能な接続。 */
     private val readyClientAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val pendingProbes = ConcurrentHashMap<BluetoothGatt, BleConnectionProbe>()
+    private val validatingConnections = ConcurrentHashMap.newKeySet<BluetoothGatt>()
+    private var lastValidationElapsed = -30_000L
+    private var lastManualScanElapsed = -30_000L
+
+    /** Called on the main thread; user requests never become a background polling loop. */
+    fun requestDiscovery(): Boolean {
+        if (!ownsBleEngine()) return false
+        val now = android.os.SystemClock.elapsedRealtime()
+        validateExistingConnections()
+        if (now - lastManualScanElapsed < 30_000L ||
+            (scanActive && now - scanStartedElapsed < 30_000L)) {
+            BackgroundDiagnostics.record(context, "manual_scan_coalesced", "ble")
+            return true
+        }
+        lastManualScanElapsed = now
+        wakeScanMode = false
+        return try {
+            startScanning(ScanPhase.DISCOVERY_BURST, "manual_rescan")
+            true
+        } catch (e: Exception) {
+            BackgroundDiagnostics.record(context, "manual_scan_failed", "ble", detail = e.javaClass.simpleName)
+            scheduleScanRecovery(5_000L, "manual_rescan_failed")
+            false
+        }
+    }
+
+    /** Read the remote application's announce characteristic, not controller RSSI.
+     * Share the write lock so probing cannot overlap an outgoing GATT write. */
+    private fun validateExistingConnections() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!ownsBleEngine() || now - lastValidationElapsed < 30_000L) return
+        lastValidationElapsed = now
+        val candidates = connectedClients.values.filter {
+            readyClientAddresses.contains(it.device.address) && validatingConnections.add(it)
+        }
+        if (candidates.isEmpty()) return
+        Thread({
+            for (gatt in candidates) {
+                val address = gatt.device.address
+                val probe = BleConnectionProbe(addressToPubkey[address])
+                var attempted = false
+                try {
+                    synchronized(gattWriteLocks.computeIfAbsent(address) { Any() }) {
+                        if (ownsBleEngine() && connectedClients[address] === gatt) {
+                            val char = gatt.services.filter { it.uuid == BleUuids.SERVICE }
+                                .maxByOrNull { it.instanceId }?.getCharacteristic(BleUuids.CHAR_ANNOUNCE)
+                            pendingProbes[gatt] = probe
+                            BackgroundDiagnostics.record(context, "ble_probe_started", "ble")
+                            @Suppress("DEPRECATION")
+                            val accepted = char != null && gatt.readCharacteristic(char)
+                            attempted = accepted || char == null
+                            if (accepted) probe.await(5_000L)
+                            pendingProbes.remove(gatt, probe)
+                        }
+                    }
+                } catch (_: Exception) {
+                    attempted = true
+                } finally {
+                    pendingProbes.remove(gatt, probe)
+                }
+                val shouldReset = attempted && !probe.valid
+                mainHandler.post {
+                    validatingConnections.remove(gatt)
+                    if (ownsBleEngine() && connectedClients[address] === gatt) {
+                        BackgroundDiagnostics.record(context, "ble_probe_finished", "ble",
+                            detail = "attempted=$attempted valid=${probe.valid}")
+                        if (shouldReset) {
+                            resetManagedConnection(address, "probe_failed")
+                            removeAddressFromRouting(address, notifyLost = true)
+                            connectAttempts.remove(address)
+                            scheduleLinkLossDiscoveryBurst("probe_failed")
+                        } else {
+                            // A busy GATT is deferred, not declared dead.
+                            peerTable[address]?.let { onPeerFound?.invoke(it) }
+                        }
+                    }
+                }
+            }
+        }, "ble-connection-check").apply { isDaemon = true }.start()
+    }
     /** announce read後、CCCD write完了を待っているGATT。ここが空になるまで送信可能ではない。 */
     private val pendingReadyDescriptors =
         ConcurrentHashMap<BluetoothGatt, BluetoothGattDescriptor>()
@@ -510,6 +592,7 @@ class BleMeshService(private val context: Context) {
     }
 
     fun stop() {
+        BleRecoveryReceiver.cancel(context, "explicit_stop")
         context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(BLE_RUNTIME_ENABLED_KEY, false)
             .apply()
@@ -1228,6 +1311,17 @@ class BleMeshService(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            pendingProbes[gatt]?.let { probe ->
+                if (characteristic.uuid == BleUuids.CHAR_ANNOUNCE) {
+                    @Suppress("DEPRECATION")
+                    val msg = characteristic.value?.let { MeshMessage.fromBytes(it) }
+                    probe.complete(status == BluetoothGatt.GATT_SUCCESS &&
+                        msg?.type == MeshMessageType.ANNOUNCE, msg?.srcPubkey)
+                    return
+                }
+            }
+            // The worker may have timed out and posted cleanup to the main thread.
+            if (validatingConnections.contains(gatt)) return
             if (connectedClients[gatt.device.address] !== gatt) {
                 onBleDebug?.invoke("staleGattCallbackIgnored",
                     "addr=${gatt.device.address} callback=read")
@@ -1390,7 +1484,9 @@ class BleMeshService(private val context: Context) {
             override fun run() {
                 val address = gatt.device.address
                 if (connectedClients[address] === gatt && readyClientAddresses.contains(address)) {
-                    traceSection("IC_BLE_READ_RSSI") { gatt.readRemoteRssi() }
+                    if (!validatingConnections.contains(gatt)) {
+                        traceSection("IC_BLE_READ_RSSI") { gatt.readRemoteRssi() }
+                    }
                     mainHandler.postDelayed(this, 5000)
                 }
             }
@@ -2173,7 +2269,8 @@ class BleMeshService(private val context: Context) {
 
     fun getConnectedPeersSortedByDistance(): List<DiscoveredPeer> {
         return peerTable.values
-            .filter { readyClientAddresses.contains(it.deviceAddress) }
+            .filter { readyClientAddresses.contains(it.deviceAddress) &&
+                connectedClients[it.deviceAddress]?.let { gatt -> !validatingConnections.contains(gatt) } == true }
             .sortedBy { it.estimatedDistanceMeters() }
     }
 
@@ -2204,4 +2301,3 @@ class BleMeshService(private val context: Context) {
     }
 
 }
-
