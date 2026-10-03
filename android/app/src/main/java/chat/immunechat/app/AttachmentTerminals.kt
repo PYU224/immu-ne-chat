@@ -24,3 +24,15 @@ internal fun requireAttachmentReceipt(protocolVersion: Int, receipt: Int) {
         throw java.io.IOException("receiver did not confirm verified attachment")
     }
 }
+
+
+/** The receiver keeps its NAN request alive until this confirmation is read (or timeout).
+ * Old senders half-close before the receipt: EOF remains a compatible receiver fallback.
+ */
+internal const val ATTACHMENT_RECEIPT_SEEN = 0x07
+internal fun confirmAttachmentReceipt(output: java.io.OutputStream) {
+    output.write(ATTACHMENT_RECEIPT_SEEN)
+    output.flush()
+}
+internal fun awaitAttachmentReceiptSeen(input: java.io.InputStream): Boolean =
+    input.read() == ATTACHMENT_RECEIPT_SEEN

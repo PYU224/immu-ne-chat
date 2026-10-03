@@ -1,3 +1,10 @@
+## 0.1.0-alpha.8
+
+- Keep the receiving NAN data path until the sender confirms reading the verified-file receipt (bounded wait); never treat EOF alone as attachment success.
+- Return authenticated text receipts over the inbound BLE notification connection, with negotiated-MTU chunking and bounded retries when no return route is ready.
+- Fix native delivery receipts being ignored for outgoing messages stored with an empty sender. Bind receipts to the authenticated peer and prevent late send failures from downgrading delivered messages.
+- Add receipt diagnostics and regressions for stream completion ordering, BLE notification framing, and delivery status.
+
 ## 0.1.0-alpha.7
 
 - Wire manual discovery to a bounded native BLE discovery burst with request coalescing.

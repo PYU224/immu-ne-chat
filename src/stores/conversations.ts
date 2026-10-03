@@ -477,21 +477,29 @@ export const useConversationsStore = defineStore('conversations', () => {
    * ACK受信処理（BleMeshPlugin から MSG_ACK を受け取ったときに呼ぶ）
    * @param ackedMsgId 元メッセージのID（MeshMessage.payload に入っている）
    */
-  async function handleAck(ackedMsgId: string) {
-    if (!ackWaitingMap.value.has(ackedMsgId)) return
-    const entry = ackWaitingMap.value.get(ackedMsgId)!
-    ackWaitingMap.value.delete(ackedMsgId)
-    await _saveAckWaiting()
-
-    // メッセージステータスを delivered に更新
-    const conv = getOrCreateConversation(entry.peerPublicKey)
+  async function handleAck(ackedMsgId: string, authenticatedPeer?: string, selfPubkey?: string) {
+    const entry = ackWaitingMap.value.get(ackedMsgId)
+    if (authenticatedPeer && entry && entry.peerPublicKey !== authenticatedPeer) return
+    const peer = authenticatedPeer ?? entry?.peerPublicKey
+    if (!peer) return
+    const conv = getConversationByPeer(peer)
+    if (!conv) return
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === ackedMsgId)
-    if (msg) {
-      msg.status = 'delivered' as any
-      await _saveMessages(conv.id, msgs)
-      debugLogger.success('APP', `ACK received: msg delivered to ${entry.peerPublicKey.slice(0,16)}`)
+    if (!msg) return
+    // Locally created outgoing messages use an empty sender until account export.
+    // Bind a native authenticated receipt to both the conversation and its recipient.
+    if (authenticatedPeer) {
+      const sender = msg.senderPublicKey ?? msg.senderPubkey
+      const recipient = msg.recipientPublicKey ?? msg.recipientPubkey
+      if (recipient !== peer || (sender !== '' && sender !== selfPubkey)) return
     }
+    msg.status = 'delivered'
+    // Persist delivery before removing retry state, including late receipts after expiry.
+    await _saveMessages(conv.id, msgs)
+    ackWaitingMap.value.delete(ackedMsgId)
+    await _saveAckWaiting()
+    debugLogger.success('APP', `ACK received: msg delivered to ${peer.slice(0,16)}`)
   }
 
   /**
@@ -671,7 +679,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     const conv = getOrCreateConversation(peerPublicKey)
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === messageId)
-    if (!msg) return
+    if (!msg || msg.status === 'delivered') return
 
     if (_pendingRetentionMs <= 0) {
       // 「なし（保留しない)」設定: 保留せず失敗のまま

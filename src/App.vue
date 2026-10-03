@@ -816,9 +816,7 @@ async function initializeWithAccount(acc: any) {
     ], () => { void syncLocal().catch(e => debugLogger.error('TRANSPORT','native configuration failed',String(e))) }, {deep:true})
     await (WifiAware.addListener as any)('localText', handleBleMessage)
     await (WifiAware.addListener as any)('localAck', async (data: {peerId:string;mid:string}) => {
-      const conv = conversationsStore.getConversationByPeer(data.peerId)
-      if (!conv || !conversationsStore.getMessages(conv.id).some(m => m.id === data.mid && m.senderPublicKey === acc.publicKey)) return
-      await conversationsStore.handleAck(data.mid)
+      await conversationsStore.handleAck(data.mid, data.peerId, acc.publicKey)
     })
 
     // 全トランスポート失敗時のハンドラ(モジュール単一スロット)。
