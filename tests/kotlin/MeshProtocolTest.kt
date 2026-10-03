@@ -103,6 +103,22 @@ fun main() {
         check("t!=mc は拒否", ChunkPacket.fromBytes("{\"t\":\"xx\"}".toByteArray()) == null)
     }
 
+    println("\n[M10] notification packets obey negotiated MTU and reassemble")
+    run {
+        val bytes = ByteArray(1500) { (it % 251).toByte() }
+        for (mtu in listOf(128, 247, 517)) {
+            val packets = notificationPackets(bytes, mtu)!!
+            check("MTU $mtu bound", packets.all { it.size <= minOf(mtu-3, 509) })
+            val assembler = ChunkAssembler()
+            var result: ByteArray? = null
+            packets.forEach { result = assembler.add(ChunkPacket.fromBytes(it)!!) ?: result }
+            check("MTU $mtu reassembly", result?.contentEquals(bytes) == true)
+        }
+        check("small payload remains intact", notificationPackets(byteArrayOf(1,2),23)!!.single().contentEquals(byteArrayOf(1,2)))
+        check("minimum MTU defers rather than truncates", notificationPackets(bytes,23) == null)
+    }
+
     println("\n──────────────\n  PASS $pass / FAIL $fail\n")
     if (fail > 0) kotlin.system.exitProcess(1)
 }
+

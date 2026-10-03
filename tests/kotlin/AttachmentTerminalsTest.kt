@@ -19,5 +19,36 @@ fun main() {
         check(failed) { "EOF, timeout or rejection must not complete a v2 attachment" }
     }
     requireAttachmentReceipt(1, -1)
+    // Two connected streams model both directions without Android or a network permission.
+    val receiptInput = java.io.PipedInputStream()
+    val receiptOutput = java.io.PipedOutputStream(receiptInput)
+    val confirmInput = java.io.PipedInputStream()
+    val confirmOutput = java.io.PipedOutputStream(confirmInput)
+    val readReceipt = java.util.concurrent.CountDownLatch(1)
+    val receiverDone = java.util.concurrent.CountDownLatch(1)
+    val error = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+    val receiver = Thread {
+        try {
+            receiptOutput.write(ATTACHMENT_VERIFIED_RECEIPT)
+            receiptOutput.flush()
+            check(awaitAttachmentReceiptSeen(confirmInput))
+            check(readReceipt.count == 0L)
+        } catch (e: Throwable) { error.set(e) }
+        finally { receiverDone.countDown() }
+    }.apply { isDaemon = true; start() }
+    try {
+        requireAttachmentReceipt(2, receiptInput.read())
+        check(receiverDone.count == 1L) { "receiver released before sender confirmation" }
+        readReceipt.countDown()
+        confirmAttachmentReceipt(confirmOutput)
+        check(receiverDone.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        error.get()?.let { throw it }
+    } finally {
+        receiptInput.close(); receiptOutput.close(); confirmInput.close(); confirmOutput.close()
+        receiver.join(2_000)
+    }
+    check(!awaitAttachmentReceiptSeen(java.io.ByteArrayInputStream(byteArrayOf()))) // old sender EOF
+    check(!awaitAttachmentReceiptSeen(java.io.ByteArrayInputStream(byteArrayOf(0))))
     println("PASS attachment terminals: cancellation/complete ordering, duplicate, peer isolation, expiry")
 }
+

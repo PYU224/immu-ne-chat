@@ -48,6 +48,10 @@ class LocalRuntime private constructor(private val context: Context) {
     private val sending=mutableMapOf<String,Sending>()
     private val negotiations=mutableMapOf<String,Pair<String,Long>>()
     private val recentControl=mutableMapOf<String,Long>()
+    private val receiptWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val pendingReceipts = mutableSetOf<String>()
+    private val receiptWakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:text-receipt").apply { setReferenceCounted(false) }
     private var tickScheduled=false
     private val self get()=config.optString("pubkey")
     private fun allowed(route:String)=config.optJSONObject("enabled")?.optBoolean(route)==true
@@ -133,14 +137,57 @@ class LocalRuntime private constructor(private val context: Context) {
         if(env.optInt("v")!=4)return false
         if(msg.dstPubkey!=self)return false
         if(!allowed("ble"))return true
-        handler.post { try { receive(msg.srcPubkey,env.getString("c"),"ble") }catch(e:Exception){diag("local_receive_rejected",detail=e.javaClass.simpleName)} }
+        handler.post { try { receive(msg.srcPubkey,env.getString("c"),"ble",address) }catch(e:Exception){diag("local_receive_rejected",detail=e.javaClass.simpleName)} }
         return true
     }
     private fun persist(name:String,data:JSONObject,id:String) {
         val fresh=store.put(id,JSONObject().put("name",name).put("data",data))
         sink?.invoke("localEventsAvailable",JSObject())
     }
-    private fun receive(peer:String,sealed:String,route:String) {
+    private fun queueReceipt(peer:String,mid:String,address:String?) {
+        val account = self
+        val id = "$account:$peer:$mid"
+        if (pendingReceipts.size >= 128 || !pendingReceipts.add(id)) return
+        fun attempt(number:Int) {
+            if (self != account || peerKey(peer) == null || (!allowed("ble") && !allowed("aware"))) {
+                pendingReceipts.remove(id); return
+            }
+            val body = JSONObject().put("t","ack").put("mid",mid)
+            val sealed = controlCipher(peer,body)
+            receiptWorker.execute {
+                var via = "none"
+                val ok = try {
+                    // Hold only during the actual return attempt, never during retry backoff.
+                    receiptWakeLock.acquire(15_000)
+                    if (self != account || !allowed("ble")) false
+                    else {
+                        val service = BleMeshService.getOrCreate(context)
+                        val msg = MeshMessage(ttl=3,type=MeshMessageType.MESSAGE,srcPubkey=account,dstPubkey=peer,
+                            payload=JSONObject().put("v",4).put("c",sealed).toString())
+                        if (address != null && service.sendReplyToAddress(address,msg)) { via="ble_reply"; true }
+                        else if (sendBle(peer,sealed)) { via="ble_write"; true } else false
+                    }
+                } catch (_: Exception) { false }
+                finally { if (receiptWakeLock.isHeld) receiptWakeLock.release() }
+                handler.post {
+                    if (self != account) { pendingReceipts.remove(id); return@post }
+                    diag("text_receipt_attempt",mid,"attempt=$number route=$via sent=$ok")
+                    if (ok) pendingReceipts.remove(id)
+                    else if (allowed("aware") && engine?.hasPeer(peer)==true && sendControl(peer,body)) {
+                        diag("text_receipt_aware_scheduled",mid);pendingReceipts.remove(id)
+                    } else if (number < 4) {
+                        val delay = longArrayOf(2_000,5_000,10_000,30_000)[number]
+                        handler.postDelayed({ attempt(number+1) },delay)
+                    } else {
+                        pendingReceipts.remove(id)
+                        diag("text_receipt_deferred",mid,"no return route; duplicate text will retry")
+                    }
+                }
+            }
+        }
+        attempt(0)
+    }
+    private fun receive(peer:String,sealed:String,route:String,address:String?=null) {
         val key=peerKey(peer)?:return
         val body=JSONObject(LocalCipher.open(key,peer,self,sealed))
         val t=body.getString("t")
@@ -152,7 +199,7 @@ class LocalRuntime private constructor(private val context: Context) {
             val id="text:$peer:$mid"
             val fresh=store.put(id,JSONObject().put("name","localText").put("data",JSONObject().put("fromPubkey",peer).put("content",text).put("mid",mid).put("ts",System.currentTimeMillis()).put("transport",if(route=="aware")"wifiaware" else "ble").put("nativeReceipt",true)))
             // A receipt is only sent after durable storage; duplicates can retry a lost receipt.
-            sendControl(peer,JSONObject().put("t","ack").put("mid",mid))
+            queueReceipt(peer,mid,address)
             if(fresh){MessageNotifier.notifyNewMessage(context,peer,route,mid);sink?.invoke("localEventsAvailable",JSObject())}
             diag("native_text_saved",mid,"route=$route duplicate=${!fresh}")
             return
@@ -160,6 +207,7 @@ class LocalRuntime private constructor(private val context: Context) {
         if(t=="ack") {
             require(mid.matches(Regex("[A-Za-z0-9_.:-]{1,96}")))
             persist("localAck",JSONObject().put("peerId",peer).put("mid",mid),"ack:$peer:$mid")
+            diag("text_receipt_received",mid,"route=$route")
             return
         }
         require(kotlin.math.abs(System.currentTimeMillis()-body.getLong("issued"))<120_000)

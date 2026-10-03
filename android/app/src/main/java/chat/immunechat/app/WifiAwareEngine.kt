@@ -2106,7 +2106,7 @@ class WifiAwareEngine(val context: Context) {
 
                     // 送信方向だけ閉じる。これで相手のreadFullyがEOFで満たされる。
                     // ソケット本体はまだ閉じない(相手が読み終える前にRSTになるため)。
-                    sock.shutdownOutput()
+                    if (out.protocolVersion != 2) sock.shutdownOutput()
 
                     // 相手が読み切ってcloseするまで待つ。EOF(-1)が返れば完了。
                     // ここで待たずに抜けると client.use{} の close が走り、
@@ -2126,6 +2126,12 @@ class WifiAwareEngine(val context: Context) {
                     }
                     // A cancelled receiver also closes TCP. EOF alone is not success for v2.
                     requireAttachmentReceipt(out.protocolVersion, ack)
+                    if (out.protocolVersion == 2) {
+                        // We already have the verified receipt. Failure to confirm it back must
+                        // not downgrade delivery; the receiver also has a bounded wait.
+                        try { confirmAttachmentReceipt(sock.getOutputStream()) }
+                        catch (e: IOException) { Log.w(TAG, "receipt confirmation lost gid=$gid", e) }
+                    }
                     Log.i(TAG, "sendFile: peer closed (ack=$ack) gid=$gid")
                     mainHandler.post {
                         notifyListeners("fileProgress", JSObject()
@@ -2307,6 +2313,10 @@ class WifiAwareEngine(val context: Context) {
                         try {
                             sck.getOutputStream().write(ATTACHMENT_VERIFIED_RECEIPT)
                             sck.getOutputStream().flush()
+                            fileDiagnostic(inc.gid, inc.peerId, "receipt_sent_native", "incoming")
+                            sck.soTimeout = 5_000
+                            val seen = awaitAttachmentReceiptSeen(dis)
+                            fileDiagnostic(inc.gid, inc.peerId, "receipt_confirmation_native", "incoming", "seen=$seen")
                         } catch (e: IOException) {
                             // The verified file is already saved; receipt loss must not hide it locally.
                             fileDiagnostic(inc.gid, inc.peerId, "receipt_send_failed", "incoming",

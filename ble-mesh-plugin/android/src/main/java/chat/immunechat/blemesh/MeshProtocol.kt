@@ -283,3 +283,20 @@ data class DiscoveredPeer(
 
 // JSObject拡張（Capacitorとの橋渡し）
 typealias JSObject = com.getcapacitor.JSObject
+
+/** JSON chunk framing used by existing clients, bounded by the negotiated ATT payload. */
+internal fun notificationPackets(bytes: ByteArray, mtu: Int): List<ByteArray>? {
+    val limit = (mtu - 3).coerceAtMost(509)
+    if (bytes.size <= limit) return listOf(bytes)
+    val group = UUID.randomUUID().toString()
+    // Minimum MTU cannot hold this protocol's JSON header. Retain/retry the receipt
+    // through the ordinary client route instead of sending truncated notifications.
+    for (size in minOf(300, bytes.size) downTo 1) {
+        val chunks = bytes.toList().chunked(size)
+        if (chunks.size > ChunkAssembler.MAX_CHUNKS) continue
+        val packets = chunks.mapIndexed { i, data -> ChunkPacket(group, i, chunks.size,
+            android.util.Base64.encodeToString(data.toByteArray(), android.util.Base64.NO_WRAP)).toBytes() }
+        if (packets.all { it.size <= limit }) return packets
+    }
+    return null
+}

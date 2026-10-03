@@ -645,6 +645,11 @@ class BleMeshService(private val context: Context) {
         synchronized(connectQueueLock) { connectQueue.clear() }
         queuedAddresses.clear()
         serverConnectedAddresses.clear()
+        serverSubscribers.clear()
+        serverMtus.clear()
+        pendingServerNotifications.values.forEach { it.completed.countDown() }
+        pendingServerNotifications.clear()
+        failedNotificationAddresses.clear()
         retryScheduledAddresses.clear()
         retryCooldownUntil.clear()
         connectAttempts.clear()
@@ -739,8 +744,23 @@ class BleMeshService(private val context: Context) {
                 serverConnectedAddresses.add(device.address)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 serverConnectedAddresses.remove(device.address)
+                serverSubscribers.remove(device.address)
+                serverMtus.remove(device.address)
+                failedNotificationAddresses.remove(device.address)
+                pendingServerNotifications.remove(device.address)?.completed?.countDown()
             }
             emitConnectionMetrics("server_state_$newState")
+        }
+
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            serverMtus[device.address] = mtu
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            pendingServerNotifications.remove(device.address)?.let {
+                it.status = status
+                it.completed.countDown()
+            }
         }
 
         override fun onCharacteristicReadRequest(device: BluetoothDevice, requestId: Int,
@@ -756,6 +776,11 @@ class BleMeshService(private val context: Context) {
                                                descriptor: BluetoothGattDescriptor,
                                                preparedWrite: Boolean, responseNeeded: Boolean,
                                                offset: Int, value: ByteArray) {
+            if (descriptor.uuid == BleUuids.DESCRIPTOR_CCCD && offset == 0 && !preparedWrite) {
+                if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE))
+                    serverSubscribers.add(device.address)
+                else serverSubscribers.remove(device.address)
+            }
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
             }
@@ -1146,6 +1171,12 @@ class BleMeshService(private val context: Context) {
     /** GATTインスタンスごとにwriteを追跡する。切断済みGATTの遅延callbackが、
      * 同じアドレスへ再接続した新GATTのwriteを完了扱いしないため。 */
     private val pendingGattWrites = ConcurrentHashMap<BluetoothGatt, PendingGattWrite>()
+    private val serverSubscribers = ConcurrentHashMap.newKeySet<String>()
+    private val serverMtus = ConcurrentHashMap<String, Int>()
+    private val pendingServerNotifications = ConcurrentHashMap<String, PendingGattWrite>()
+    private val failedNotificationAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val serverNotificationLock = Any()
+    private val announceInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val gattWriteLocks = ConcurrentHashMap<String, Any>()
     private val gattWriteAckTimeoutMs = 5_000L
 
@@ -1448,6 +1479,8 @@ class BleMeshService(private val context: Context) {
                 if (msg.type == MeshMessageType.ANNOUNCE) {
                     val peer = peerTable[gatt.device.address]
                     handleAnnounce(msg, gatt.device.address, peer?.rssi ?: -80)
+                } else {
+                    handleIncomingMessage(msg, gatt.device.address)
                 }
             }
         }
@@ -1896,15 +1929,52 @@ class BleMeshService(private val context: Context) {
     }
 
     private fun sendAnnounce() {
-        val msg = createAnnounceMessage()
-        gattServer?.getService(BleUuids.SERVICE)
-            ?.getCharacteristic(BleUuids.CHAR_ANNOUNCE)
-            ?.let { char ->
-                char.value = msg.toBytes()
-                connectedClients.values.forEach { gatt ->
-                    gattServer?.notifyCharacteristicChanged(gatt.device, char, false)
+        if (!announceInFlight.compareAndSet(false, true)) return
+        Thread {
+            try {
+                val bytes = createAnnounceMessage().toBytes()
+                serverSubscribers.toList().forEach { sendServerPayload(it, bytes) }
+            } finally { announceInFlight.set(false) }
+        }.apply { name = "ble-announce"; start() }
+    }
+
+    /** Reply on the very connection that delivered an authenticated v4 message.
+     * A sleeping peripheral need not establish a second, reverse GATT connection.
+     * Called on a worker; notification completion never means application delivery.
+     */
+    fun sendReplyToAddress(address: String, msg: MeshMessage): Boolean =
+        sendServerPayload(address, msg.toBytes())
+
+    private fun sendServerPayload(address: String, bytes: ByteArray): Boolean = synchronized(serverNotificationLock) {
+        if (!serverSubscribers.contains(address) || failedNotificationAddresses.contains(address)) return@synchronized false
+        val server = gattServer ?: return@synchronized false
+        val char = server.getService(BleUuids.SERVICE)?.getCharacteristic(BleUuids.CHAR_ANNOUNCE)
+            ?: return@synchronized false
+        val device = try { bluetoothAdapter?.getRemoteDevice(address) } catch (_: Exception) { null }
+            ?: return@synchronized false
+        val packets = notificationPackets(bytes, serverMtus[address] ?: 23) ?: return@synchronized false
+        for (packet in packets) {
+            if (gattServer !== server || !serverSubscribers.contains(address)) return@synchronized false
+            val pending = PendingGattWrite()
+            pendingServerNotifications[address] = pending
+            try {
+                val queued = if (Build.VERSION.SDK_INT >= 33) {
+                    server.notifyCharacteristicChanged(device, char, false, packet) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    char.value = packet
+                    server.notifyCharacteristicChanged(device, char, false)
                 }
-            }
+                if (!queued) return@synchronized false
+                if (!pending.completed.await(gattWriteAckTimeoutMs, TimeUnit.MILLISECONDS)) {
+                    // Do not let a late callback acknowledge a subsequent packet on this link.
+                    failedNotificationAddresses.add(address)
+                    return@synchronized false
+                }
+                if (pending.status != BluetoothGatt.GATT_SUCCESS) return@synchronized false
+            } catch (_: Exception) { return@synchronized false }
+            finally { pendingServerNotifications.remove(address, pending) }
+        }
+        true
     }
 
     // ============================================================

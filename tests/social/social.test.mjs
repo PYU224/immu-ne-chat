@@ -241,6 +241,33 @@ async function run() {
     check('LWWタイムスタンプが不変', s.followTimestamps.get(A) === original)
   }
 
+  console.log('\n[T16] authenticated native delivery receipts')
+  __reset()
+  {
+    const s = freshStore()
+    const mid = await s.sendMessage(A, 'BLE receipt test')
+    const conv = s.getConversationByPeer(A)
+    const msg = () => s.getMessages(conv.id).find(m => m.id === mid)
+    check('outgoing sender is empty in current format', msg().senderPublicKey === '')
+    await s.handleAck(mid, B, 'self')
+    check('wrong authenticated peer cannot deliver', msg().status === 'sending')
+    await s.handleAck(mid, A, 'self')
+    check('native receipt marks BLE text delivered', msg().status === 'delivered')
+    await s.markSent(mid, A)
+    await s.markSendFailed(mid, A)
+    check('late transport callbacks cannot downgrade receipt', msg().status === 'delivered')
+    await s.handleAck(mid, A, 'self')
+    check('duplicate receipt is harmless', msg().status === 'delivered')
+    const late = await s.sendMessage(A, 'expired queue')
+    s.ackWaitingMap.delete(late)
+    await s.handleAck(late, A, 'self')
+    check('receipt after retry expiry still updates saved message', s.getMessages(conv.id).find(m=>m.id===late).status === 'delivered')
+    const inbound = await s.sendMessage(A, 'forged incoming id')
+    s.getMessages(conv.id).find(m=>m.id===inbound).senderPublicKey = A
+    await s.handleAck(inbound, A, 'self')
+    check('receipt cannot mark an incoming message delivered', s.getMessages(conv.id).find(m=>m.id===inbound).status === 'sending')
+  }
+
   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)
   process.exit(fail === 0 ? 0 : 1)
 }
