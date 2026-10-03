@@ -50,6 +50,8 @@ class LocalRuntime private constructor(private val context: Context) {
     private val recentControl=mutableMapOf<String,Long>()
     private val receiptWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val pendingReceipts = mutableSetOf<String>()
+    private val receiptWakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:text-receipt").apply { setReferenceCounted(false) }
     private var tickScheduled=false
     private val self get()=config.optString("pubkey")
     private fun allowed(route:String)=config.optJSONObject("enabled")?.optBoolean(route)==true
@@ -155,6 +157,8 @@ class LocalRuntime private constructor(private val context: Context) {
             receiptWorker.execute {
                 var via = "none"
                 val ok = try {
+                    // Hold only during the actual return attempt, never during retry backoff.
+                    receiptWakeLock.acquire(15_000)
                     if (self != account || !allowed("ble")) false
                     else {
                         val service = BleMeshService.getOrCreate(context)
@@ -164,6 +168,7 @@ class LocalRuntime private constructor(private val context: Context) {
                         else if (sendBle(peer,sealed)) { via="ble_write"; true } else false
                     }
                 } catch (_: Exception) { false }
+                finally { if (receiptWakeLock.isHeld) receiptWakeLock.release() }
                 handler.post {
                     if (self != account) { pendingReceipts.remove(id); return@post }
                     diag("text_receipt_attempt",mid,"attempt=$number route=$via sent=$ok")
