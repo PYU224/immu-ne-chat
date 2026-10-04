@@ -1,3 +1,10 @@
+## 0.1.0-alpha.9
+
+- Keep the sender's NAN request until the receiver closes after reading the final confirmation, with a bounded five-second cleanup wait.
+- Separate verified-receipt send errors from confirmation EOF, timeout, and connection closure in diagnostics.
+- Preserve verified delivery through cleanup errors and late cancellation; stop the receive timeout after durable storage.
+- Add completion-order and fault regressions plus Japanese phone-only debug and battery comparison instructions.
+
 ## 0.1.0-alpha.8
 
 - Keep the receiving NAN data path until the sender confirms reading the verified-file receipt (bounded wait); never treat EOF alone as attachment success.

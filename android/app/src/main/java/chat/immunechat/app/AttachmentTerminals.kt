@@ -36,3 +36,57 @@ internal fun confirmAttachmentReceipt(output: java.io.OutputStream) {
 }
 internal fun awaitAttachmentReceiptSeen(input: java.io.InputStream): Boolean =
     input.read() == ATTACHMENT_RECEIPT_SEEN
+
+internal const val ATTACHMENT_CLOSE_TIMEOUT_MS = 5_000
+
+internal enum class ReceiptConfirmation {
+    CONFIRMED, LEGACY_EOF, UNEXPECTED_BYTE, TIMED_OUT, CONNECTION_CLOSED, SEND_FAILED
+}
+
+/** Called only after verification and durable storage. Send failure and subsequent
+ * confirmation-read failure are separate outcomes; neither erases the saved file.
+ * The caller configures a bounded socket read timeout.
+ */
+internal fun returnVerifiedAttachmentReceipt(
+    input: java.io.InputStream,
+    output: java.io.OutputStream,
+    onSent: () -> Unit,
+): ReceiptConfirmation {
+    try {
+        output.write(ATTACHMENT_VERIFIED_RECEIPT)
+        output.flush()
+    } catch (_: java.io.IOException) { return ReceiptConfirmation.SEND_FAILED }
+    onSent()
+    return try {
+        when (input.read()) {
+            ATTACHMENT_RECEIPT_SEEN -> ReceiptConfirmation.CONFIRMED
+            -1 -> ReceiptConfirmation.LEGACY_EOF
+            else -> ReceiptConfirmation.UNEXPECTED_BYTE
+        }
+    } catch (_: java.net.SocketTimeoutException) { ReceiptConfirmation.TIMED_OUT }
+    catch (_: java.io.IOException) { ReceiptConfirmation.CONNECTION_CLOSED }
+}
+
+internal enum class AttachmentClose {
+    PEER_CLOSED, UNEXPECTED_BYTE, TIMED_OUT, CONNECTION_CLOSED, CONFIRM_SEND_FAILED
+}
+
+/** A verified receipt is the success gate. After it, keep the NAN request alive
+ * while returning 0x07 and waiting for the receiver's EOF. This final wait is
+ * cleanup only: timeout/reset cannot revoke verified delivery.
+ */
+internal fun finishVerifiedAttachmentSend(
+    receipt: Int,
+    input: java.io.InputStream,
+    output: java.io.OutputStream,
+    halfClose: () -> Unit,
+): AttachmentClose {
+    requireAttachmentReceipt(2, receipt)
+    try { confirmAttachmentReceipt(output) }
+    catch (_: java.io.IOException) { return AttachmentClose.CONFIRM_SEND_FAILED }
+    return try {
+        halfClose()
+        if (input.read() == -1) AttachmentClose.PEER_CLOSED else AttachmentClose.UNEXPECTED_BYTE
+    } catch (_: java.net.SocketTimeoutException) { AttachmentClose.TIMED_OUT }
+    catch (_: java.io.IOException) { AttachmentClose.CONNECTION_CLOSED }
+}
