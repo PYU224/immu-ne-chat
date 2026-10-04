@@ -29,10 +29,10 @@ fun main() {
     val error = java.util.concurrent.atomic.AtomicReference<Throwable?>()
     val receiver = Thread {
         try {
-            receiptOutput.write(ATTACHMENT_VERIFIED_RECEIPT)
-            receiptOutput.flush()
-            check(awaitAttachmentReceiptSeen(confirmInput))
+            val result = returnVerifiedAttachmentReceipt(confirmInput, receiptOutput) {}
+            check(result == ReceiptConfirmation.CONFIRMED)
             check(readReceipt.count == 0L)
+            receiptOutput.close()
         } catch (e: Throwable) { error.set(e) }
         finally { receiverDone.countDown() }
     }.apply { isDaemon = true; start() }
@@ -40,7 +40,8 @@ fun main() {
         requireAttachmentReceipt(2, receiptInput.read())
         check(receiverDone.count == 1L) { "receiver released before sender confirmation" }
         readReceipt.countDown()
-        confirmAttachmentReceipt(confirmOutput)
+        check(finishVerifiedAttachmentSend(ATTACHMENT_VERIFIED_RECEIPT,
+            receiptInput, confirmOutput) { confirmOutput.close() } == AttachmentClose.PEER_CLOSED)
         check(receiverDone.await(2, java.util.concurrent.TimeUnit.SECONDS))
         error.get()?.let { throw it }
     } finally {
@@ -49,6 +50,53 @@ fun main() {
     }
     check(!awaitAttachmentReceiptSeen(java.io.ByteArrayInputStream(byteArrayOf()))) // old sender EOF
     check(!awaitAttachmentReceiptSeen(java.io.ByteArrayInputStream(byteArrayOf(0))))
+    fun inputError(error: java.io.IOException) = object : java.io.InputStream() {
+        override fun read(): Int = throw error
+    }
+    val brokenOutput = object : java.io.OutputStream() {
+        override fun write(value: Int) { throw java.net.SocketException("closed") }
+    }
+    val receiverCases = listOf(
+        java.io.ByteArrayInputStream(byteArrayOf(7)) to ReceiptConfirmation.CONFIRMED,
+        java.io.ByteArrayInputStream(byteArrayOf()) to ReceiptConfirmation.LEGACY_EOF,
+        java.io.ByteArrayInputStream(byteArrayOf(8)) to ReceiptConfirmation.UNEXPECTED_BYTE,
+        inputError(java.net.SocketTimeoutException()) to ReceiptConfirmation.TIMED_OUT,
+        inputError(java.net.SocketException()) to ReceiptConfirmation.CONNECTION_CLOSED,
+    )
+    for ((input, expected) in receiverCases) {
+        var sent = false
+        val output = java.io.ByteArrayOutputStream()
+        check(returnVerifiedAttachmentReceipt(input, output) { sent = true } == expected)
+        check(sent && output.toByteArray().contentEquals(byteArrayOf(6)))
+    }
+    check(returnVerifiedAttachmentReceipt(java.io.ByteArrayInputStream(byteArrayOf(7)), brokenOutput) {
+        error("send failure must not report receipt sent")
+    } == ReceiptConfirmation.SEND_FAILED)
+    val senderCases = listOf(
+        java.io.ByteArrayInputStream(byteArrayOf()) to AttachmentClose.PEER_CLOSED,
+        java.io.ByteArrayInputStream(byteArrayOf(8)) to AttachmentClose.UNEXPECTED_BYTE,
+        inputError(java.net.SocketTimeoutException()) to AttachmentClose.TIMED_OUT,
+        inputError(java.net.SocketException()) to AttachmentClose.CONNECTION_CLOSED,
+    )
+    for ((input, expected) in senderCases) {
+        val output = java.io.ByteArrayOutputStream()
+        var halfClosed = false
+        check(finishVerifiedAttachmentSend(6, input, output) { halfClosed = true } == expected)
+        check(halfClosed && output.toByteArray().contentEquals(byteArrayOf(7)))
+    }
+    check(finishVerifiedAttachmentSend(6, java.io.ByteArrayInputStream(byteArrayOf()), brokenOutput) {
+        error("cannot half-close before sending confirmation")
+    } == AttachmentClose.CONFIRM_SEND_FAILED)
+    for (invalid in listOf(-1, -2, 0, 7)) {
+        var rejected = false
+        val output = java.io.ByteArrayOutputStream()
+        try {
+            finishVerifiedAttachmentSend(invalid, java.io.ByteArrayInputStream(byteArrayOf()), output) {
+                error("invalid receipt cannot complete delivery")
+            }
+        } catch (_: java.io.IOException) { rejected = true }
+        check(rejected && output.size() == 0)
+    }
     println("PASS attachment terminals: cancellation/complete ordering, duplicate, peer isolation, expiry")
 }
 

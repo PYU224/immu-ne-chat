@@ -2029,6 +2029,7 @@ class WifiAwareEngine(val context: Context) {
 
         // accept(1接続のみ)して送出
         ioExecutor.execute {
+            var verifiedDelivery = false
             try {
                 Log.i(TAG, "sendFile: waiting TCP accept gid=$gid port=${ss.localPort}")
                 val client = ss.accept()
@@ -2038,7 +2039,7 @@ class WifiAwareEngine(val context: Context) {
                     notifyListeners("fileProgress", JSObject()
                         .put("gid", gid).put("peerId", out.peerId).put("stage", "tcp_accepted"))
                 }
-                client.use { sock ->
+                try { client.use { sock ->
                     val remote = sock.inetAddress
                     // 緩和策: ServerSocket(0)は全インターフェースにバインドされるため、
                     // NANリンク(リンクローカルIPv6)以外からの接続は拒否する
@@ -2127,10 +2128,16 @@ class WifiAwareEngine(val context: Context) {
                     // A cancelled receiver also closes TCP. EOF alone is not success for v2.
                     requireAttachmentReceipt(out.protocolVersion, ack)
                     if (out.protocolVersion == 2) {
-                        // We already have the verified receipt. Failure to confirm it back must
-                        // not downgrade delivery; the receiver also has a bounded wait.
-                        try { confirmAttachmentReceipt(sock.getOutputStream()) }
-                        catch (e: IOException) { Log.w(TAG, "receipt confirmation lost gid=$gid", e) }
+                        synchronized(this@WifiAwareEngine) {
+                            if (outgoingFiles[gid] !== out) throw IOException("cancelled transfer")
+                            attachmentTerminals.finish(out.peerId, gid, "complete")
+                            verifiedDelivery = true
+                        }
+                        sock.soTimeout = ATTACHMENT_CLOSE_TIMEOUT_MS
+                        val closeResult = finishVerifiedAttachmentSend(ack, sock.getInputStream(),
+                            sock.getOutputStream()) { sock.shutdownOutput() }
+                        fileDiagnostic(gid, out.peerId, "receipt_close_native", "outgoing",
+                            "result=${closeResult.name} deliveryVerified=true")
                     }
                     Log.i(TAG, "sendFile: peer closed (ack=$ack) gid=$gid")
                     mainHandler.post {
@@ -2138,6 +2145,10 @@ class WifiAwareEngine(val context: Context) {
                             .put("gid", gid).put("peerId", out.peerId)
                             .put("stage", "tcp_peer_closed").put("detail", "ack=$ack"))
                     }
+                } } catch (e: IOException) {
+                    if (!verifiedDelivery) throw e
+                    fileDiagnostic(gid, out.peerId, "receipt_cleanup_native", "outgoing",
+                        "result=${e.javaClass.simpleName} deliveryVerified=true")
                 }
                 out.clientSocket = null
                 Log.d(TAG, "sendFile: sent gid=$gid ${out.plainSize}B → ${out.peerId}")
@@ -2238,6 +2249,7 @@ class WifiAwareEngine(val context: Context) {
                     .put("stage", name).put("detail", detail))
             }
         }
+        var receivedEventQueued = false
         try {
             Log.i(TAG, "receiveFileOverTcp: connecting to [$addr]:$port gid=${inc.gid}")
             stage("tcp_connecting", "[$addr]:$port")
@@ -2310,17 +2322,19 @@ class WifiAwareEngine(val context: Context) {
                             .put("sha256",received.sha256).put("localPath",received.file.absolutePath)
                             .put("contentUri",received.contentUri).put("protocolVersion",2))
 
-                        try {
-                            sck.getOutputStream().write(ATTACHMENT_VERIFIED_RECEIPT)
-                            sck.getOutputStream().flush()
+                        // Transfer timeout no longer applies once storage has committed.
+                        // Keep incomingFiles registered (and NAN busy) during the final wait.
+                        inc.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+                        sck.soTimeout = ATTACHMENT_CLOSE_TIMEOUT_MS
+                        val confirmation = returnVerifiedAttachmentReceipt(dis, sck.getOutputStream()) {
                             fileDiagnostic(inc.gid, inc.peerId, "receipt_sent_native", "incoming")
-                            sck.soTimeout = 5_000
-                            val seen = awaitAttachmentReceiptSeen(dis)
-                            fileDiagnostic(inc.gid, inc.peerId, "receipt_confirmation_native", "incoming", "seen=$seen")
-                        } catch (e: IOException) {
-                            // The verified file is already saved; receipt loss must not hide it locally.
+                        }
+                        if (confirmation == ReceiptConfirmation.SEND_FAILED) {
                             fileDiagnostic(inc.gid, inc.peerId, "receipt_send_failed", "incoming",
-                                e.javaClass.simpleName)
+                                "saved=true")
+                        } else {
+                            fileDiagnostic(inc.gid, inc.peerId, "receipt_confirmation_native", "incoming",
+                                "seen=${confirmation == ReceiptConfirmation.CONFIRMED} result=${confirmation.name} saved=true")
                         }
                         try { sck.shutdownOutput() } catch (_: Exception) {}
                         incomingFiles.remove(inc.gid)
@@ -2338,6 +2352,7 @@ class WifiAwareEngine(val context: Context) {
                                 .put("contentUri", received.contentUri)
                                 .put("protocolVersion", 2))
                         }
+                        receivedEventQueued = true
                         return@use
                     }
                     val nameLen = dis.readInt()
@@ -2390,6 +2405,12 @@ class WifiAwareEngine(val context: Context) {
             }
             inc.clientSocket = null
         } catch (e: Exception) {
+            if (receivedEventQueued && e is IOException) {
+                fileDiagnostic(inc.gid, inc.peerId, "receipt_cleanup_native", "incoming",
+                    "result=${e.javaClass.simpleName} saved=true")
+                mainHandler.post { cleanupIncoming(inc) }
+                return
+            }
             Log.e(TAG, "receiveFileOverTcp error gid=${inc.gid}: " +
                 "${e.javaClass.simpleName}: ${e.message}")
             stage("tcp_receive_error", "${e.javaClass.simpleName}: ${e.message}")
