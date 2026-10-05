@@ -47,6 +47,7 @@ class LocalRuntime private constructor(private val context: Context) {
     private fun removeOffer(peer:String,gid:String):Offer? { MessageNotifier.cancelFileOffer(context,peer,gid);store.deleteOffer("$peer:$gid");return offers.remove("$peer:$gid") }
     private val sending=mutableMapOf<String,Sending>()
     private val readyGate=LocalReadyGate()
+    private var cancellations=LocalCancellation { SystemClock.elapsedRealtime() }
     private data class WakeReply(val peer:String,val expires:Long,var next:Long=0)
     private val wakeReplies=mutableMapOf<String,WakeReply>()
     private var notificationTarget:Pair<String,String>?=null
@@ -84,7 +85,7 @@ class LocalRuntime private constructor(private val context: Context) {
         try {
             val next=call.data
             require(next.optString("pubkey").matches(Regex("[0-9a-f]{64}")) || (next.optString("pubkey").isEmpty() && next.optJSONObject("enabled")?.optBoolean("ble")!=true && next.optJSONObject("enabled")?.optBoolean("aware")!=true))
-            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
+            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
             store.configure(next);config=JSONObject(next.toString())
             if(!allowed("aware")){stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("NAN disabled") };sending.clear()}
             if(!allowed("ble")) BleMeshService.getOrCreate(context).stop()
@@ -262,6 +263,7 @@ class LocalRuntime private constructor(private val context: Context) {
             "wake_ready" -> { val mid=body.optString("mid");if(readyGate.acknowledge(mid,peer,SystemClock.elapsedRealtime()))diag("text_peer_ready",mid) }
             "file" -> {
                 val gid=body.getString("gid")
+                if(cancellations.state(peer,gid)!=null)return
                 require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
                 require(body.getInt("size") in 1..(5*1024*1024))
                 require(body.getString("sha256").matches(Regex("[0-9a-f]{64}")))
@@ -286,14 +288,40 @@ class LocalRuntime private constructor(private val context: Context) {
             }
             "decline" -> sending[body.optString("gid")]?.takeIf { it.peer==peer }?.let { sending.remove(body.optString("gid"));it.call.reject("recipient declined") }
             "cancel" -> {
-                val gid=body.optString("gid");removeOffer(peer,gid)
+                val gid=body.optString("gid")
+                require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
+                val result=cancelLocal(peer,gid,false)
+                if(!result.first || result.status=="complete")return
                 val fk=LocalCipher.derive(key,"immunechat-aware-file-v2:$gid")
                 val mac=javax.crypto.Mac.getInstance("HmacSHA256").apply { init(javax.crypto.spec.SecretKeySpec(fk,"HmacSHA256")) }
                 val auth=Base64.getEncoder().encodeToString(mac.doFinal("immunechat-file-cancel-v1:$gid:$peer".toByteArray()))
-                engine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false).put("fileKey",Base64.getEncoder().encodeToString(fk))))
                 sink?.invoke("fileCancel",JSObject().put("peerId",peer).put("gid",gid).put("auth",auth))
             }
         }
+    }
+    private fun cancelLocal(peer:String,gid:String,notifyPeer:Boolean):LocalCancellation.Result {
+        val owner=sending[gid]?.peer ?: engine?.fileTransferPeer(gid)
+        if(owner!=null && owner!=peer)return LocalCancellation.Result("not_found",false,"not_requested")
+        if(engine?.fileTerminalState(peer,gid)=="complete")cancellations.complete(peer,gid)
+        val known=owner==peer || offers.containsKey("$peer:$gid")
+        if(!known && cancellations.state(peer,gid)==null) {
+            // A reordered cancel can precede the offer. Remember it, but do not alter another chat.
+            if(!notifyPeer)cancellations.cancel(peer,gid,false,{}, {false})
+            return LocalCancellation.Result("not_found",false,"not_requested")
+        }
+        return cancellations.cancel(peer,gid,notifyPeer,stopLocal={
+            val pending=sending.remove(gid)
+            removeOffer(peer,gid)
+            engine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
+            if(pending?.started==false)pending.call.reject(if(notifyPeer) "cancelled_by_user" else "cancelled_by_peer")
+            persist("fileError",JSObject().put("peerId",peer).put("gid",gid)
+                .put("error",if(notifyPeer) "cancelled_by_user" else "cancelled_by_peer"),"fileError:$peer:$gid")
+            diag("file_cancel_committed",gid,"peer=${peer.take(16)} origin=${if(notifyPeer) "local" else "remote"}")
+        },sendRemote={
+            val queued=sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
+            diag("file_cancel_notification",gid,"queued=$queued")
+            queued
+        })
     }
     private fun psk(peer:String)=LocalCipher.derive(peerKey(peer)?:error("missing peer key"),"immunechat-aware-psk-v1").joinToString(""){"%02x".format(it)}.take(32)
     fun sendText(call:NativeCall) { handler.post {
@@ -361,10 +389,9 @@ class LocalRuntime private constructor(private val context: Context) {
                 }
                 "rejectFile" -> { diag("file_rejected",gid,call.getString("reason")?:"unknown");removeOffer(peer,gid);sendControl(peer,JSONObject().put("t","decline").put("gid",gid));engine?.rejectFile(NativeCall(call.data));call.resolve() }
                 "cancelFile" -> {
-                    sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
-                    sending.remove(gid)?.call?.reject("cancelled_by_user")
-                    removeOffer(peer,gid)
-                    if(engine!=null)engine!!.cancelFile(call)else call.resolve(JSObject().put("status","cancelled"))
+                    require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
+                    val result=cancelLocal(peer,gid,call.getBoolean("notifyPeer")!=false)
+                    call.resolve(JSObject().put("status",result.status).put("notification",result.notification))
                 }
                 "stopSession" -> {stopAware();call.resolve()}
                 else -> {
@@ -390,6 +417,7 @@ class LocalRuntime private constructor(private val context: Context) {
             val peer=data.optString("peerId");val gid=data.optString("gid")
             when(name) {
                 "fileOffer" -> {
+                    if(cancellations.state(peer,gid)!=null)return
                     val key=peerKey(peer)?:return
                     if(data.optInt("protocolVersion",1)==2) {
                         val offer=offers["$peer:$gid"]
@@ -419,12 +447,14 @@ class LocalRuntime private constructor(private val context: Context) {
                         receive(peer,String(Base64.getDecoder().decode(data.getString("data")),Charsets.UTF_8),"aware")
                         return
                     }
+                    cancellations.complete(peer,gid)
                     persist(name,data,"file:$peer:$gid")
                     MessageNotifier.notifyNewMessage(context,peer,"aware",gid)
                     return
                 }
                 "fileSent","fileError" -> {
                     if(name=="fileSent" && data.optInt("protocolVersion")!=2) return
+                    if(name=="fileSent")cancellations.complete(peer,gid)
                     persist(name,data,"$name:$peer:$gid")
                     return
                 }

@@ -95,3 +95,19 @@ java -cp "$test_out:$stdlib" chat.immunechat.app.LocalReadyGateTestKt
   "$repo_root/android/app/src/main/java/chat/immunechat/app/FileHandshakeAssist.kt" \
   "$script_dir/FileHandshakeAssistTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.FileHandshakeAssistTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/AttachmentTerminals.kt" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/LocalCancellation.kt" \
+  "$script_dir/LocalCancellationTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.LocalCancellationTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/BleConsentResponder.kt" \
+  "$script_dir/BleConsentResponderTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.BleConsentResponderTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleRecoveryPolicy.kt" \
+  "$script_dir/BleRecoveryPolicyTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleRecoveryPolicyTestKt
