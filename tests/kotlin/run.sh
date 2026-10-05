@@ -90,3 +90,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleConnectionProbeTestKt
   "$repo_root/android/app/src/main/java/chat/immunechat/app/LocalReadyGate.kt" \
   "$script_dir/LocalReadyGateTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.LocalReadyGateTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/FileHandshakeAssist.kt" \
+  "$script_dir/FileHandshakeAssistTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.FileHandshakeAssistTestKt

@@ -49,6 +49,55 @@ private const val SERVICE_NAME = "immunechat"
 
 @RequiresApi(Build.VERSION_CODES.O)
 class WifiAwareEngine(val context: Context) {
+    // Called only by LocalRuntime through its authenticated, BLE-only control channel.
+    var sendHandshakeControl: ((String, String, String) -> Boolean)? = null
+    var handshakeBleAvailable: (() -> Boolean)? = null
+    var handshakePowerState: (() -> String)? = null
+    private val handshakeAssist = FileHandshakeAssist { SystemClock.elapsedRealtime() }
+
+    fun retryHandshakeAssist() {
+        handshakeAssist.due().forEach { item ->
+            val active = if (item.kind == "nan_accept") incomingFiles[item.gid]?.let {
+                it.peerId == item.peer && it.netCb == null
+            } == true else outgoingFiles[item.gid]?.let {
+                it.peerId == item.peer && it.netCb != null && it.clientSocket == null
+            } == true
+            if (!active) { handshakeAssist.remove(item.gid); return@forEach }
+            val queued = sendHandshakeControl?.invoke(item.peer, item.gid, item.kind) == true
+            fileDiagnostic(item.gid, item.peer, "handshake_ble_attempt", "control",
+                "kind=${item.kind} attempt=${item.attempt} queued=$queued ${powerDetail()}")
+        }
+    }
+
+    /** The caller has already authenticated/decrypted the peer and checked replay/expiry. */
+    fun receiveHandshakeControl(peer: String, gid: String, kind: String) {
+        val owner = if (kind == "nan_accept") preparedFiles[gid]?.peerId ?: outgoingFiles[gid]?.peerId
+            else incomingFiles[gid]?.peerId
+        val version = if (kind == "nan_accept") preparedFiles[gid]?.protocolVersion ?: outgoingFiles[gid]?.protocolVersion
+            else incomingFiles[gid]?.protocolVersion
+        if (owner != peer || version != 2) return
+        fileDiagnostic(gid, peer, "handshake_ble_received", "control", "kind=$kind ${powerDetail()}")
+        if (kind == "nan_accept") {
+            val entry = findEntryForRole(peer, wantPublish = true)
+            if (entry == null) {
+                fileDiagnostic(gid, peer, "handshake_waiting_role", "control", "role=publish")
+                return // BLE cannot manufacture a NAN PeerHandle. Keep the NAN path/retries.
+            }
+            onFileAccept(gid, entry.session, entry.handle)
+        } else if (kind == "nan_ready") {
+            if (findEntryForRole(peer, wantPublish = false) == null) {
+                fileDiagnostic(gid, peer, "handshake_waiting_role", "control", "role=subscribe")
+                return
+            }
+            startIncomingDataPath(gid)
+        }
+    }
+
+    private fun powerDetail(): String {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        return "interactive=${pm.isInteractive} idle=${pm.isDeviceIdleMode} powerSave=${pm.isPowerSaveMode} ${handshakePowerState?.invoke().orEmpty()}"
+    }
+
     var persistAttachment: ((JSObject) -> Unit)? = null
     var eventSink: ((String, JSObject) -> Unit)? = null
     private fun notifyListeners(name: String, data: JSObject) { eventSink?.invoke(name, data) }
@@ -117,6 +166,7 @@ class WifiAwareEngine(val context: Context) {
      * callbackが消失してPromiseやファイル握手が永久に残らないよう監視する。 */
     private fun trackPendingSend(token: Int, ps: PendingSend) {
         pendingMsgTokens[token] = ps
+        traceControlSend(ps, "nan_control_attempt", "token=$token")
         val timeout = Runnable {
             val expired = pendingMsgTokens.remove(token) ?: return@Runnable
             pendingMsgTimeouts.remove(token)
@@ -130,6 +180,21 @@ class WifiAwareEngine(val context: Context) {
     private fun takePendingSend(token: Int): PendingSend? {
         pendingMsgTimeouts.remove(token)?.let { mainHandler.removeCallbacks(it) }
         return pendingMsgTokens.remove(token)
+    }
+
+    private fun controlObsolete(ps: PendingSend): Boolean = when {
+        ps.mid.startsWith("fileaccept_") -> incomingFiles[ps.mid.removePrefix("fileaccept_")]?.netCb != null || !incomingFiles.containsKey(ps.mid.removePrefix("fileaccept_"))
+        ps.mid.startsWith("fileready_") -> outgoingFiles[ps.mid.removePrefix("fileready_")]?.clientSocket != null || !outgoingFiles.containsKey(ps.mid.removePrefix("fileready_"))
+        ps.mid.startsWith("filemeta_") -> preparedFiles[ps.mid.removePrefix("filemeta_")]?.accepted == true || outgoingFiles[ps.mid.removePrefix("filemeta_")]?.serverSocket != null || (!preparedFiles.containsKey(ps.mid.removePrefix("filemeta_")) && !outgoingFiles.containsKey(ps.mid.removePrefix("filemeta_")))
+        else -> false
+    }
+
+    private fun traceControlSend(ps: PendingSend, stage: String, extra: String = "") {
+        val prefix = listOf("fileaccept_", "fileready_", "filemeta_").firstOrNull { ps.mid.startsWith(it) } ?: return
+        fileDiagnostic(ps.mid.removePrefix(prefix), ps.peerId, stage, "control",
+            "kind=$prefix attempt=${ps.attempt} elapsedMs=${SystemClock.elapsedRealtime()-ps.enqueuedElapsedMs} " +
+            "session=${sessionName(ps.entry.session)} sessionId=${System.identityHashCode(ps.entry.session)} handleId=${System.identityHashCode(ps.entry.handle)} " +
+            "obsolete=${controlObsolete(ps)} $extra ${powerDetail()}")
     }
 
     /** subscribe張り直しの最短間隔。連発すると逆に発見できなくなる。 */
@@ -222,8 +287,12 @@ class WifiAwareEngine(val context: Context) {
      * 代替候補があるときだけ降格・除去し、最後の1本は末尾に残す。
      */
     private fun handleNativeSendFailure(tag: String, ps: PendingSend) {
-        val list = peerHandles[ps.peerId]
+        traceControlSend(ps, "nan_control_failure", if (tag == "Timeout") "reason=callback_timeout" else "reason=callback_failed callbackSession=$tag platformReason=not_provided")
+        // BLE may have completed this handshake before the delayed NAN callback arrives.
+        if (controlObsolete(ps)) return
         var lastOneKept = false
+        val list = peerHandles[ps.peerId]
+        // Role changes during accept retries can pair two Initiators. Preserve Subscribe.
         if (list != null) {
             synchronized(list) {
                 if (list.size <= 1) {
@@ -238,7 +307,7 @@ class WifiAwareEngine(val context: Context) {
             }
         }
         val next = list?.let {
-            synchronized(it) { it.firstOrNull { e -> e.handle != ps.entry.handle || e.session != ps.entry.session } }
+            synchronized(it) { it.firstOrNull { e -> (e.handle != ps.entry.handle || e.session != ps.entry.session) && (!ps.mid.startsWith("fileaccept_") || e.session is SubscribeDiscoverySession) } }
         }
         if (next != null && ps.attempt < MAX_SEND_ATTEMPTS) {
             Log.w(TAG, "[$tag] send failed mid=${ps.mid} — retrying via alternate handle (attempt ${ps.attempt + 1})")
@@ -249,7 +318,7 @@ class WifiAwareEngine(val context: Context) {
                 next.session.sendMessage(next.handle, token, ps.payload)
                 return
             } catch (e: Exception) {
-                takePendingSend(token)
+                takePendingSend(token)?.let { traceControlSend(it, "nan_control_throw", "exception=${e.javaClass.simpleName}") }
                 Log.w(TAG, "[$tag] alternate handle send threw: ${e.message}")
             }
         }
@@ -289,6 +358,7 @@ class WifiAwareEngine(val context: Context) {
         }
         if (ps.mid.startsWith("fileready_")) {
             val gid = ps.mid.removePrefix("fileready_")
+            if (handshakeAssist.contains(gid)) return // bounded BLE assistance; transfer timeout remains armed
             outgoingFiles[gid]?.let { o ->
                 Log.w(TAG, "file_ready送信失敗 — 転送を即座に中止 gid=$gid")
                 notifyListeners("fileProgress", JSObject()
@@ -299,6 +369,7 @@ class WifiAwareEngine(val context: Context) {
         }
         if (ps.mid.startsWith("fileaccept_")) {
             val gid = ps.mid.removePrefix("fileaccept_")
+            if (handshakeAssist.contains(gid)) return
             incomingFiles.remove(gid)?.let { i ->
                 Log.w(TAG, "file_accept送信失敗 — 受信を即座に中止 gid=$gid")
                 cleanupIncoming(i)
@@ -333,6 +404,8 @@ class WifiAwareEngine(val context: Context) {
      *  file_metaが「Bridge後に消えた」のか「相手側で捨てられた」のかを
      *  両端ログだけで判定できるようにする。 */
     private fun handleNativeSendSuccess(ps: PendingSend) {
+        traceControlSend(ps, "nan_control_success")
+        if (controlObsolete(ps)) return
         sendFailureWindows.remove(ps.peerId)
         registerHandleFront(ps.peerId, ps.entry.handle, ps.entry.session)
         // 通常メッセージはここまで待って初めてJSのPromiseを完了させる。
@@ -526,6 +599,7 @@ class WifiAwareEngine(val context: Context) {
         gid: String, peerId: String, stage: String, direction: String, detail: String = "",
     ) {
         try {
+            BackgroundDiagnostics.record(context, stage, "aware", gid, "peer=${peerId.take(16)} direction=$direction $detail")
             notifyListeners("fileDiagnostic", JSObject()
                 .put("gid", gid).put("peerId", peerId).put("stage", stage)
                 .put("direction", direction).put("detail", detail)
@@ -1577,6 +1651,8 @@ class WifiAwareEngine(val context: Context) {
             protocolVersion = if (attachmentV2) 2 else 1,
         )
         incomingFiles[gid] = inc
+        if (inc.protocolVersion == 2 && handshakeBleAvailable?.invoke() == true)
+            handshakeAssist.begin(peerId, gid, "nan_accept")
 
         // ── 握手の計測 (2026-08-07 追加) ──────────────────────────────
         // 実測(12:51〜12:55)で「fileOffer accepted は出るが fileReceived も
@@ -1650,8 +1726,11 @@ class WifiAwareEngine(val context: Context) {
             notifyListeners("fileProgress", JSObject()
                 .put("gid", gid).put("peerId", peerId).put("stage", "file_accept_throw")
                 .put("detail", e.message ?: ""))
-            incomingFiles.remove(gid)
-            call.reject("file_accept send failed: ${e.message}"); return
+            fileDiagnostic(gid, peerId, "nan_control_throw", "control", "kind=fileaccept exception=${e.javaClass.simpleName} ${powerDetail()}")
+            if (!handshakeAssist.contains(gid)) {
+                incomingFiles.remove(gid)?.let { cleanupIncoming(it) }
+                call.reject("file_accept send failed: ${e.message}"); return
+            }
         }
 
         // ── ここで requestNetwork せず file_ready を待つ (2026-08-09) ──────
@@ -1696,6 +1775,9 @@ class WifiAwareEngine(val context: Context) {
         val inc = incomingFiles[gid] ?: run {
             Log.w(TAG, "file_ready: unknown gid=$gid — ignoring"); return
         }
+        if (inc.netCb != null) return // NAN and BLE ready may arrive in either order.
+        handshakeAssist.remove(gid)
+        fileDiagnostic(gid, inc.peerId, "handshake_datapath_start", "incoming", powerDetail())
         inc.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         val peerId = inc.peerId
         val psk = inc.psk
@@ -1752,6 +1834,7 @@ class WifiAwareEngine(val context: Context) {
                 }
                 if (inc.connecting) return
                 inc.connecting = true
+                fileDiagnostic(gid, peerId, "handshake_datapath_available", "incoming", powerDetail())
                 Log.i(TAG, "acceptFile: DataPath up, connecting to [$peerIpv6]:$port gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "datapath_up")
@@ -1773,6 +1856,7 @@ class WifiAwareEngine(val context: Context) {
                 // 相手は既にResponderとして待っているはずなので、
                 // ここでのunavailableは本当に繋がらない状況を意味する。
                 // (送信側とは扱いが異なる。onUnavailableの非対称性に注意)
+                fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", powerDetail())
                 Log.w(TAG, "acceptFile: network unavailable gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "net_unavailable"))
@@ -1949,6 +2033,7 @@ class WifiAwareEngine(val context: Context) {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                fileDiagnostic(gid, out.peerId, "handshake_datapath_available", "outgoing", powerDetail())
                 Log.i(TAG, "sendFile: DataPath up (responder) gid=$gid port=${ss.localPort}")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", out.peerId).put("stage", "responder_datapath_up")
@@ -2002,6 +2087,9 @@ class WifiAwareEngine(val context: Context) {
         // 受信側にInitiatorとして要求を出させる。
         // これが無いと受信側が先走り、相手が居ない状態で要求して
         // 永久にコールバックが来ない(2026-08-09 03:14 実測)。
+        if (out.protocolVersion == 2 && handshakeBleAvailable?.invoke() == true)
+            handshakeAssist.begin(out.peerId, gid, "nan_ready")
+        fileDiagnostic(gid, out.peerId, "handshake_responder_requested", "outgoing", powerDetail())
         val readyJson = JSONObject().put("_type", "file_ready").put("g", gid)
         selfPubkey?.let { readyJson.put("s", it) }
         val readyBytes = readyJson.toString().toByteArray(Charsets.UTF_8)
@@ -2018,8 +2106,11 @@ class WifiAwareEngine(val context: Context) {
             } catch (e: Exception) {
                 takePendingSend(rToken)
                 Log.e(TAG, "onFileAccept: file_ready send threw gid=$gid: ${e.message}")
-                failOutgoing(out, "file_ready send failed: ${e.message}")
-                return
+                fileDiagnostic(gid, out.peerId, "nan_control_throw", "control", "kind=fileready exception=${e.javaClass.simpleName} ${powerDetail()}")
+                if (!handshakeAssist.contains(gid)) {
+                    failOutgoing(out, "file_ready send failed: ${e.message}")
+                    return
+                }
             }
         } else {
             Log.e(TAG, "onFileAccept: file_ready を送るハンドルが無い gid=$gid")
@@ -2545,6 +2636,7 @@ class WifiAwareEngine(val context: Context) {
     }
 
     private fun cleanupOutgoing(o: OutgoingFile) {
+        handshakeAssist.remove(o.gid)
         // 転送が終わったので、先送りしていた再発見があれば実行する
         mainHandler.post { runDeferredRediscovery() }
         o.timeoutTask?.let { mainHandler.removeCallbacks(it) }
@@ -2559,6 +2651,7 @@ class WifiAwareEngine(val context: Context) {
     }
 
     private fun cleanupIncoming(i: IncomingFile) {
+        handshakeAssist.remove(i.gid)
         mainHandler.post { runDeferredRediscovery() }
         i.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         try { i.clientSocket?.close() } catch (_: Exception) {}
@@ -2666,13 +2759,19 @@ class WifiAwareEngine(val context: Context) {
                 val g = json.optString("g")
                 val sess = fromSession ?: publishSession ?: subscribeSession
                 val owner = preparedFiles[g]?.peerId ?: outgoingFiles[g]?.peerId
-                if (g.isNotEmpty() && sess != null && owner == peerId) onFileAccept(g, sess, peerHandle)
+                if (g.isNotEmpty() && sess != null && owner == peerId) {
+                    fileDiagnostic(g, peerId, "handshake_nan_received", "control", "kind=file_accept session=${sessionName(sess)} ${powerDetail()}")
+                    onFileAccept(g, sess, peerHandle)
+                }
                 return
             }
             if (type == "file_ready") {
                 // 送信側のResponderが待ち受け完了 → Initiatorとして要求を出す
                 val g = json.optString("g")
-                if (g.isNotEmpty()) mainHandler.post { startIncomingDataPath(g) }
+                if (g.isNotEmpty() && incomingFiles[g]?.peerId == peerId) mainHandler.post {
+                    fileDiagnostic(g, peerId, "handshake_nan_received", "control", "kind=file_ready ${powerDetail()}")
+                    startIncomingDataPath(g)
+                }
                 return
             }
 
