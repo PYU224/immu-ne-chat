@@ -130,11 +130,11 @@ class LocalRuntime private constructor(private val context: Context) {
             negotiations.entries.removeAll { now>it.value.second }
             recentControl.entries.removeAll { now-it.value>120_000 }
             sending.toMap().forEach { (gid,s)->
-                if(now>s.expires&&!s.started){sending.remove(gid);diag("file_negotiation_failed",gid,if(s.ready) "NAN peer discovery timed out" else "recipient approval timed out");s.call.reject(if(s.ready) "NAN peer discovery timed out" else "recipient approval timed out");sendControl(s.peer,JSONObject().put("t","cancel").put("gid",gid))}
+                if(now>s.expires&&!s.started){sending.remove(gid);diag("file_negotiation_failed",gid,if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out");s.call.reject(if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out");sendControl(s.peer,JSONObject().put("t","cancel").put("gid",gid))}
                 else if(!s.ready&&!s.started&&now>=s.nextOffer){s.nextOffer=now+5_000;s.offered=sendControl(s.peer,fileRequest(s.data));diag("file_offer_retry",gid,"queued=${s.offered}")}
                 else if(s.ready&&!s.started&&engine?.hasPeer(s.peer)==true){s.started=true;diag("file_transfer_start",gid,"peer=${s.peer.take(16)}");engine!!.sendAttachment(s.call)}
             }
-            val busy=engine?.isBusy()==true || negotiations.isNotEmpty() || wakeReplies.isNotEmpty() || sending.values.any { it.ready } || offers.values.any { it.approved }
+            val busy=engine?.isBusy()==true || negotiations.isNotEmpty() || wakeReplies.isNotEmpty() || sending.isNotEmpty() || offers.values.any { it.approved }
             if(busy){wakeLock.acquire(120_000)}else if(wakeLock.isHeld)wakeLock.release()
             if(engine!=null&&!foreground&&!busy&&now-lastUse>30_000){stopAware();diag("aware_idle_stopped")}
             if(engine!=null||offers.isNotEmpty()||sending.isNotEmpty()||negotiations.isNotEmpty())scheduleTick()
