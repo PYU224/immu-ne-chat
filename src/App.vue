@@ -1085,9 +1085,16 @@ async function initializeWithAccount(acc: any) {
           }
         })
 
+        await WifiAware.addListener('fileNotificationOpened' as any, async (data: any) => {
+          const peer = String(data.peerId ?? '')
+          if (!/^[0-9a-f]{64}$/.test(peer)) return
+          debugLogger.info('WIFI_AWARE', `[file_notification_routed] gid=${data.gid ?? ''}`)
+          await router.push(`/chat/${peer}`)
+        })
         await WifiAware.addListener('fileOffer' as any, async (data: any) => {
           if (!transportPolicy.isAllowed('aware')) return
-          if (data.expiresAt && Date.now() >= data.expiresAt) return
+          debugLogger.info('WIFI_AWARE', `[offer_ui_received] gid=${data.gid ?? ''}`, JSON.stringify({ expiresAt: data.expiresAt, visibility: document.visibilityState }))
+          if (data.expiresAt && Date.now() >= data.expiresAt) { debugLogger.warn('WIFI_AWARE', `[offer_ui_expired] gid=${data.gid ?? ''}`); return }
           const peerId = data.peerId ?? ''
           const gid = data.gid ?? ''
           const messageId = data.messageId ?? `awf_${gid}`
@@ -1147,7 +1154,7 @@ async function initializeWithAccount(acc: any) {
                 backdropDismiss: false,
                 buttons: [
                   { text: t('ui.decline_589a7d'), role: 'cancel' },
-                  { text: t('ui.receive'), role: 'confirm' },
+                  { text: t('ui.receive'), role: 'confirm', handler: () => { debugLogger.info('WIFI_AWARE', `[offer_accept_clicked] gid=${gid}`) } },
                 ],
               })
               debugLogger.info('WIFI_AWARE', `[offer_dialog_present_requested] gid=${gid}`,
@@ -1169,6 +1176,7 @@ async function initializeWithAccount(acc: any) {
                 await WifiAware.rejectFile({ peerId, gid, reason: result.role === 'expired' ? 'offer_expired' : 'user_rejected' }).catch(() => {})
                 return
               }
+              debugLogger.info('WIFI_AWARE', `[offer_accept_preparing] gid=${gid}`)
               const fileKey = await getAwareFileKey(peerId, gid)
               if (attachmentOffers.cancelled(peerId, gid)) return
               const conv = conversationsStore.getOrCreateConversation(peerId)
@@ -1197,18 +1205,20 @@ async function initializeWithAccount(acc: any) {
                 return
               }
               debugLogger.info('WIFI', `attachment accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
+              debugLogger.info('WIFI_AWARE', `[offer_accept_native_call] gid=${gid}`)
               await WifiAware.acceptFile({
                 peerId, gid, messageId, psk, expectedSize: size,
                 attachmentV2: true, fileName, mimeType, sha256, fileKey,
                 srcPubkey: accountStore.account?.publicKey,
               })
+              debugLogger.info('WIFI_AWARE', `[offer_accept_native_resolved] gid=${gid}`)
             } else {
               // 旧版の長文/TCPフォールバックは従来どおり自動承認する。
               debugLogger.info('WIFI', `legacy fileOffer accepted: gid=${gid} ${size}B from ${peerId.slice(0,16)}`)
               await WifiAware.acceptFile({ peerId, gid, messageId, psk, expectedSize: size })
             }
           } catch (e: any) {
-            debugLogger.warn('WIFI', `acceptFile failed: ${e?.message ?? e}`)
+            debugLogger.warn('WIFI_AWARE', `[offer_accept_failed] gid=${gid}`, String(e?.message ?? e))
             await conversationsStore.updateAttachmentTransfer(gid, {
               transferState: 'failed', error: e?.message ?? String(e),
             }, 'failed')
@@ -1552,3 +1562,4 @@ async function initializeWithAccount(acc: any) {
 }
 .request-actions { display: flex; flex-direction: column; gap: 8px; }
 </style>
+

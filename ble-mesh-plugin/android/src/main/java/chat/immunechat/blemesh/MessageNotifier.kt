@@ -58,6 +58,34 @@ object MessageNotifier {
         return h and 0x7fffffff
     }
 
+    const val EXTRA_OFFER_PEER = "immunechat.offer.peer"
+    const val EXTRA_OFFER_GID = "immunechat.offer.gid"
+    private fun offerTag(peer:String,gid:String) = "file:$peer:$gid"
+    fun cancelFileOffer(context:Context,peer:String,gid:String) {
+        try { NotificationManagerCompat.from(context).cancel(offerTag(peer,gid),0) } catch(_:Exception) {}
+    }
+    fun notifyFileOffer(context:Context,peer:String,gid:String) {
+        if(isAppInForeground(context))return
+        try {
+            val nm=context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if(Build.VERSION.SDK_INT>=26&&nm.getNotificationChannel(MESSAGE_CHANNEL_ID)==null)
+                nm.createNotificationChannel(NotificationChannel(MESSAGE_CHANNEL_ID,AppLanguage.text(context,R.string.ic_message_channel),NotificationManager.IMPORTANCE_HIGH))
+            val intent=context.packageManager.getLaunchIntentForPackage(context.packageName)?:return
+            intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+            intent.data=android.net.Uri.Builder().scheme("immunechat-offer").authority("local").appendPath(peer).appendPath(gid).build()
+            intent.putExtra(EXTRA_OFFER_PEER,peer).putExtra(EXTRA_OFFER_GID,gid)
+            val pending=PendingIntent.getActivity(context,0,intent,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val notification=NotificationCompat.Builder(context,MESSAGE_CHANNEL_ID)
+                .setContentTitle("ImmuneChat")
+                .setContentText(AppLanguage.text(context,R.string.ic_file_offer))
+                .setSmallIcon(R.drawable.ic_stat_immunechat).setContentIntent(pending)
+                .setAutoCancel(true).setTimeoutAfter(90_000).setPriority(NotificationCompat.PRIORITY_HIGH).build()
+            NotificationManagerCompat.from(context).notify(offerTag(peer,gid),0,notification)
+            BackgroundDiagnostics.record(context,"file_offer_notification_submitted","local",gid,
+                "enabled=${NotificationManagerCompat.from(context).areNotificationsEnabled()} channelImportance=${if(Build.VERSION.SDK_INT>=26) nm.getNotificationChannel(MESSAGE_CHANNEL_ID)?.importance else -1}")
+        }catch(e:Exception){BackgroundDiagnostics.record(context,"file_offer_notification_failed","local",gid,e.javaClass.simpleName)}
+    }
+
     /**
      * アプリが前面にあるか。
      * 前面 = JSが生きている = JS側がより良い通知を出せる、と判断する。
@@ -155,3 +183,4 @@ object MessageNotifier {
         }
     }
 }
+

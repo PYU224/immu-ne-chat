@@ -1,3 +1,11 @@
+## 0.1.0-alpha.10
+
+- 画像の受信打診を専用通知にし、タップした会話へ移動して受信確認を表示します。本文通知との上書きを防ぎます。
+- 受信許可後はNANで相手を発見してから準備完了を送信し、転送開始まで期限付きで再試行します。待機の期限切れを受信側にも記録します。
+- 本文のNAN送信は今回の要求に対応する相手の準備完了を待ちます。短い本文は準備できなければBLEへ切り替えます。
+- 通知タップ、許可クリック、ネイティブ受付、準備待ち、転送開始・期限切れの診断を追加しました。
+- この版は10/5の停止経路への対策です。実機での解消確認はこれから行います。
+
 ## 0.1.0-alpha.9
 
 - Keep the sender's NAN request until the receiver closes after reading the final confirmation, with a bounded five-second cleanup wait.
@@ -159,4 +167,5 @@ Manual runs publish a dry-run artifact only. A matching `v<versionName>` tag cre
 Delivery, persistence, and reconnection are not guaranteed. Long text, BLE chunking, attachments, Wi-Fi Aware, Nostr, dense environments, congestion, and battery use require more testing. The app has not received an independent security audit and must not be used for emergency, life-safety, disaster-response, or otherwise essential communication.
 
 See [ROADMAP.md](ROADMAP.md) and [GitHub Issues](https://github.com/PYU224/immu-ne-chat/issues) for current work.
+
 
