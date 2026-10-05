@@ -1406,8 +1406,8 @@ async function initializeWithAccount(acc: any) {
             : undefined
           const transferState = stage === 'transferring' ? 'transferring'
             : stage.includes('accept') || stage.includes('datapath') || stage.includes('tcp_')
-              ? 'accepted' : stage.includes('offer') || stage.includes('meta_')
-                ? 'offered' : undefined
+              ? 'accepted' : undefined
+          // Metadata callbacks may arrive after authenticated consent; never restore 'offered' here.
           if (transferState) {
             await conversationsStore.updateAttachmentTransfer(transferId, {
               transferState, ...(progress == null ? {} : { progress }),

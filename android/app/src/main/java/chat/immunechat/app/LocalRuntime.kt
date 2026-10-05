@@ -95,6 +95,10 @@ class LocalRuntime private constructor(private val context: Context) {
     } }
     private fun stopAware() { val old=engine;engine=null;old?.eventSink=null;old?.close() }
     private fun aware():WifiAwareEngine = engine ?: WifiAwareEngine(context).also { e -> engine=e;e.load()
+        e.handshakePowerState={ "foreground=$foreground transferWakeLock=${wakeLock.isHeld}" }
+        if(allowed("ble")) e.sendHandshakeControl={peer,gid,kind ->
+            try { sendBle(peer,controlCipher(peer,JSONObject().put("t",kind).put("gid",gid))) } catch(_:Exception){false}
+        }
         e.persistAttachment={ data -> store.put("file:${data.optString("peerId")}:${data.optString("gid")}",JSONObject().put("name","fileReceived").put("data",data));Unit }
         e.eventSink={name,data->handler.post { onAwareEvent(name,data) }} }
     private fun startAware() {
@@ -113,6 +117,7 @@ class LocalRuntime private constructor(private val context: Context) {
         handler.postDelayed({
             tickScheduled=false
             val now=SystemClock.elapsedRealtime()
+            engine?.retryHandshakeAssist()
             offers.values.filter { now>it.expires }.toList().forEach { offerFailed(it,if(it.approved) "NAN preparation timed out" else "offer expired") }
             offers.values.filter { it.approved&&!it.data.optBoolean("nativeDirect")&&now>=it.nextReady }.forEach { o ->
                 val gid=o.data.optString("gid")
@@ -267,7 +272,17 @@ class LocalRuntime private constructor(private val context: Context) {
                 if(foreground)sink?.invoke("fileOffer",JSObject(offer.toString()))
                 scheduleTick()
             }
-            "ready" -> sending[body.optString("gid")]?.takeIf { it.peer==peer&&!it.ready }?.let { it.ready=true;diag("file_recipient_ready",body.optString("gid"));startAware() }
+            "nan_accept", "nan_ready" -> {
+                val gid=body.optString("gid")
+                if(route=="ble" && gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}"))) engine?.receiveHandshakeControl(peer,gid,t)
+            }
+            "ready" -> sending[body.optString("gid")]?.takeIf { it.peer==peer&&!it.ready }?.let {
+                it.ready=true
+                val gid=body.optString("gid")
+                diag("file_recipient_ready",gid)
+                sink?.invoke("fileProgress",JSObject().put("gid",gid).put("peerId",peer).put("stage","recipient_accept_confirmed"))
+                startAware()
+            }
             "decline" -> sending[body.optString("gid")]?.takeIf { it.peer==peer }?.let { sending.remove(body.optString("gid"));it.call.reject("recipient declined") }
             "cancel" -> {
                 val gid=body.optString("gid");removeOffer(peer,gid)
