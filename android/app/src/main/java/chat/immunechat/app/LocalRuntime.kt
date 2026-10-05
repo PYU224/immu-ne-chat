@@ -96,7 +96,8 @@ class LocalRuntime private constructor(private val context: Context) {
     private fun stopAware() { val old=engine;engine=null;old?.eventSink=null;old?.close() }
     private fun aware():WifiAwareEngine = engine ?: WifiAwareEngine(context).also { e -> engine=e;e.load()
         e.handshakePowerState={ "foreground=$foreground transferWakeLock=${wakeLock.isHeld}" }
-        if(allowed("ble")) e.sendHandshakeControl={peer,gid,kind ->
+        e.handshakeBleAvailable={ allowed("ble") }
+        e.sendHandshakeControl={peer,gid,kind ->
             try { sendBle(peer,controlCipher(peer,JSONObject().put("t",kind).put("gid",gid))) } catch(_:Exception){false}
         }
         e.persistAttachment={ data -> store.put("file:${data.optString("peerId")}:${data.optString("gid")}",JSONObject().put("name","fileReceived").put("data",data));Unit }

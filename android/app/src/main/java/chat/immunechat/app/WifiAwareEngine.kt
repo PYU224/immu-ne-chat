@@ -51,6 +51,7 @@ private const val SERVICE_NAME = "immunechat"
 class WifiAwareEngine(val context: Context) {
     // Called only by LocalRuntime through its authenticated, BLE-only control channel.
     var sendHandshakeControl: ((String, String, String) -> Boolean)? = null
+    var handshakeBleAvailable: (() -> Boolean)? = null
     var handshakePowerState: (() -> String)? = null
     private val handshakeAssist = FileHandshakeAssist { SystemClock.elapsedRealtime() }
 
@@ -1650,7 +1651,7 @@ class WifiAwareEngine(val context: Context) {
             protocolVersion = if (attachmentV2) 2 else 1,
         )
         incomingFiles[gid] = inc
-        if (inc.protocolVersion == 2 && sendHandshakeControl != null)
+        if (inc.protocolVersion == 2 && handshakeBleAvailable?.invoke() == true)
             handshakeAssist.begin(peerId, gid, "nan_accept")
 
         // ── 握手の計測 (2026-08-07 追加) ──────────────────────────────
@@ -1833,6 +1834,7 @@ class WifiAwareEngine(val context: Context) {
                 }
                 if (inc.connecting) return
                 inc.connecting = true
+                fileDiagnostic(gid, peerId, "handshake_datapath_available", "incoming", powerDetail())
                 Log.i(TAG, "acceptFile: DataPath up, connecting to [$peerIpv6]:$port gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "datapath_up")
@@ -1854,6 +1856,7 @@ class WifiAwareEngine(val context: Context) {
                 // 相手は既にResponderとして待っているはずなので、
                 // ここでのunavailableは本当に繋がらない状況を意味する。
                 // (送信側とは扱いが異なる。onUnavailableの非対称性に注意)
+                fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", powerDetail())
                 Log.w(TAG, "acceptFile: network unavailable gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "net_unavailable"))
@@ -2030,6 +2033,7 @@ class WifiAwareEngine(val context: Context) {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                fileDiagnostic(gid, out.peerId, "handshake_datapath_available", "outgoing", powerDetail())
                 Log.i(TAG, "sendFile: DataPath up (responder) gid=$gid port=${ss.localPort}")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", out.peerId).put("stage", "responder_datapath_up")
@@ -2083,7 +2087,7 @@ class WifiAwareEngine(val context: Context) {
         // 受信側にInitiatorとして要求を出させる。
         // これが無いと受信側が先走り、相手が居ない状態で要求して
         // 永久にコールバックが来ない(2026-08-09 03:14 実測)。
-        if (out.protocolVersion == 2 && sendHandshakeControl != null)
+        if (out.protocolVersion == 2 && handshakeBleAvailable?.invoke() == true)
             handshakeAssist.begin(out.peerId, gid, "nan_ready")
         fileDiagnostic(gid, out.peerId, "handshake_responder_requested", "outgoing", powerDetail())
         val readyJson = JSONObject().put("_type", "file_ready").put("g", gid)
@@ -2755,13 +2759,19 @@ class WifiAwareEngine(val context: Context) {
                 val g = json.optString("g")
                 val sess = fromSession ?: publishSession ?: subscribeSession
                 val owner = preparedFiles[g]?.peerId ?: outgoingFiles[g]?.peerId
-                if (g.isNotEmpty() && sess != null && owner == peerId) onFileAccept(g, sess, peerHandle)
+                if (g.isNotEmpty() && sess != null && owner == peerId) {
+                    fileDiagnostic(g, peerId, "handshake_nan_received", "control", "kind=file_accept session=${sessionName(sess)} ${powerDetail()}")
+                    onFileAccept(g, sess, peerHandle)
+                }
                 return
             }
             if (type == "file_ready") {
                 // 送信側のResponderが待ち受け完了 → Initiatorとして要求を出す
                 val g = json.optString("g")
-                if (g.isNotEmpty() && incomingFiles[g]?.peerId == peerId) mainHandler.post { startIncomingDataPath(g) }
+                if (g.isNotEmpty() && incomingFiles[g]?.peerId == peerId) mainHandler.post {
+                    fileDiagnostic(g, peerId, "handshake_nan_received", "control", "kind=file_ready ${powerDetail()}")
+                    startIncomingDataPath(g)
+                }
                 return
             }
 
