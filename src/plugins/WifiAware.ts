@@ -411,8 +411,13 @@ export async function drainLocalEvents(): Promise<void> {
         const handlers = localHandlers.get(event.name)
         if (!handlers?.size) continue
         if (!event.eventId) {
-          // A consent dialog must not block text receipt import.
-          for (const h of handlers) void Promise.resolve(h(event.data)).catch(console.warn)
+          // Route a notification tap before presenting its consent dialog.
+          if (event.name === 'fileNotificationOpened') {
+            for (const h of handlers) await h(event.data)
+          } else {
+            // A consent dialog must not block text receipt import.
+            for (const h of handlers) void Promise.resolve(h(event.data)).catch(console.warn)
+          }
           continue
         }
         for (const h of handlers) await h(event.data)
@@ -432,3 +437,4 @@ export async function startLocalEventPump() {
   await App.addListener('appStateChange', ({isActive}) => { if(isActive) void drainLocalEvents().catch(console.warn) })
   await drainLocalEvents()
 }
+

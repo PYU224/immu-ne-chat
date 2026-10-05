@@ -9,4 +9,6 @@
     <string name="ic_nearby_device">A nearby device was detected. Tap to open.</string>
     <string name="ic_request_channel">Connection requests</string>
     <string name="ic_recovery_required">Local reception could not restart. Tap to open ImmuneChat.</string>
+    <string name="ic_file_offer">File request received. Tap to review and accept.</string>
 </resources>
+

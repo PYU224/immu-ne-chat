@@ -1,3 +1,11 @@
+## 0.1.0-alpha.10
+
+- 画像の受信打診を専用通知にし、タップした会話へ移動して受信確認を表示します。本文通知との上書きを防ぎます。
+- 受信許可後はNANで相手を発見してから準備完了を送信し、転送開始まで期限付きで再試行します。待機の期限切れを受信側にも記録します。
+- 本文のNAN送信は今回の要求に対応する相手の準備完了を待ちます。短い本文は準備できなければBLEへ切り替えます。
+- 通知タップ、許可クリック、ネイティブ受付、準備待ち、転送開始・期限切れの診断を追加しました。
+- この版は10/5の停止経路への対策です。実機での解消確認はこれから行います。
+
 ## 0.1.0-alpha.9
 
 - Keep the sender's NAN request until the receiver closes after reading the final confirmation, with a bounded five-second cleanup wait.
@@ -122,4 +130,5 @@ This file records user-facing changes. See [HANDOFF.md](HANDOFF.md) for engineer
 - 無線上の発見後、画面のピア一覧へ反映されるまで数秒かかる場合があります。
 - Debug APKは正式なリリース署名版ではありません。
 - 緊急通報、救命、防災、業務上必須の連絡には使用しないでください。
+
 
