@@ -40,12 +40,13 @@ class BleMeshForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         BackgroundDiagnostics.record(this, "foreground_start_command", detail = "restart=${intent == null} stop=${intent?.action == ACTION_STOP}")
         if (intent?.action == ACTION_STOP) {
+            BleRecoveryReceiver.cancel(this, "explicit_service_stop")
             stopForeground(true)
             stopSelf()
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, buildNotification())
-        BleRecoveryReceiver.cancel(this, "foreground_service_started")
+        BleRecoveryReceiver.serviceStarted(this)
         val restored = try {
             BleMeshService.restoreAndStart(applicationContext)
         } catch (e: Exception) {
@@ -59,6 +60,8 @@ class BleMeshForegroundService : Service() {
             this, "foreground_started",
             detail = "bleEngineActive=${BleMeshService.isActive} restored=$restored"
         )
+        if (BleMeshService.isRuntimeEnabled(this) && !BleMeshService.isActive)
+            BleWakeReceiver().showWakeNotification(this, recovery = true)
         return START_STICKY
     }
 

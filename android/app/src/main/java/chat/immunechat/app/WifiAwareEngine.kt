@@ -79,11 +79,18 @@ class WifiAwareEngine(val context: Context) {
         fileDiagnostic(gid, peer, "handshake_ble_received", "control", "kind=$kind ${powerDetail()}")
         if (kind == "nan_accept") {
             val entry = findEntryForRole(peer, wantPublish = true)
-            if (entry == null) {
-                fileDiagnostic(gid, peer, "handshake_waiting_role", "control", "role=publish")
-                return // BLE cannot manufacture a NAN PeerHandle. Keep the NAN path/retries.
+            when (bleConsentResponder(owner, peer, version, entry != null, publishSession != null, Build.VERSION.SDK_INT)) {
+                BleConsentResponder.IGNORE -> return
+                BleConsentResponder.WAIT -> {
+                    fileDiagnostic(gid, peer, "handshake_waiting_role", "control", "role=publish session=${publishSession!=null} sdk=${Build.VERSION.SDK_INT}")
+                    return
+                }
+                BleConsentResponder.PEER_BOUND -> onFileAccept(gid, entry!!.session, entry.handle)
+                BleConsentResponder.PSK_PUBLISH -> {
+                    fileDiagnostic(gid, peer, "handshake_ble_psk_responder", "control", "consent=authenticated peerHandle=missing")
+                    onFileAccept(gid, publishSession, null, authenticatedBle=true)
+                }
             }
-            onFileAccept(gid, entry.session, entry.handle)
         } else if (kind == "nan_ready") {
             if (findEntryForRole(peer, wantPublish = false) == null) {
                 fileDiagnostic(gid, peer, "handshake_waiting_role", "control", "role=subscribe")
@@ -106,6 +113,8 @@ class WifiAwareEngine(val context: Context) {
     fun isBusy() = preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() || outgoingFiles.isNotEmpty()
 
     private val attachmentTerminals = AttachmentTerminals { SystemClock.elapsedRealtime() }
+    @Synchronized fun fileTransferPeer(gid: String): String? = preparedFiles[gid]?.peerId ?: outgoingFiles[gid]?.peerId ?: incomingFiles[gid]?.peerId
+    @Synchronized fun fileTerminalState(peer: String, gid: String) = attachmentTerminals.state(peer, gid)
 
 
     // ── セッション管理 ──────────────────────────────────────────────
@@ -1895,7 +1904,7 @@ class WifiAwareEngine(val context: Context) {
 
     /** 送信側: file_accept 受信 → Responder(サーバー側)を立てて送出 */
     @Synchronized
-    private fun onFileAccept(gid: String, session: DiscoverySession, peerHandle: PeerHandle) {
+    private fun onFileAccept(gid: String, session: DiscoverySession?, peerHandle: PeerHandle?, authenticatedBle: Boolean = false) {
         preparedFiles[gid]?.let { prepared ->
             if (prepared.accepted) {
                 Log.d(TAG, "onFileAccept: duplicate accept gid=$gid — ignoring")
@@ -1938,7 +1947,7 @@ class WifiAwareEngine(val context: Context) {
                     .put("stage", "offer_accepted").put("transferred", 0)
                     .put("total", prepared.expectedSize))
                 // 同じ関数へ再入し、既存のResponder/DataPath構築をそのまま使う。
-                onFileAccept(gid, session, peerHandle)
+                onFileAccept(gid, session, peerHandle, authenticatedBle)
                 return
             }
             val payloadTimeout = Runnable {
@@ -1990,7 +1999,7 @@ class WifiAwareEngine(val context: Context) {
         // setPort も Responder でしか有効でないため、旧実装では無効だった。
         val respEntry = findEntryForRole(out.peerId, wantPublish = true)
         val pub = publishSession
-        val specifier = when {
+        val specifier = try { when {
             respEntry != null -> {
                 // 相手を限定したResponder(最も安全)
                 Log.i(TAG, "onFileAccept: Responder(peer限定) gid=$gid port=${ss.localPort}")
@@ -1999,7 +2008,8 @@ class WifiAwareEngine(val context: Context) {
                     .setPort(ss.localPort)
                     .build()
             }
-            pub != null -> {
+            pub != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (!authenticatedBle || out.protocolVersion == 2) -> {
                 // publish由来のハンドルがまだ無い場合のフォールバック。
                 // 相手を限定しないResponderとして待ち受ける。
                 // 誰でも接続を試せる形になるが、PSKは相手のpubkeyから導出した
@@ -2024,6 +2034,10 @@ class WifiAwareEngine(val context: Context) {
                 failOutgoing(out, "no publish session for responder role")
                 return
             }
+        }
+        } catch (e: Exception) {
+            failOutgoing(out, "responder specifier failed: ${e.javaClass.simpleName}")
+            return
         }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
@@ -2112,7 +2126,7 @@ class WifiAwareEngine(val context: Context) {
                     return
                 }
             }
-        } else {
+        } else if (!handshakeAssist.contains(gid)) {
             Log.e(TAG, "onFileAccept: file_ready を送るハンドルが無い gid=$gid")
             failOutgoing(out, "no handle for file_ready")
             return
@@ -2923,9 +2937,8 @@ class WifiAwareEngine(val context: Context) {
             ?: run { call.resolve(JSObject().put("status", "not_found").put("gid", gid)); return }
         if (owner != null && peer != owner) { call.reject("transfer peer mismatch"); return }
         val previous = attachmentTerminals.state(peer, gid)
-        if (previous == "complete") {
-            fileDiagnostic(gid, peer, "cancel_result_native", "control", "status=complete")
-            call.resolve(JSObject().put("status", "complete").put("gid", gid))
+        if (previous != null) {
+            call.resolve(JSObject().put("status", previous).put("gid", gid))
             return
         }
         val notifyPeer = call.getBoolean("notifyPeer") != false

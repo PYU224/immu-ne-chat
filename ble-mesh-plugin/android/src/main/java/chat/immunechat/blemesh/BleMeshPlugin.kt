@@ -157,6 +157,8 @@ class BleMeshPlugin : Plugin() {
     }
 
     override fun handleOnPause() {
+        BleRecoveryReceiver.schedule(context)
+        BleMeshService.enterBackgroundDiscovery(context)
         BackgroundDiagnostics.record(context, "activity_pause", detail = BackgroundDiagnostics.environment(context).toString())
         super.handleOnPause()
     }
