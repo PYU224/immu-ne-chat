@@ -54,6 +54,10 @@ class WifiAwareEngine(val context: Context) {
     var handshakeBleAvailable: (() -> Boolean)? = null
     var handshakePowerState: (() -> String)? = null
     private val handshakeAssist = FileHandshakeAssist { SystemClock.elapsedRealtime() }
+    private val discoveryFreshness = NanDiscoveryFreshness { SystemClock.elapsedRealtime() }
+    private var lastPathRediscovery = -10_000L
+    private var subscribeEpoch = 0
+
 
     fun retryHandshakeAssist() {
         handshakeAssist.due().forEach { item ->
@@ -92,10 +96,6 @@ class WifiAwareEngine(val context: Context) {
                 }
             }
         } else if (kind == "nan_ready") {
-            if (findEntryForRole(peer, wantPublish = false) == null) {
-                fileDiagnostic(gid, peer, "handshake_waiting_role", "control", "role=subscribe")
-                return
-            }
             startIncomingDataPath(gid)
         }
     }
@@ -109,7 +109,7 @@ class WifiAwareEngine(val context: Context) {
     var eventSink: ((String, JSObject) -> Unit)? = null
     private fun notifyListeners(name: String, data: JSObject) { eventSink?.invoke(name, data) }
     private fun hasListeners(name: String) = eventSink != null
-    fun hasPeer(peer: String) = peerHandles[peer]?.isNotEmpty() == true
+    fun hasPeer(peer: String) = findEntryForRole(peer, true) != null || findEntryForRole(peer, false) != null
     fun isBusy() = preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() || outgoingFiles.isNotEmpty()
 
     private val attachmentTerminals = AttachmentTerminals { SystemClock.elapsedRealtime() }
@@ -192,7 +192,7 @@ class WifiAwareEngine(val context: Context) {
     }
 
     private fun controlObsolete(ps: PendingSend): Boolean = when {
-        ps.mid.startsWith("fileaccept_") -> incomingFiles[ps.mid.removePrefix("fileaccept_")]?.netCb != null || !incomingFiles.containsKey(ps.mid.removePrefix("fileaccept_"))
+        ps.mid.startsWith("fileaccept_") -> incomingFiles[ps.mid.removePrefix("fileaccept_")]?.pathRecovery?.hasStarted() == true || !incomingFiles.containsKey(ps.mid.removePrefix("fileaccept_"))
         ps.mid.startsWith("fileready_") -> outgoingFiles[ps.mid.removePrefix("fileready_")]?.clientSocket != null || !outgoingFiles.containsKey(ps.mid.removePrefix("fileready_"))
         ps.mid.startsWith("filemeta_") -> preparedFiles[ps.mid.removePrefix("filemeta_")]?.accepted == true || outgoingFiles[ps.mid.removePrefix("filemeta_")]?.serverSocket != null || (!preparedFiles.containsKey(ps.mid.removePrefix("filemeta_")) && !outgoingFiles.containsKey(ps.mid.removePrefix("filemeta_")))
         else -> false
@@ -212,6 +212,7 @@ class WifiAwareEngine(val context: Context) {
     /** ハンドルを先頭(最優先)に登録する。受信・再発見したハンドル=
      * 現在生きている証明なので、常に最新を先頭に保つ。 */
     private fun registerHandleFront(peerId: String, handle: PeerHandle, session: DiscoverySession) {
+        if (session !== publishSession && session !== subscribeSession) return
         val list = peerHandles.getOrPut(peerId) { mutableListOf() }
         synchronized(list) {
             list.removeAll { it.handle == handle && it.session == session }
@@ -271,10 +272,53 @@ class WifiAwareEngine(val context: Context) {
         val list = peerHandles[peerId] ?: return null
         return synchronized(list) {
             list.firstOrNull {
-                if (wantPublish) it.session is PublishDiscoverySession
-                else it.session is SubscribeDiscoverySession
+                if (wantPublish) it.session === publishSession
+                else it.session === subscribeSession
             }
         }
+    }
+
+    private fun forgetDiscoverySession(session: DiscoverySession) {
+        discoveryFreshness.forget(session)
+        peerHandles.values.forEach { list -> synchronized(list) { list.removeAll { it.session === session } } }
+    }
+
+    private fun serviceLost(session: DiscoverySession?, handle: PeerHandle, reason: Int) {
+        if (session == null || (session !== subscribeSession && session !== publishSession)) return
+        discoveryFreshness.lost(session, handle)
+        peerHandles.forEach { (peer, list) ->
+            val removed = synchronized(list) { list.removeAll { it.session === session && it.handle == handle } }
+            if (removed) {
+                peerDiscoveredDebounce.remove(peer)
+                fileDiagnostic("unknown", peer, "nan_discovery_lost", "control", "reason=$reason session=${sessionName(session)}")
+                if (!hasPeer(peer)) notifyListeners("peerHandleLost", JSObject().put("peerId", peer))
+            }
+        }
+    }
+
+    private fun freshDataPathEntry(peer: String): PeerHandleEntry? = peerHandles[peer]?.let { list ->
+        synchronized(list) { list.firstOrNull { it.session === subscribeSession && discoveryFreshness.fresh(it.session, it.handle) } }
+    }
+
+    /** Only restart discovery after releasing the failed request. Preserve publish and live paths. */
+    private fun refreshIncomingDiscovery(inc: IncomingFile): Boolean {
+        if (incomingFiles[inc.gid] !== inc || inc.netCb != null || inc.connecting) return false
+        if (outgoingFiles.isNotEmpty() || preparedFiles.isNotEmpty() ||
+            incomingFiles.values.any { it.netCb != null || it.connecting }) return false
+        if (subscribeStarting.get()) return false
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPathRediscovery < REDISCOVERY_MIN_INTERVAL_MS) return false
+        val self = selfPubkey ?: return false
+        lastPathRediscovery = now
+        val old = subscribeSession
+        subscribeSession = null // stale close callbacks must not abort the retained approved transfer
+        old?.let { forgetDiscoverySession(it); try { it.close() } catch (_: Exception) {} }
+        peerDiscoveredDebounce.clear()
+        fileDiagnostic(inc.gid, inc.peerId, "nan_datapath_rediscovery", "incoming", "attempt=${inc.pathRecovery.attempt}")
+        startSubscribe(NativeCall(JSONObject().put("peerId", self), {}, { error ->
+            fileDiagnostic(inc.gid, inc.peerId, "nan_rediscovery_failed", "incoming", error)
+        }))
+        return true
     }
 
     /** 失敗したエントリを退避し、次の候補があれば同一payloadを自動再送する。
@@ -596,6 +640,9 @@ class WifiAwareEngine(val context: Context) {
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
         @Volatile var connecting: Boolean = false,
+        val pathRecovery: NanPathRecovery = NanPathRecovery { SystemClock.elapsedRealtime() },
+        var discoveryTask: Runnable? = null,
+        var discoveryRequested: Boolean = false,
     )
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingFile>()
     private val preparedFiles = ConcurrentHashMap<String, PreparedFile>()
@@ -1005,7 +1052,12 @@ class WifiAwareEngine(val context: Context) {
                         call.resolve(JSObject().put("status", "publishing"))
                     }
 
+                    override fun onServiceLost(peerHandle: PeerHandle, reason: Int) {
+                        serviceLost(ownedSession, peerHandle, reason)
+                    }
+
                     override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
+                        if (ownedSession == null || ownedSession !== publishSession) return
                         handleIncomingMessage(peerHandle, message, ownedSession)
                     }
 
@@ -1054,8 +1106,10 @@ class WifiAwareEngine(val context: Context) {
             call.resolve(JSObject().put("status", "subscribing")); return
         }
 
+        val epoch = ++subscribeEpoch
         ensureAttached(
-            onReady = { session ->
+            onReady = ready@ { session ->
+                if (epoch != subscribeEpoch) return@ready
                 val config = SubscribeConfig.Builder()
                     .setServiceName(SERVICE_NAME)
                     .build()
@@ -1064,6 +1118,7 @@ class WifiAwareEngine(val context: Context) {
                     private var ownedSession: SubscribeDiscoverySession? = null
 
                     override fun onSubscribeStarted(sub: SubscribeDiscoverySession) {
+                        if (epoch != subscribeEpoch) { sub.close(); return }
                         ownedSession = sub
                         subscribeSession = sub
                         subscribeStarting.set(false)
@@ -1076,6 +1131,8 @@ class WifiAwareEngine(val context: Context) {
                         serviceSpecificInfo: ByteArray,
                         matchFilter: List<ByteArray>,
                     ) {
+                        val current = ownedSession ?: return
+                        if (epoch != subscribeEpoch || current !== subscribeSession) return
                         val rawSsi = String(serviceSpecificInfo, Charsets.UTF_8)
                         var peerId = rawSsi
                         var peerHandleName = ""
@@ -1098,7 +1155,8 @@ class WifiAwareEngine(val context: Context) {
                         }
                         peerId = peerId.lowercase()
                         // 再発見されたハンドル=最新 → 先頭に登録(staleハンドル優先問題の修正)
-                        ownedSession?.let { registerHandleFront(peerId, peerHandle, it) }
+                        discoveryFreshness.found(current, peerHandle)
+                        registerHandleFront(peerId, peerHandle, current)
                         // 5秒以内の同一ピアへの重複通知を抑制
                         val now = System.currentTimeMillis()
                         val last = peerDiscoveredDebounce[peerId] ?: 0L
@@ -1107,6 +1165,7 @@ class WifiAwareEngine(val context: Context) {
                             return
                         }
                         peerDiscoveredDebounce[peerId] = now
+                        fileDiagnostic("unknown", peerId, "nan_discovery_fresh", "control", "sessionId=${System.identityHashCode(current)} handleId=${System.identityHashCode(peerHandle)}")
                         Log.d(TAG, "Peer discovered: $peerId (total handles: ${peerHandles[peerId]?.size}, profile=${peerDisplayName.isNotEmpty() || peerHandleName.isNotEmpty()})")
                         notifyListeners("peerDiscovered", JSObject()
                             .put("peerId", peerId)
@@ -1115,7 +1174,12 @@ class WifiAwareEngine(val context: Context) {
                             .put("profileVersion", if (rawSsi.startsWith("{")) 2 else 1))
                     }
 
+                    override fun onServiceLost(peerHandle: PeerHandle, reason: Int) {
+                        serviceLost(ownedSession, peerHandle, reason)
+                    }
+
                     override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray) {
+                        if (ownedSession == null || ownedSession !== subscribeSession || epoch != subscribeEpoch) return
                         handleIncomingMessage(peerHandle, message, ownedSession)
                     }
 
@@ -1131,8 +1195,8 @@ class WifiAwareEngine(val context: Context) {
                     override fun onSessionTerminated() {
                         val terminated = ownedSession
                         ownedSession = null
+                        if (epoch != subscribeEpoch || terminated == null || subscribeSession !== terminated) return
                         subscribeStarting.set(false)
-                        if (terminated == null || subscribeSession !== terminated) return
                         abortAllFileTransfers("subscribe session terminated")
                         subscribeSession = null
                         peerHandles.clear()
@@ -1141,13 +1205,14 @@ class WifiAwareEngine(val context: Context) {
                     }
 
                     override fun onSessionConfigFailed() {
+                        if (epoch != subscribeEpoch) return
                         subscribeStarting.set(false)
                         call.reject("WiFi Aware subscribe config failed")
                     }
                 }, mainHandler)
             },
             onFail = {
-                subscribeStarting.set(false)
+                if (epoch == subscribeEpoch) subscribeStarting.set(false)
                 call.reject("WiFi Aware attach failed")
             }
         )
@@ -1780,37 +1845,52 @@ class WifiAwareEngine(val context: Context) {
 
     /** file_ready を受けて Initiator としてDataPathを要求する。
      *  Responderが待ち受けている状態でのみ呼ばれる。 */
+    private fun failIncomingPath(inc: IncomingFile, reason: String) {
+        if (!incomingFiles.remove(inc.gid, inc)) return
+        sendFileAbort(inc.peerId, inc.gid, reason)
+        cleanupIncoming(inc)
+        notifyListeners("fileError", JSObject().put("peerId", inc.peerId).put("gid", inc.gid).put("error", reason))
+    }
+
     private fun startIncomingDataPath(gid: String) {
-        val inc = incomingFiles[gid] ?: run {
-            Log.w(TAG, "file_ready: unknown gid=$gid — ignoring"); return
+        val inc = incomingFiles[gid] ?: return
+        if (inc.pathRecovery.ready()) {
+            handshakeAssist.remove(gid)
+            inc.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+            inc.timeoutTask = Runnable { failIncomingPath(inc, "datapath_setup_timeout") }
+            mainHandler.postDelayed(inc.timeoutTask!!, NanPathRecovery.TOTAL_MS)
         }
-        if (inc.netCb != null) return // NAN and BLE ready may arrive in either order.
-        handshakeAssist.remove(gid)
-        fileDiagnostic(gid, inc.peerId, "handshake_datapath_start", "incoming", powerDetail())
-        inc.timeoutTask?.let { mainHandler.removeCallbacks(it) }
+        advanceIncomingPath(inc)
+    }
+
+    private fun advanceIncomingPath(inc: IncomingFile) {
+        if (incomingFiles[inc.gid] !== inc || inc.netCb != null || inc.connecting) return
+        val gid = inc.gid
         val peerId = inc.peerId
         val psk = inc.psk
         val expectedSize = inc.expectedSize
-        Log.i(TAG, "file_ready受信 → Initiatorとして要求 gid=$gid")
-        notifyListeners("fileProgress", JSObject()
-            .put("gid", gid).put("peerId", peerId).put("stage", "file_ready_received"))
-
-        // Initiator(クライアント側): subscribeセッションを明示的に選ぶ。
-        // 受信側は必ず Initiator に固定する。ポートは指定しない
-        // (setPort は Responder 専用で、Initiator が指定しても伝わらない)。
-        val initEntry = findEntryForRole(peerId, wantPublish = false) ?: run {
-            Log.w(TAG, "file_ready: subscribe由来のハンドルが無い gid=$gid")
-            incomingFiles.remove(gid)?.let { cleanupIncoming(it) }
-            notifyListeners("fileError", JSObject()
-                .put("peerId", peerId).put("gid", gid).put("error", "no_subscribe_handle"))
-            return
+        val entry = freshDataPathEntry(peerId)
+        when (inc.pathRecovery.next(entry != null)) {
+            NanPathRecovery.Decision.IGNORE -> return
+            NanPathRecovery.Decision.FAIL -> { failIncomingPath(inc, "datapath_recovery_exhausted"); return }
+            NanPathRecovery.Decision.WAIT -> {
+                if (!inc.discoveryRequested) inc.discoveryRequested = refreshIncomingDiscovery(inc)
+                if (inc.discoveryTask == null) {
+                    inc.discoveryTask = Runnable { inc.discoveryTask = null; advanceIncomingPath(inc) }
+                    mainHandler.postDelayed(inc.discoveryTask!!, 500)
+                }
+                return
+            }
+            NanPathRecovery.Decision.START -> Unit
         }
-        if (initEntry.session !is SubscribeDiscoverySession) {
-            Log.w(TAG, "acceptFile: subscribe由来のハンドルが無い — Initiatorになれない可能性 gid=$gid")
-        }
-        val specifier = WifiAwareNetworkSpecifier.Builder(initEntry.session, initEntry.handle)
-            .setPskPassphrase(psk)
-            .build()
+        val initEntry = entry ?: return
+        val attempt = inc.pathRecovery.attempt
+        inc.discoveryTask?.let { mainHandler.removeCallbacks(it) }; inc.discoveryTask = null
+        fileDiagnostic(gid, peerId, "handshake_datapath_start", "incoming", "attempt=$attempt freshDiscovery=true ${powerDetail()}")
+        notifyListeners("fileProgress", JSObject().put("gid", gid).put("peerId", peerId).put("stage", "file_ready_received"))
+        val specifier = try {
+            WifiAwareNetworkSpecifier.Builder(initEntry.session, initEntry.handle).setPskPassphrase(psk).build()
+        } catch (e: Exception) { failIncomingPath(inc, "specifier_failed:${e.javaClass.simpleName}"); return }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
             .setNetworkSpecifier(specifier)
@@ -1818,7 +1898,9 @@ class WifiAwareEngine(val context: Context) {
 
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val cb = object : ConnectivityManager.NetworkCallback() {
+            private fun current() = incomingFiles[gid] === inc && inc.netCb === this && inc.pathRecovery.current(attempt)
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (!current()) return
                 val info = caps.transportInfo as? WifiAwareNetworkInfo
                 if (info == null) {
                     // TRANSPORT_WIFI_AWARE なのに WifiAwareNetworkInfo が無い =
@@ -1843,6 +1925,8 @@ class WifiAwareEngine(val context: Context) {
                 }
                 if (inc.connecting) return
                 inc.connecting = true
+                // Transfer has its own IO deadlines; setup expiry must not erase a saved file.
+                inc.timeoutTask?.let { mainHandler.removeCallbacks(it) }; inc.timeoutTask = null
                 fileDiagnostic(gid, peerId, "handshake_datapath_available", "incoming", powerDetail())
                 Log.i(TAG, "acceptFile: DataPath up, connecting to [$peerIpv6]:$port gid=$gid")
                 notifyListeners("fileProgress", JSObject()
@@ -1851,55 +1935,37 @@ class WifiAwareEngine(val context: Context) {
                 ioExecutor.execute { receiveFileOverTcp(network, peerIpv6, port, inc) }
             }
             override fun onAvailable(network: Network) {
+                if (!current()) return
                 Log.i(TAG, "acceptFile: network onAvailable gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "net_available"))
             }
             override fun onLost(network: Network) {
+                if (!current()) return
                 Log.w(TAG, "acceptFile: network lost gid=$gid")
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "net_lost"))
             }
             override fun onUnavailable() {
-                // 受信側はInitiator。file_readyを受けてから要求しており、
-                // 相手は既にResponderとして待っているはずなので、
-                // ここでのunavailableは本当に繋がらない状況を意味する。
-                // (送信側とは扱いが異なる。onUnavailableの非対称性に注意)
-                fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", powerDetail())
-                Log.w(TAG, "acceptFile: network unavailable gid=$gid")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", peerId).put("stage", "net_unavailable"))
-                sendFileAbort(peerId, gid, "network_unavailable")
-                val i = incomingFiles.remove(gid) ?: return
-                cleanupIncoming(i)
-                notifyListeners("fileError", JSObject()
-                    .put("peerId", peerId).put("gid", gid).put("error", "network_unavailable"))
+                if (!current() || !inc.pathRecovery.failed(attempt)) return
+                fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", "attempt=$attempt ${powerDetail()}")
+                inc.netCb = null
+                try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                discoveryFreshness.forget(initEntry.session)
+                inc.discoveryRequested = false
+                advanceIncomingPath(inc)
             }
         }
+
         inc.netCb = cb
         try {
-            cm.requestNetwork(request, cb)
+            cm.requestNetwork(request, cb, mainHandler, NanPathRecovery.REQUEST_MS)
             notifyListeners("fileProgress", JSObject()
                 .put("gid", gid).put("peerId", peerId).put("stage", "initiator_requested")
                 .put("detail", "expected=${expectedSize}B"))
         } catch (e: Exception) {
-            Log.e(TAG, "file_ready: requestNetwork failed: ${e.javaClass.simpleName}: ${e.message}")
-            incomingFiles.remove(gid)?.let { cleanupIncoming(it) }
-            notifyListeners("fileError", JSObject()
-                .put("peerId", peerId).put("gid", gid)
-                .put("error", "request_network_failed: ${e.message}"))
-            return
+            failIncomingPath(inc, "request_network_failed:${e.javaClass.simpleName}")
         }
-
-        val timeout = Runnable {
-            val i = incomingFiles.remove(gid) ?: return@Runnable
-            sendFileAbort(peerId, gid, "receive_timeout")
-            cleanupIncoming(i)
-            notifyListeners("fileError", JSObject()
-                .put("peerId", peerId).put("gid", gid).put("error", "receive_timeout"))
-        }
-        inc.timeoutTask = timeout
-        mainHandler.postDelayed(timeout, HANDSHAKE_TIMEOUT_MS * 2)
     }
 
     /** 送信側: file_accept 受信 → Responder(サーバー側)を立てて送出 */
@@ -2665,6 +2731,8 @@ class WifiAwareEngine(val context: Context) {
     }
 
     private fun cleanupIncoming(i: IncomingFile) {
+        i.pathRecovery.close()
+        i.discoveryTask?.let { mainHandler.removeCallbacks(it) }; i.discoveryTask = null
         handshakeAssist.remove(i.gid)
         mainHandler.post { runDeferredRediscovery() }
         i.timeoutTask?.let { mainHandler.removeCallbacks(it) }
@@ -3004,6 +3072,8 @@ class WifiAwareEngine(val context: Context) {
 
     // ── stopSession ──────────────────────────────────────────────────
     fun stopSession(call: NativeCall) {
+        subscribeEpoch++
+        discoveryFreshness.clear()
         releaseAllTransfers()
         publishStarting.set(false)
         subscribeStarting.set(false)
@@ -3020,6 +3090,8 @@ class WifiAwareEngine(val context: Context) {
 
     // ── プラグイン破棄時 ──────────────────────────────────────────────
     fun close() {
+        subscribeEpoch++
+        discoveryFreshness.clear()
         releaseAllTransfers()
         publishStarting.set(false)
         subscribeStarting.set(false)

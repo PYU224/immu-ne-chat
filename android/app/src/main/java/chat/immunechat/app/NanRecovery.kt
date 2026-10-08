@@ -1,0 +1,65 @@
+package chat.immunechat.app
+
+/** Follow-up traffic is not evidence that the driver's discovery cache still exists. */
+internal class NanDiscoveryFreshness(private val now: () -> Long) {
+    private data class Key(val session: Any, val handle: Any)
+    private val discovered = mutableMapOf<Key, Long>()
+    @Synchronized fun found(session: Any, handle: Any) {
+        val time = now()
+        discovered.entries.removeAll { time - it.value !in 0..30_000L }
+        val key = Key(session, handle)
+        if (key !in discovered && discovered.size >= 1024) discovered.remove(discovered.keys.first())
+        discovered[key] = time
+    }
+    @Synchronized fun lost(session: Any, handle: Any) { discovered.remove(Key(session, handle)) }
+    @Synchronized fun forget(session: Any) { discovered.keys.removeAll { it.session === session } }
+    @Synchronized fun clear() { discovered.clear() }
+    @Synchronized fun fresh(session: Any, handle: Any): Boolean =
+        discovered[Key(session, handle)]?.let { now() - it in 0..30_000L } == true
+}
+
+/** At most two network requests; each retry requires rediscovery. Duplicate ready does not reset it. */
+internal class NanPathRecovery(private val now: () -> Long) {
+    enum class Decision { START, WAIT, IGNORE, FAIL }
+    private var began = false
+    private var closed = false
+    private var active = false
+    private var expires = 0L
+    private var discoveryUntil = 0L
+    var attempt = 0; private set
+    @Synchronized fun hasStarted() = began
+    @Synchronized fun ready(): Boolean {
+        if (began || closed) return false
+        began = true; expires = now() + TOTAL_MS; discoveryUntil = now() + DISCOVERY_MS
+        return true
+    }
+    @Synchronized fun next(fresh: Boolean): Decision {
+        if (!began || closed || active) return Decision.IGNORE
+        if (now() >= expires || now() >= discoveryUntil || attempt >= 2) return Decision.FAIL
+        if (!fresh) return Decision.WAIT
+        attempt++; active = true
+        return Decision.START
+    }
+    @Synchronized fun current(token: Int) = !closed && active && token == attempt
+    @Synchronized fun failed(token: Int): Boolean {
+        if (!current(token)) return false
+        active = false
+        discoveryUntil = minOf(expires, now() + DISCOVERY_MS)
+        return true
+    }
+    @Synchronized fun close() { closed = true; active = false }
+    companion object {
+        const val DISCOVERY_MS = 12_000L
+        const val TOTAL_MS = 60_000L
+        const val REQUEST_MS = 20_000
+    }
+}
+
+/** One terminal route decision even if an old NAN callback arrives after BLE fallback. */
+internal class TextSendBudget(private val now: () -> Long, val bleEligible: Boolean) {
+    val deadline = now() + if (bleEligible) BLE_WAIT_MS else 20_000L
+    @Volatile var finished = false; private set
+    fun expired() = now() >= deadline
+    @Synchronized fun finish(): Boolean { if (finished) return false; finished = true; return true }
+    companion object { const val BLE_WAIT_MS = 5_000L }
+}
