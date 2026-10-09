@@ -111,3 +111,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.app.BleConsentResponderTestKt
   "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleRecoveryPolicy.kt" \
   "$script_dir/BleRecoveryPolicyTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleRecoveryPolicyTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/NanRecovery.kt" \
+  "$script_dir/NanRecoveryTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.NanRecoveryTestKt

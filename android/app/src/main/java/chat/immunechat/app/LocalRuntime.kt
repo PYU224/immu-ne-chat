@@ -325,38 +325,68 @@ class LocalRuntime private constructor(private val context: Context) {
     }
     private fun psk(peer:String)=LocalCipher.derive(peerKey(peer)?:error("missing peer key"),"immunechat-aware-psk-v1").joinToString(""){"%02x".format(it)}.take(32)
     fun sendText(call:NativeCall) { handler.post {
+        var abort: (() -> Unit)? = null
         try {
             val peer=call.getString("peerId")?:error("peer required")
             val mid=call.getString("mid")?:error("mid required")
             val text=call.getString("content")?:error("content required")
+            val account=self
             val requestId=UUID.randomUUID().toString()
+            val gid=UUID.randomUUID().toString()
             require(text.toByteArray().size<=LocalCipher.MAX_TEXT_BYTES&&!text.startsWith("__IMG__")&&!text.startsWith("__FILE__"))
             val sealed=controlCipher(peer,JSONObject().put("t","text").put("mid",mid).put("text",text))
-            fun fallback() { readyGate.remove(requestId);diag("text_ble_fallback",mid);if(sealed.toByteArray().size<=4096&&sendBle(peer,sealed))call.resolve(JSObject().put("route","ble"))else call.reject("local message pending") }
+            val budget=TextSendBudget({SystemClock.elapsedRealtime()},allowed("ble")&&sealed.toByteArray().size<=4096)
+            var expiry:Runnable?=null
+            var transferEngine:WifiAwareEngine?=null
+            fun clear() { expiry?.let{handler.removeCallbacks(it)};negotiations.remove(mid);readyGate.remove(requestId) }
+            fun fallback() {
+                if(!budget.finish())return
+                clear()
+                transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
+                if(account!=self){call.reject("account changed");return}
+                if(transferEngine!=null)sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
+                diag("text_ble_fallback",mid,"budgetExpired=${budget.expired()}")
+                if(allowed("ble")&&sealed.toByteArray().size<=4096&&sendBle(peer,sealed))call.resolve(JSObject().put("route","ble"))
+                else call.reject("local message pending")
+            }
+            abort = { if(budget.finish()){clear();transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false))) } }
             if(!allowed("aware")){fallback();return@post}
-            if(!foreground&&sealed.toByteArray().size<=4096&&engine?.hasPeer(peer)!=true){fallback();return@post}
             if(sealed.toByteArray().size<=4096 && engine?.hasPeer(peer)!=true && allowed("ble")) {
                 if(foreground){startAware();sendControl(peer,JSONObject().put("t","wake"))}
                 fallback();return@post
             }
-            val deadline=SystemClock.elapsedRealtime()+20_000
-            negotiations[mid]=Pair(peer,deadline)
-            readyGate.begin(requestId,peer,deadline)
+            negotiations[mid]=Pair(peer,budget.deadline)
+            readyGate.begin(requestId,peer,budget.deadline)
             startAware()
             wakeLock.acquire(120_000)
             sendControl(peer,JSONObject().put("t","wake").put("mid",requestId))
-            diag("text_waiting_peer_ready",mid,"request=$requestId")
+            diag("text_waiting_peer_ready",mid,"request=$requestId bleBudgetMs=${if(budget.bleEligible)TextSendBudget.BLE_WAIT_MS else -1}")
+            if(budget.bleEligible) {
+                expiry=Runnable { fallback() }
+                handler.postDelayed(expiry!!,(budget.deadline-SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            }
             fun attempt() {
-                if(!allowed("aware")){negotiations.remove(mid);fallback();return}
+                if(budget.finished)return
+                if(account!=self || !allowed("aware") || budget.expired()){fallback();return}
                 if(engine?.hasPeer(peer)==true&&readyGate.ready(requestId,peer,SystemClock.elapsedRealtime())){
                     readyGate.remove(requestId)
-                    val args=JSONObject().put("peerId",peer).put("gid",UUID.randomUUID().toString()).put("messageId",mid).put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4").put("mimeType","application/x-immunechat-text-v4").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))
-                    engine!!.sendFile(NativeCall(args,{negotiations.remove(mid);call.resolve(JSObject().put("route","aware"))},{negotiations.remove(mid);fallback()}))
-                }else if(SystemClock.elapsedRealtime()>deadline){negotiations.remove(mid);fallback()}
-                else handler.postDelayed({attempt()},300)
+                    val args=JSONObject().put("peerId",peer).put("gid",gid).put("messageId",mid).put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4").put("mimeType","application/x-immunechat-text-v4").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))
+                    transferEngine=engine
+                    try {
+                        engine!!.sendFile(NativeCall(args,{
+                            handler.post {
+                                if(budget.finish()){
+                                    clear()
+                                    if(account==self)call.resolve(JSObject().put("route","aware"))
+                                    else call.reject("account changed")
+                                }
+                            }
+                        },{handler.post { fallback() }}))
+                    } catch(_:Exception) { fallback() }
+                }else handler.postDelayed({attempt()},300)
             }
             attempt()
-        }catch(e:Exception){call.reject(e.message?:"local send failed")}
+        }catch(e:Exception){abort?.invoke();call.reject(e.message?:"local send failed")}
     } }
     private fun fileRequest(args:JSONObject)=JSONObject().put("t","file").put("gid",args.getString("gid"))
         .put("size",args.getInt("size")).put("fileName",args.getString("fileName").take(120))
