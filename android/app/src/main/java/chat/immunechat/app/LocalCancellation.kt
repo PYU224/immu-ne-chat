@@ -8,11 +8,19 @@ internal class LocalCancellation(now: () -> Long) {
     fun state(peer: String, gid: String) = terminals.state(peer, gid)
     fun cancel(peer: String, gid: String, notifyPeer: Boolean,
                stopLocal: () -> Unit, sendRemote: () -> Boolean): Result {
+        return finish(peer, gid, "cancelled", notifyPeer, stopLocal, sendRemote)
+    }
+    fun fail(peer: String, gid: String, notifyPeer: Boolean,
+             stopLocal: () -> Unit, sendRemote: () -> Boolean): Result =
+        finish(peer, gid, "failed", notifyPeer, stopLocal, sendRemote)
+    private fun finish(peer: String, gid: String, state: String, notifyPeer: Boolean,
+                       stopLocal: () -> Unit, sendRemote: () -> Boolean): Result {
         terminals.state(peer, gid)?.let { return Result(it, false, "not_requested") }
         // Commit before callbacks: synchronous echo/reentrant UI calls must also stop here.
-        terminals.finish(peer, gid, "cancelled")
+        terminals.finish(peer, gid, state)
         stopLocal()
         val sent = if (!notifyPeer) "not_requested" else if (sendRemote()) "enqueued" else "failed"
-        return Result("cancelled", true, sent)
+        return Result(state, true, sent)
     }
 }
+

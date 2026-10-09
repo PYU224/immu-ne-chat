@@ -85,7 +85,7 @@ class LocalRuntime private constructor(private val context: Context) {
         try {
             val next=call.data
             require(next.optString("pubkey").matches(Regex("[0-9a-f]{64}")) || (next.optString("pubkey").isEmpty() && next.optJSONObject("enabled")?.optBoolean("ble")!=true && next.optJSONObject("enabled")?.optBoolean("aware")!=true))
-            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
+            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();failureReplies.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
             store.configure(next);config=JSONObject(next.toString())
             if(!allowed("aware")){stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("NAN disabled") };sending.clear()}
             if(!allowed("ble")) BleMeshService.getOrCreate(context).stop()
@@ -137,7 +137,7 @@ class LocalRuntime private constructor(private val context: Context) {
             negotiations.entries.removeAll { now>it.value.second }
             recentControl.entries.removeAll { now-it.value>120_000 }
             sending.toMap().forEach { (gid,s)->
-                if(now>s.expires&&!s.started){sending.remove(gid);diag("file_negotiation_failed",gid,if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out");s.call.reject(if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out");sendControl(s.peer,JSONObject().put("t","cancel").put("gid",gid))}
+                if(now>s.expires&&!s.started){diag("file_negotiation_failed",gid,if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out");s.call.reject(if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out")}
                 else if(!s.ready&&!s.started&&now>=s.nextOffer){s.nextOffer=now+5_000;s.offered=sendControl(s.peer,fileRequest(s.data));diag("file_offer_retry",gid,"queued=${s.offered}")}
                 else if(s.ready&&!s.started&&engine?.hasPeer(s.peer)==true){s.started=true;diag("file_transfer_start",gid,"peer=${s.peer.take(16)}");engine!!.sendAttachment(s.call)}
             }
@@ -279,19 +279,24 @@ class LocalRuntime private constructor(private val context: Context) {
                 val gid=body.optString("gid")
                 if(route=="ble" && gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}"))) engine?.receiveHandshakeControl(peer,gid,t)
             }
-            "ready" -> sending[body.optString("gid")]?.takeIf { it.peer==peer&&!it.ready }?.let {
-                it.ready=true
-                val gid=body.optString("gid")
-                diag("file_recipient_ready",gid)
-                sink?.invoke("fileProgress",JSObject().put("gid",gid).put("peerId",peer).put("stage","recipient_accept_confirmed"))
-                startAware()
+            "ready" -> {
+                val failedGid=body.optString("gid")
+                if(cancellations.state(peer,failedGid)=="failed")sendFailure(peer,failedGid)
+                sending[failedGid]?.takeIf { it.peer==peer&&!it.ready }?.let {
+                    it.ready=true
+                    val gid=body.optString("gid")
+                    diag("file_recipient_ready",gid)
+                    sink?.invoke("fileProgress",JSObject().put("gid",gid).put("peerId",peer).put("stage","recipient_accept_confirmed"))
+                    startAware()
+                }
             }
             "decline" -> sending[body.optString("gid")]?.takeIf { it.peer==peer }?.let { sending.remove(body.optString("gid"));it.call.reject("recipient declined") }
             "cancel" -> {
                 val gid=body.optString("gid")
                 require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
-                val result=cancelLocal(peer,gid,false)
-                if(!result.first || result.status=="complete")return
+                val failed=body.optString("reason")=="transfer_failed"
+                val result=cancelLocal(peer,gid,false,failed)
+                if(!result.first || result.status=="complete" || failed)return
                 val fk=LocalCipher.derive(key,"immunechat-aware-file-v2:$gid")
                 val mac=javax.crypto.Mac.getInstance("HmacSHA256").apply { init(javax.crypto.spec.SecretKeySpec(fk,"HmacSHA256")) }
                 val auth=Base64.getEncoder().encodeToString(mac.doFinal("immunechat-file-cancel-v1:$gid:$peer".toByteArray()))
@@ -299,29 +304,51 @@ class LocalRuntime private constructor(private val context: Context) {
             }
         }
     }
-    private fun cancelLocal(peer:String,gid:String,notifyPeer:Boolean):LocalCancellation.Result {
+    private fun cancelLocal(peer:String,gid:String,notifyPeer:Boolean,failed:Boolean=false):LocalCancellation.Result {
         val owner=sending[gid]?.peer ?: engine?.fileTransferPeer(gid)
         if(owner!=null && owner!=peer)return LocalCancellation.Result("not_found",false,"not_requested")
         if(engine?.fileTerminalState(peer,gid)=="complete")cancellations.complete(peer,gid)
         val known=owner==peer || offers.containsKey("$peer:$gid")
         if(!known && cancellations.state(peer,gid)==null) {
             // A reordered cancel can precede the offer. Remember it, but do not alter another chat.
-            if(!notifyPeer)cancellations.cancel(peer,gid,false,{}, {false})
+            if(!notifyPeer) {
+                if(failed)cancellations.fail(peer,gid,false,{}, {false})
+                else cancellations.cancel(peer,gid,false,{}, {false})
+            }
             return LocalCancellation.Result("not_found",false,"not_requested")
         }
-        return cancellations.cancel(peer,gid,notifyPeer,stopLocal={
+        val stopLocal:()->Unit={
             val pending=sending.remove(gid)
             removeOffer(peer,gid)
-            engine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
-            if(pending?.started==false)pending.call.reject(if(notifyPeer) "cancelled_by_user" else "cancelled_by_peer")
+            engine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false).put("failed",failed)))
+            val reason=if(failed) "peer_transfer_failed" else if(notifyPeer) "cancelled_by_user" else "cancelled_by_peer"
+            if(pending?.started==false)pending.call.reject(reason)
             persist("fileError",JSObject().put("peerId",peer).put("gid",gid)
-                .put("error",if(notifyPeer) "cancelled_by_user" else "cancelled_by_peer"),"fileError:$peer:$gid")
-            diag("file_cancel_committed",gid,"peer=${peer.take(16)} origin=${if(notifyPeer) "local" else "remote"}")
-        },sendRemote={
+                .put("error",reason),"fileError:$peer:$gid")
+            diag(if(failed) "file_failure_committed" else "file_cancel_committed",gid,"peer=${peer.take(16)} origin=${if(notifyPeer) "local" else "remote"}")
+        }
+        val sendRemote:()->Boolean={
             val queued=sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
             diag("file_cancel_notification",gid,"queued=$queued")
             queued
-        })
+        }
+        return if(failed)cancellations.fail(peer,gid,false,stopLocal,sendRemote)
+            else cancellations.cancel(peer,gid,notifyPeer,stopLocal,sendRemote)
+    }
+    /** A terminal failure is sent over the encrypted local control channel. An approved
+     * receiver's bounded ready retries also solicit this response if the first one was lost.
+     */
+    private val failureReplies=mutableMapOf<String,Long>()
+    private fun sendFailure(peer:String,gid:String):Boolean {
+        val now=SystemClock.elapsedRealtime()
+        failureReplies.entries.removeAll { now-it.value>120_000 }
+        val key="$peer:$gid"
+        if(failureReplies[key]?.let { now-it<3_000 }==true)return false
+        if(failureReplies.size>=128)return false
+        failureReplies[key]=now
+        val queued=sendControl(peer,JSONObject().put("t","cancel").put("gid",gid).put("reason","transfer_failed"))
+        diag("file_failure_notification",gid,"queued=$queued")
+        return queued
     }
     private fun psk(peer:String)=LocalCipher.derive(peerKey(peer)?:error("missing peer key"),"immunechat-aware-psk-v1").joinToString(""){"%02x".format(it)}.take(32)
     fun sendText(call:NativeCall) { handler.post {
@@ -399,7 +426,15 @@ class LocalRuntime private constructor(private val context: Context) {
                     check(allowed("aware")&&peerKey(peer)!=null){"NAN unavailable or peer unknown"}
                     check(!sending.containsKey(gid)&&sending.values.none{it.peer==peer}){"peer busy"}
                     val args=JSONObject(call.data.toString())
-                    val op=NativeCall(args,{sending.remove(gid);call.resolve(it)},{sending.remove(gid);call.reject(it)})
+                    val op=NativeCall(args,{sending.remove(gid);call.resolve(it)},{error ->
+                        // Remove and mark terminal before notifying: late ready/metadata must
+                        // not resurrect this transfer, nor may cancellation errors echo back.
+                        val active=sending.remove(gid)
+                        if(active!=null && cancellations.state(peer,gid)==null) {
+                            cancellations.fail(peer,gid,true,{}, {sendFailure(peer,gid)})
+                        }
+                        call.reject(error)
+                    })
                     sending[gid]=Sending(peer,args,op,SystemClock.elapsedRealtime()+90_000)
                     diag("file_offer_send",gid,"peer=${peer.take(16)}")
                     sending[gid]?.nextOffer=SystemClock.elapsedRealtime()+5_000
@@ -448,6 +483,7 @@ class LocalRuntime private constructor(private val context: Context) {
             when(name) {
                 "fileOffer" -> {
                     if(cancellations.state(peer,gid)!=null)return
+                    if(engine?.fileTransferPeer(gid)!=null || engine?.fileTerminalState(peer,gid)!=null)return
                     val key=peerKey(peer)?:return
                     if(data.optInt("protocolVersion",1)==2) {
                         val offer=offers["$peer:$gid"]
@@ -515,4 +551,5 @@ class LocalRuntime private constructor(private val context: Context) {
         catch(e:Exception){call.reject("native inbox acknowledgement failed")}
     } }
 }
+
 

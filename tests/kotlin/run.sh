@@ -116,3 +116,9 @@ java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleRecoveryPolicyTestKt
   "$repo_root/android/app/src/main/java/chat/immunechat/app/NanRecovery.kt" \
   "$script_dir/NanRecoveryTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.NanRecoveryTestKt
+
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/NanMetadataRecovery.kt" \
+  "$script_dir/NanMetadataRecoveryTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.NanMetadataRecoveryTestKt

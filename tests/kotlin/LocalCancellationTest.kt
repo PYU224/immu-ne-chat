@@ -18,6 +18,20 @@ fun main() {
     check(pixel.cancel("xiaomi","recursive",true,{
         check(!pixel.cancel("xiaomi","recursive",true,{error("duplicate cleanup")},{error("echo")}).first)
     },{true}).first)
+    var failures=0;var notices=0
+    pixel.fail("xiaomi","failed",true,{
+        failures++
+        check(!pixel.fail("xiaomi","failed",true,{error("reentrant cleanup")},{error("echo")}).first)
+    },{notices++;true})
+    repeat(500) {
+        check(!pixel.fail("xiaomi","failed",true,{failures++},{notices++;true}).first)
+        xiaomi.fail("pixel","failed",false,{failures++},{error("remote failure echoed")})
+    }
+    check(failures==2 && notices==1)
+    check(xiaomi.state("pixel","failed")=="failed")
+    check(xiaomi.cancel("pixel","failed",true,{error("failure reverted")},{error("echo")}).status=="failed")
+    check(pixel.fail("xiaomi","saved",true,{error("saved file erased")},{error("saved file failed remotely")}).status=="complete")
+    check(pixel.state("other","failed")==null)
     now=600_001;check(pixel.state("xiaomi","image")==null)
     println("LocalCancellation: two-device echo loop, 500 duplicates, reentry, completion and peer isolation passed")
 }

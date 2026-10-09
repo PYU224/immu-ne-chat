@@ -183,7 +183,9 @@ class WifiAwareEngine(val context: Context) {
             handleNativeSendFailure("Timeout", expired)
         }
         pendingMsgTimeouts[token] = timeout
-        mainHandler.postDelayed(timeout, SEND_CALLBACK_TIMEOUT_MS)
+        val recoveringMeta = ps.mid.startsWith("filemeta_") &&
+            preparedFiles[ps.mid.removePrefix("filemeta_")]?.metadataRecovery != null
+        mainHandler.postDelayed(timeout, if (recoveringMeta) NanMetadataRecovery.CALLBACK_MS else SEND_CALLBACK_TIMEOUT_MS)
     }
 
     private fun takePendingSend(token: Int): PendingSend? {
@@ -343,6 +345,19 @@ class WifiAwareEngine(val context: Context) {
         traceControlSend(ps, "nan_control_failure", if (tag == "Timeout") "reason=callback_timeout" else "reason=callback_failed callbackSession=$tag platformReason=not_provided")
         // BLE may have completed this handshake before the delayed NAN callback arrives.
         if (controlObsolete(ps)) return
+        // v2 metadata retains the approved transfer across discovery loss. Its own token
+        // and deadline replace the generic alternate-handle loop.
+        preparedFiles[ps.mid.removePrefix("filemeta_")]?.takeIf {
+            ps.mid.startsWith("filemeta_") && it.metadataRecovery != null
+        }?.let { p ->
+            if (p.metadataRecovery!!.failed(ps.attempt)) {
+                discoveryFreshness.lost(ps.entry.session, ps.entry.handle)
+                p.metadataDiscoveryRequested = false
+                fileDiagnostic(p.gid, p.peerId, "nan_metadata_retry_wait", "outgoing", "attempt=${ps.attempt} reason=$tag")
+                driveMetadata(p)
+            }
+            return
+        }
         var lastOneKept = false
         val list = peerHandles[ps.peerId]
         // Role changes during accept retries can pair two Initiators. Preserve Subscribe.
@@ -384,14 +399,7 @@ class WifiAwareEngine(val context: Context) {
             Log.i(TAG, "rediscovery not triggered by a single transient failure peer=${ps.peerId.take(16)}")
         }
 
-        // ── ファイル転送の制御メッセージなら即座に失敗させる (2026-08-09) ──
-        // file_meta / file_accept が送れなかった時点で、その転送は
-        // 100%成立しない。にもかかわらず旧実装は握手タイムアウト(45秒)や
-        // JS側のsendFileタイムアウト(30秒)を待ってから諦めていた。
-        //   2026-08-09 01:53:53 messageSendFailed: filemeta_xxx  ← 失敗確定
-        //   2026-08-09 01:54:21 aware sendFile timeout(30000ms)  ← 28秒の無駄
-        // 分かっている失敗を待つ意味はないので、ここで転送を畳んで
-        // BLE/Nostrへのフォールバックを即座に開始させる。
+        // Legacy metadata has no retained v2 recovery state.
         if (ps.mid.startsWith("filemeta_")) {
             val gid = ps.mid.removePrefix("filemeta_")
             preparedFiles[gid]?.let { p ->
@@ -468,12 +476,13 @@ class WifiAwareEngine(val context: Context) {
             ps.mid.startsWith("filemeta_") -> {
                 val gid = ps.mid.removePrefix("filemeta_")
                 preparedFiles[gid]?.let { p ->
+                    if (p.metadataRecovery != null && !p.metadataRecovery.succeeded(ps.attempt)) return
                     p.timeoutTask?.let { mainHandler.removeCallbacks(it) }
                     val timeout = Runnable {
                         preparedFiles[gid]?.let { failPrepared(it, "file transfer timed out (no accept)") }
                     }
                     p.timeoutTask = timeout
-                    mainHandler.postDelayed(timeout, HANDSHAKE_TIMEOUT_MS)
+                    mainHandler.postDelayed(timeout, minOf(HANDSHAKE_TIMEOUT_MS, p.metadataRecovery?.remaining() ?: HANDSHAKE_TIMEOUT_MS))
                 } ?: armOutgoingAcceptTimeout(gid)
                 gid to "meta_send_succeeded"
             }
@@ -626,6 +635,10 @@ class WifiAwareEngine(val context: Context) {
         @Volatile var acceptedHandle: PeerHandle? = null,
         @Volatile var accepted: Boolean = false,
         var timeoutTask: Runnable? = null,
+        val metadataRecovery: NanMetadataRecovery? = null,
+        val metadata: ByteArray? = null,
+        var metadataTask: Runnable? = null,
+        var metadataDiscoveryRequested: Boolean = false,
     )
     private data class IncomingFile(
         val gid: String, val messageId: String, val peerId: String,
@@ -688,8 +701,66 @@ class WifiAwareEngine(val context: Context) {
             preparedFiles.values.any { it.peerId == peerId } ||
             incomingFiles.values.any { it.peerId == peerId }
 
+    private fun stopMetadata(p: PreparedFile) {
+        p.metadataRecovery?.close()
+        p.metadataTask?.let { mainHandler.removeCallbacks(it) }; p.metadataTask = null
+        pendingMsgTokens.entries.filter { it.value.mid == "filemeta_${p.gid}" }
+            .forEach { takePendingSend(it.key) }
+    }
+
+    private fun refreshMetadataDiscovery(p: PreparedFile): Boolean {
+        if (preparedFiles[p.gid] !== p || p.accepted || subscribeStarting.get()) return false
+        if (outgoingFiles.isNotEmpty() || incomingFiles.isNotEmpty() ||
+            preparedFiles.values.any { it !== p }) return false
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPathRediscovery < REDISCOVERY_MIN_INTERVAL_MS) return false
+        val self = selfPubkey ?: return false
+        lastPathRediscovery = now
+        val old = subscribeSession
+        subscribeSession = null
+        old?.let { forgetDiscoverySession(it); try { it.close() } catch (_: Exception) {} }
+        peerDiscoveredDebounce.clear()
+        fileDiagnostic(p.gid, p.peerId, "nan_metadata_rediscovery", "outgoing", "attempt=${p.metadataRecovery?.attempt}")
+        startSubscribe(NativeCall(JSONObject().put("peerId", self), {}, { error ->
+            fileDiagnostic(p.gid, p.peerId, "nan_metadata_rediscovery_failed", "outgoing", error)
+        }))
+        return true
+    }
+
+    private fun driveMetadata(p: PreparedFile) {
+        if (preparedFiles[p.gid] !== p || p.accepted) return
+        val recovery = p.metadataRecovery ?: return
+        p.metadataTask?.let { mainHandler.removeCallbacks(it) }; p.metadataTask = null
+        val entry = freshDataPathEntry(p.peerId)
+        when (recovery.next(entry != null)) {
+            NanMetadataRecovery.Decision.IGNORE -> return
+            NanMetadataRecovery.Decision.FAIL -> {
+                fileDiagnostic(p.gid, p.peerId, "nan_metadata_exhausted", "outgoing", "attempts=${recovery.attempt}")
+                failPrepared(p, "file metadata recovery exhausted (NAN)")
+            }
+            NanMetadataRecovery.Decision.WAIT -> {
+                if (!p.metadataDiscoveryRequested) p.metadataDiscoveryRequested = refreshMetadataDiscovery(p)
+                val task = Runnable { driveMetadata(p) }
+                p.metadataTask = task
+                mainHandler.postDelayed(task, 500)
+            }
+            NanMetadataRecovery.Decision.SEND -> {
+                val current = entry ?: return
+                val payload = p.metadata ?: return failPrepared(p, "file metadata missing")
+                val token = msgTokenCounter.getAndIncrement()
+                trackPendingSend(token, PendingSend("filemeta_${p.gid}", p.peerId, payload, current, recovery.attempt))
+                try {
+                    current.session.sendMessage(current.handle, token, payload)
+                } catch (e: Exception) {
+                    takePendingSend(token)?.let { handleNativeSendFailure("Exception", it) }
+                }
+            }
+        }
+    }
+
     private fun failPrepared(p: PreparedFile, reason: String) {
         if (!preparedFiles.remove(p.gid, p)) return
+        stopMetadata(p)
         p.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         notifyListeners("fileError", JSObject()
             .put("peerId", p.peerId).put("gid", p.gid).put("error", reason))
@@ -1560,10 +1631,6 @@ class WifiAwareEngine(val context: Context) {
         if (hasFileTransferForPeer(peerId)) {
             call.reject("file transfer already active for peer"); return
         }
-        val entry = findEntryForRole(peerId, wantPublish = false)
-            ?: peerHandles[peerId]?.let { entries -> synchronized(entries) { entries.firstOrNull() } }
-            ?: run { call.reject("Peer not found: $peerId"); return }
-
         val hashB64 = Base64.encodeToString(
             sha256.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
@@ -1602,22 +1669,20 @@ class WifiAwareEngine(val context: Context) {
             expectedSha256 = sha256,
             fileKey = fileKey,
             protocolVersion = 2,
+            metadataRecovery = NanMetadataRecovery { SystemClock.elapsedRealtime() },
+            metadata = metaBytes,
         )
         if (preparedFiles.putIfAbsent(gid, prepared) != null) {
             call.reject("duplicate attachment gid"); return
         }
         call.setKeepAlive(true)
-        val token = msgTokenCounter.getAndIncrement()
-        trackPendingSend(token, PendingSend("filemeta_$gid", peerId, metaBytes, entry, 1))
-        try {
-            entry.session.sendMessage(entry.handle, token, metaBytes)
-            notifyListeners("fileProgress", JSObject()
-                .put("gid", gid).put("peerId", peerId).put("stage", "offer_enqueued")
-                .put("transferred", 0).put("total", size))
-        } catch (e: Exception) {
-            takePendingSend(token)
-            failPrepared(prepared, "attachment offer failed: ${e.message}")
-        }
+        // The total deadline includes missing discovery and missing callbacks.
+        val timeout = Runnable { if (preparedFiles[gid] === prepared) failPrepared(prepared, "file metadata preparation timed out (NAN)") }
+        prepared.timeoutTask = timeout
+        mainHandler.postDelayed(timeout, NanMetadataRecovery.TOTAL_MS)
+        notifyListeners("fileProgress", JSObject().put("gid", gid).put("peerId", peerId)
+            .put("stage", "offer_enqueued").put("transferred", 0).put("total", size))
+        driveMetadata(prepared)
     }
 
     /** 二段階送信の第2段階。accept済みでなければ大きいデータを保持しない。 */
@@ -1976,6 +2041,7 @@ class WifiAwareEngine(val context: Context) {
                 Log.d(TAG, "onFileAccept: duplicate accept gid=$gid — ignoring")
                 return
             }
+            stopMetadata(prepared)
             prepared.timeoutTask?.let { mainHandler.removeCallbacks(it) }
             prepared.accepted = true
             prepared.acceptedSession = session
@@ -2874,6 +2940,14 @@ class WifiAwareEngine(val context: Context) {
                         if (offerGid.isNotEmpty()) sendFileReject(peerId, offerGid, "invalid_offer")
                         return
                     }
+                    if (attachmentTerminals.state(peerId, offerGid) != null) return
+                    incomingFiles[offerGid]?.let { active ->
+                        if (active.peerId == peerId && active.expectedSize == size && active.expectedSha256 == hashHex) {
+                            fileDiagnostic(offerGid, peerId, "nan_metadata_duplicate", "incoming")
+                            retryHandshakeAssist()
+                        }
+                        return
+                    }
                     if (hasFileTransferForPeer(peerId)) {
                         sendFileReject(peerId, offerGid, "peer_busy")
                         return
@@ -2974,6 +3048,7 @@ class WifiAwareEngine(val context: Context) {
         outgoingFiles.values.forEach { cleanupOutgoing(it) }
         outgoingFiles.clear()
         preparedFiles.values.forEach {
+            stopMetadata(it)
             it.timeoutTask?.let { task -> mainHandler.removeCallbacks(task) }
             if (!it.accepted) {
                 it.prepareCall.setKeepAlive(false)
@@ -3023,8 +3098,10 @@ class WifiAwareEngine(val context: Context) {
         fileDiagnostic(gid, peer, "cancel_target_native", direction,
             "registry=$registry total=${out?.plainSize ?: prepared?.expectedSize ?: incoming?.expectedSize ?: 0}" +
             " accepted=${prepared?.accepted} plainBytesProcessed=${out?.diagnosticPlainBytes ?: incoming?.diagnosticPlainBytes ?: 0}")
-        attachmentTerminals.finish(peer, gid, "cancelled")
-        val reason = if (notifyPeer) "cancelled_by_user" else "cancelled_by_peer"
+        val failed = call.getBoolean("failed") == true && !notifyPeer
+        val terminal = if (failed) "failed" else "cancelled"
+        attachmentTerminals.finish(peer, gid, terminal)
+        val reason = if (failed) "peer_transfer_failed" else if (notifyPeer) "cancelled_by_user" else "cancelled_by_peer"
         out?.let { failOutgoing(it, reason) }
         prepared?.let { failPrepared(it, reason) }
         incoming?.let {
@@ -3037,8 +3114,8 @@ class WifiAwareEngine(val context: Context) {
         val notification = if (!notifyPeer) "not_requested"
             else if (key != null && sendFileCancel(peer, gid, key)) "enqueued" else "failed"
         fileDiagnostic(gid, peer, "cancel_result_native", direction,
-            "status=cancelled remoteNotification=$notification")
-        call.resolve(JSObject().put("status", "cancelled").put("gid", gid)
+            "status=$terminal remoteNotification=$notification")
+        call.resolve(JSObject().put("status", terminal).put("gid", gid)
             .put("notification", notification))
     }
 
@@ -3112,3 +3189,4 @@ class WifiAwareEngine(val context: Context) {
         ioExecutor.shutdownNow()
     }
 }
+
