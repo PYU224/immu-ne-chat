@@ -1,3 +1,10 @@
+## 0.1.0-alpha.14
+
+- 受信承諾後にNANのファイル情報送信が失敗しても、同じ転送を保持して再発見・再試行します。最大3回、情報送信開始から承諾応答まで全体60秒、失敗後の再発見待ちは各20秒です。応答が消失した試行は12秒で再試行対象にします。
+- Subscribeだけを再作成し、Publishや他の進行中転送を保護します。古い送信結果・中断後の応答を無視し、受信側に届いていたファイル情報が再送されても進行中の受信を拒否しません。
+- 最終失敗は暗号化されたローカル制御通信で相手へ通知します。通知が失われても、受信側の期限付き準備完了再送に応答して再通知します（最短3秒）。受信側は承諾済み待機を終了し、失敗を表示します。通知を受けて返信し続けるループや、完了済みファイルの取り消しは行いません。
+- ファイル本体はNANのままです。10/9午後のPixel→Xiaomi試験で確認した、DataPath接続より前の復旧漏れを修正しました。実機確認手順: [LOCAL_METADATA_ALPHA14_JA.md](docs/LOCAL_METADATA_ALPHA14_JA.md)。
+
 ## 0.1.0-alpha.13
 
 - NANの制御通信で使える相手情報と、DataPathの確立に必要な発見情報を分離しました。発見の失効通知とセッションの世代を確認し、古い情報だけで接続を続けないようにしました。
@@ -191,5 +198,3 @@ Manual runs publish a dry-run artifact only. A matching `v<versionName>` tag cre
 Delivery, persistence, and reconnection are not guaranteed. Long text, BLE chunking, attachments, Wi-Fi Aware, Nostr, dense environments, congestion, and battery use require more testing. The app has not received an independent security audit and must not be used for emergency, life-safety, disaster-response, or otherwise essential communication.
 
 See [ROADMAP.md](ROADMAP.md) and [GitHub Issues](https://github.com/PYU224/immu-ne-chat/issues) for current work.
-
-

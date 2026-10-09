@@ -99,3 +99,19 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & java -cp $classpath 'chat.immunechat.blemesh.BleConnectionProbeTestKt'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+foreach ($name in @('NanRecovery', 'NanMetadataRecovery')) {
+    & $kotlinc -nowarn -d $testOut `
+        (Join-Path $root "android/app/src/main/java/chat/immunechat/app/$name.kt") `
+        (Join-Path $here "${name}Test.kt")
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & java -cp $classpath "chat.immunechat.app.${name}TestKt"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'android/app/src/main/java/chat/immunechat/app/AttachmentTerminals.kt') `
+    (Join-Path $root 'android/app/src/main/java/chat/immunechat/app/LocalCancellation.kt') `
+    (Join-Path $here 'LocalCancellationTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp $classpath 'chat.immunechat.app.LocalCancellationTestKt'
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
