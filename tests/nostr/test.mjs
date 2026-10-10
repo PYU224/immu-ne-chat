@@ -47,6 +47,7 @@ try {
   assert.equal(parseNostrContact(JSON.stringify({ type: 'immunechat_contact', pubkey: a.publicKey, privateKey: a.privateKey })), null)
   assert.equal(parseNostrContact('nostr:nprofile1broken'), null)
   assert.deepEqual(normalizeRelayHints(['wss://user:pass@example.com', 'wss://example.com/#secret', 'ws://example.com', 'wss://good.example']), ['wss://good.example'])
+  assert.deepEqual(normalizeRelayHints(['wss://example.com/ws/', 'wss://example.com/?token=/']), ['wss://example.com/ws/', 'wss://example.com/?token=/'])
   const legacy = parseNostrContact(JSON.stringify({ type: 'immunechat_contact', pubkey: a.publicKey, handle: 'old', displayName: 'Old QR' }))
   assert.equal(legacy.publicKey, a.publicKey)
   console.log('PASS contact ID round trip, legacy QR, secret rejection and bounded relay hints')

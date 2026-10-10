@@ -265,10 +265,10 @@
       </ion-toolbar></ion-header>
       <ion-content>
         <ion-list v-if="followList.size > 0">
-          <ion-item v-for="pubkey in followList" :key="pubkey">
+          <ion-item v-for="pubkey in followList" :key="pubkey" button @click="openFollowChat(pubkey)">
             <ion-avatar slot="start"><div class="avatar-sm">{{ getContactInitial(pubkey) }}</div></ion-avatar>
             <ion-label><h2>{{ getContactName(pubkey) }}</h2><p>{{ pubkey.slice(0,20) }}...</p></ion-label>
-            <ion-button fill="outline" color="medium" slot="end" size="small" @click="confirmUnfollow(pubkey)"> {{ t('ui.remove') }} </ion-button>
+            <ion-button fill="outline" color="medium" slot="end" size="small" @click.stop="confirmUnfollow(pubkey)"> {{ t('ui.remove') }} </ion-button>
           </ion-item>
         </ion-list>
         <div v-else class="empty-list"><ion-icon :icon="peopleOutline" /><p> {{ t('ui.you_are_not_following_anyone') }} </p></div>
@@ -706,6 +706,11 @@ function getContactName(pubkey: string) {
 }
 function getContactInitial(pubkey: string) {
   return getContactName(pubkey).charAt(0).toUpperCase()
+}
+
+function openFollowChat(pubkey: string) {
+  showFollowSheet.value = false
+  router.push(`/chat/${pubkey}`)
 }
 
 async function confirmUnfollow(pubkey: string) {

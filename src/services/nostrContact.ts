@@ -16,7 +16,7 @@ export function normalizeRelayHints(input: unknown, limit = 3): string[] {
     try {
       const url = new URL(value)
       if (url.protocol !== 'wss:' || !url.hostname || url.username || url.password || url.hash) continue
-      result.add(url.href.replace(/\/$/, ''))
+      result.add(url.pathname === '/' && !url.search ? url.origin : url.href)
     } catch { /* malformed hint */ }
     if (result.size === limit) break
   }
