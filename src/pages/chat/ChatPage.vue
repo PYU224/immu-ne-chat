@@ -125,7 +125,7 @@
               <!-- メッセージメタ（右下インライン） -->
               <div class="message-meta">
                 <span class="message-time">{{ formatTime(msg.createdAt) }}</span>
-                <span v-if="isMyMessage(msg)" :class="['message-status', msg.status]">{{ statusLabel(msg.status) }}</span>
+                <span v-if="isMyMessage(msg)" :class="['message-status', msg.status]">{{ statusLabel(msg.status, msg.transport) }}</span>
               </div>
               <!-- 保留中メッセージの再送ボタン -->
               <span
@@ -436,7 +436,8 @@ function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString(locale.value, { hour: '2-digit', minute: '2-digit' })
 }
 
-function statusLabel(status: string): string {
+function statusLabel(status: string, via?: string): string {
+  if (status === 'sent' && via === 'nostr') return t('ui.relay_accepted')
   const map: Record<string, string> = {
     sending: t('ui.sending'), sent: t('ui.sent'), delivered: t('ui.delivered'),
     failed: t('ui.send_failed'), pending: t('ui.pending')
@@ -475,7 +476,7 @@ async function sendMessage() {
   }).then(usedTransport => {
     if (usedTransport) {
       debugLogger.info('APP', `ChatPage: sent via ${usedTransport}`)
-      conversationsStore.markSent(messageId, peerPubkey.value)
+      conversationsStore.markSent(messageId, peerPubkey.value, usedTransport)
     } else {
       debugLogger.warn('APP', 'ChatPage: all transports failed, queuing for retry')
       conversationsStore.markSendFailed(messageId, peerPubkey.value)
@@ -507,7 +508,7 @@ async function retryMessage(msg: any) {
   if (!usedTransport) {
     await conversationsStore.markSendFailed(target.id, peerPubkey.value)
   } else {
-    await conversationsStore.markSent(target.id, peerPubkey.value)
+    await conversationsStore.markSent(target.id, peerPubkey.value, usedTransport)
   }
 }
 
@@ -1173,3 +1174,4 @@ ion-footer { background: #1c1c1e; }
   color: var(--ion-color-medium, #92949c);
 }
 </style>
+

@@ -223,12 +223,26 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   // ---------- メッセージ ----------
 
+  const messageWrites = new Map<string, Promise<unknown>>()
+  const uncommittedMessages = new Set<string>()
   async function addMessage(conversationId: string, message: Message): Promise<boolean> {
+    const previous = messageWrites.get(conversationId) ?? Promise.resolve()
+    const write = previous.catch(() => {}).then(() => addMessageCommitted(conversationId, message))
+    messageWrites.set(conversationId, write)
+    try { return await write }
+    finally { if (messageWrites.get(conversationId) === write) messageWrites.delete(conversationId) }
+  }
+
+  async function addMessageCommitted(conversationId: string, message: Message): Promise<boolean> {
     const list = messages.value.get(conversationId) ?? []
     // 重複チェック（Nostr event.idまたはローカルmsg_id）
     if (list.some(m => m.id === message.id)) {
       debugLogger.info('DIAG', 'message_duplicate_in_memory', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
-      return false // 既存メッセージはスキップ
+      // A previous write may have failed after updating memory. Recommit before ACK.
+      await _saveMessages(conversationId, list)
+      await _saveConversations()
+      // A failed first save has not emitted its notification yet.
+      return uncommittedMessages.delete(`${conversationId}:${message.id}`)
     }
     // 既存配列をmutateするのではなく新しい配列を作ってsetする。
     // Vueのreactive Mapは.set()で確実にトリガーされるが、配列を使い回すと
@@ -251,10 +265,13 @@ export const useConversationsStore = defineStore('conversations', () => {
       }
     }
 
+    const commitKey = `${conversationId}:${message.id}`
+    uncommittedMessages.add(commitKey)
     debugLogger.info('DIAG', 'message_save_started', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
     try {
       await _saveMessages(conversationId, nextList)
       await _saveConversations()
+      uncommittedMessages.delete(commitKey)
       debugLogger.info('DIAG', 'message_save_completed', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
     } catch (e) {
       debugLogger.error('DIAG', 'message_save_failed', JSON.stringify({ messageId: debugLogger.diagnosticId(message.id) }))
@@ -479,27 +496,29 @@ export const useConversationsStore = defineStore('conversations', () => {
    */
   async function handleAck(ackedMsgId: string, authenticatedPeer?: string, selfPubkey?: string) {
     const entry = ackWaitingMap.value.get(ackedMsgId)
-    if (authenticatedPeer && entry && entry.peerPublicKey !== authenticatedPeer) return
+    if (authenticatedPeer && entry && entry.peerPublicKey !== authenticatedPeer) return false
     const peer = authenticatedPeer ?? entry?.peerPublicKey
-    if (!peer) return
+    if (!peer) return false
     const conv = getConversationByPeer(peer)
-    if (!conv) return
+    if (!conv) return false
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === ackedMsgId)
-    if (!msg) return
+    if (!msg) return false
     // Locally created outgoing messages use an empty sender until account export.
     // Bind a native authenticated receipt to both the conversation and its recipient.
     if (authenticatedPeer) {
       const sender = msg.senderPublicKey ?? msg.senderPubkey
       const recipient = msg.recipientPublicKey ?? msg.recipientPubkey
-      if (recipient !== peer || (sender !== '' && sender !== selfPubkey)) return
+      if (recipient !== peer || (sender !== '' && sender !== selfPubkey)) return false
     }
+    if (msg.status === 'retracted') return false
     msg.status = 'delivered'
     // Persist delivery before removing retry state, including late receipts after expiry.
     await _saveMessages(conv.id, msgs)
     ackWaitingMap.value.delete(ackedMsgId)
     await _saveAckWaiting()
     debugLogger.success('APP', `ACK received: msg delivered to ${peer.slice(0,16)}`)
+    return true
   }
 
   /**
@@ -548,7 +567,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         })
         if (via) {
           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
-          await markSent(msgId, targetPubkey)
+          await markSent(msgId, targetPubkey, via)
         }
         // 書き込みキューが詰まらないよう500msインターバル
         await new Promise(r => setTimeout(r, 500))
@@ -666,12 +685,13 @@ export const useConversationsStore = defineStore('conversations', () => {
    * ACKが届いて直接delivered化されない限りずっと「送信中...」の表示のままだった。
    * ACKが届けばhandleAck()がさらに「delivered(受信済み)」へ進める。
    */
-  async function markSent(messageId: string, peerPublicKey: string) {
+  async function markSent(messageId: string, peerPublicKey: string, via?: 'aware' | 'ble' | 'nostr') {
     const conv = getOrCreateConversation(peerPublicKey)
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === messageId)
     if (!msg || (msg.status !== 'sending' && msg.status !== 'pending')) return
     msg.status = 'sent'
+    if (via) msg.transport = via === 'aware' ? 'wifiaware' : via
     await _saveMessages(conv.id, msgs)
   }
 
@@ -800,7 +820,12 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function saveContact(profile: PeerProfile) {
-    contacts.value.set(profile.publicKey, profile)
+    const saved = { ...contacts.value.get(profile.publicKey), ...profile }
+    if (!saved.relayHints?.length) saved.relayHints = contacts.value.get(profile.publicKey)?.relayHints
+    contacts.value.set(profile.publicKey, saved)
+    nostrService.setContactRelayHints(profile.publicKey, saved.relayHints)
+    const conversation = getConversationByPeer(profile.publicKey)
+    if (conversation) conversation.peerProfile = saved
     await _saveContacts()
   }
 
@@ -984,3 +1009,4 @@ export const useConversationsStore = defineStore('conversations', () => {
     saveExportToFile,
   }
 })
+

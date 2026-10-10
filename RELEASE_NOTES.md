@@ -1,3 +1,11 @@
+## 0.1.0-alpha.15
+
+- Nostrの相手をnpub・nprofile・共有URI・公開鍵・旧連絡先QRから登録できるようにしました。プロフィールが取得できなくても登録でき、リレーヒントを端末に保存します。公開フォロー一覧は発行しません。
+- 連絡先QRに加えて、リレー情報付きの公開連絡先IDをコピーできます。DMはヒントそのものではなく、相手が署名した受信用リレー一覧に配送します。
+- Nostrの「リレー受付済み」と「受信済み」を区別し、受信確認を送り先の公開鍵と照合します。取り消し済みメッセージを遅れた確認応答で復活させません。
+- 受信メッセージの保存完了前に処理済みとする問題を修正しました。複数リレーからの同時受信を直列化し、保存失敗時の再受信を可能にします。旧台帳の7日分を一度再処理します。
+- 0.1.0-alpha.15 / versionCode 16。実機手順と次段階の範囲: [NOSTR_ALPHA15_JA.md](docs/NOSTR_ALPHA15_JA.md)。消灯中のNostr常駐受信・自動再送は次段階です。
+
 ## 0.1.0-alpha.14
 
 - 受信承諾後にNANのファイル情報送信が失敗しても、同じ転送を保持して再発見・再試行します。最大3回、情報送信開始から承諾応答まで全体60秒、失敗後の再発見待ちは各20秒です。応答が消失した試行は12秒で再試行対象にします。
@@ -198,3 +206,4 @@ Manual runs publish a dry-run artifact only. A matching `v<versionName>` tag cre
 Delivery, persistence, and reconnection are not guaranteed. Long text, BLE chunking, attachments, Wi-Fi Aware, Nostr, dense environments, congestion, and battery use require more testing. The app has not received an independent security audit and must not be used for emergency, life-safety, disaster-response, or otherwise essential communication.
 
 See [ROADMAP.md](ROADMAP.md) and [GitHub Issues](https://github.com/PYU224/immu-ne-chat/issues) for current work.
+

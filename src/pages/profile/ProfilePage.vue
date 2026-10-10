@@ -232,6 +232,7 @@
           <ion-spinner v-else />
         </div>
         <p class="qr-sub">@{{ account?.handle }} / {{ account?.displayName }}</p>
+        <ion-button fill="outline" @click="copyContactReference">{{ t('ui.copy_contact_id') }}</ion-button>
       </ion-content>
     </ion-modal>
 
@@ -312,6 +313,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Clipboard } from '@capacitor/clipboard'
 import QRCode from 'qrcode'
+import { parseNostrContact } from '@/services/nostrContact'
 import { useAccountStore } from '@/stores/account'
 import { useConversationsStore } from '@/stores/conversations'
 import { nostrService } from '@/services/nostrService'
@@ -589,8 +591,7 @@ async function openContactQR() {
   showContactQR.value = true
   contactQrDataUrl.value = ''
   try {
-    const pubkey = account.value?.publicKey ?? ''
-    const contactData = JSON.stringify({ type: 'immunechat_contact', pubkey, handle: account.value?.handle, displayName: account.value?.displayName })
+    const contactData = nostrService.contactReference()
     contactQrDataUrl.value = await QRCode.toDataURL(contactData, {
       width: 280, margin: 2,
       color: { dark: '#000000', light: '#ffffff' },
@@ -637,26 +638,36 @@ function closeScanModal() {
   if (scanMediaStream) { scanMediaStream.getTracks().forEach(t => t.stop()); scanMediaStream = null }
 }
 
+async function copyContactReference() {
+  await Clipboard.write({ string: nostrService.contactReference() })
+  ;(await toastController.create({ message: t('ui.contact_id_copied'), duration: 1500 })).present()
+}
+
 async function handleScannedQR(data: string) {
+  const reference = parseNostrContact(data)
+  if (reference) {
+    if (reference.publicKey === account.value?.publicKey) return
+    const confirmed = await alertController.create({
+      header: t('ui.add_contact'),
+      // Show the key, not an unverified QR display name or HTML.
+      message: reference.publicKey,
+      buttons: [
+        { text: t('ui.cancel'), role: 'cancel' },
+        { text: t('ui.save_contact_locally'), handler: async () => {
+          await conversationsStore.saveContact({
+            publicKey: reference.publicKey, relayHints: reference.relayHints,
+            handle: reference.handle ?? '', displayName: reference.displayName ?? reference.publicKey.slice(0, 12),
+          })
+          await conversationsStore.follow(reference.publicKey)
+          ;(await toastController.create({ message: t('ui.contact_saved_locally'), duration: 1500 })).present()
+        }},
+      ],
+    })
+    await confirmed.present()
+    return
+  }
   try {
     const parsed = JSON.parse(data)
-    // コンタクトQR
-    if (parsed.type === 'immunechat_contact' && parsed.pubkey) {
-      const confirmed = await alertController.create({
-        header: t('ui.add_contact'),
-        message: t('ui.follow', { p0: parsed.displayName ?? parsed.pubkey.slice(0,12), p1: parsed.handle ?? '?' }),
-        buttons: [
-          { text: t('ui.cancel'), role: 'cancel' },
-          { text: t('ui.follow_d9d966'), handler: async () => {
-            await conversationsStore.saveContact({ publicKey: parsed.pubkey, handle: parsed.handle ?? '', displayName: parsed.displayName ?? parsed.pubkey.slice(0,12), following: true, blocked: false })
-            await conversationsStore.follow(parsed.pubkey)
-            ;(await toastController.create({ message: t('ui.following_fba413'), duration: 1500, color: 'success', position: 'top' })).present()
-          }}
-        ]
-      })
-      await confirmed.present()
-      return
-    }
     // アカウント移行QR
     if (parsed.privateKey) {
       const confirmed = await alertController.create({
@@ -665,7 +676,7 @@ async function handleScannedQR(data: string) {
         buttons: [
           { text: t('ui.cancel'), role: 'cancel' },
           { text: t('ui.import'), handler: async () => {
-            await accountStore.importAccount(parsed)
+            await accountStore.importAccount(data)
             if (parsed.following || parsed.blocked || parsed.contacts) {
               await conversationsStore.importSocialData(parsed)
             }
@@ -677,11 +688,6 @@ async function handleScannedQR(data: string) {
       return
     }
   } catch {}
-  // 64文字hex（秘密鍵のみ）
-  if (/^[0-9a-fA-F]{64}$/.test(data.trim())) {
-    ;(await toastController.create({ message: t('ui.import_private_key_qr_codes_from_the'), duration: 2500, color: 'warning', position: 'top' })).present()
-    return
-  }
   ;(await toastController.create({ message: t('ui.unsupported_qr_code'), duration: 2000, color: 'warning', position: 'top' })).present()
 }
 
@@ -903,3 +909,4 @@ async function confirmDelete() {
   line-height: 1.5;
 }
 </style>
+
