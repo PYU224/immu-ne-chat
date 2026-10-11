@@ -297,6 +297,7 @@
 </template>
 
 <script setup lang="ts">
+import { debugLogger } from '@/services/debugLogger'
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
   IonList, IonItem, IonLabel, IonButton, IonButtons, IonIcon,
@@ -659,6 +660,15 @@ async function handleScannedQR(data: string) {
             handle: reference.handle ?? '', displayName: reference.displayName ?? reference.publicKey.slice(0, 12),
           })
           await conversationsStore.follow(reference.publicKey)
+          // nprofile contains an address and relay hints, not a display name.
+          // Register immediately, then fill the placeholder from signed metadata.
+          const owner = account.value?.publicKey
+          void nostrService.fetchProfile(reference.publicKey).then(async profile => {
+            if (profile && owner === account.value?.publicKey && !conversationsStore.blockList.has(reference.publicKey)) {
+              await conversationsStore.saveContact({ ...profile,
+                following: conversationsStore.followList.has(reference.publicKey) })
+            }
+          }).catch(error => debugLogger.warn('NOSTR', 'QR profile lookup failed', String(error)))
           ;(await toastController.create({ message: t('ui.contact_saved_locally'), duration: 1500 })).present()
         }},
       ],

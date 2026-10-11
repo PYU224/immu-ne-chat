@@ -122,3 +122,9 @@ java -cp "$test_out:$stdlib" chat.immunechat.app.NanRecoveryTestKt
   "$repo_root/android/app/src/main/java/chat/immunechat/app/NanMetadataRecovery.kt" \
   "$script_dir/NanMetadataRecoveryTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.NanMetadataRecoveryTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/AwareSessionOwner.kt" \
+  "$script_dir/AwareSessionOwnerTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.AwareSessionOwnerTestKt
+

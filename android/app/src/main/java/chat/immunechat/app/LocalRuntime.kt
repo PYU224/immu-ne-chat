@@ -109,7 +109,11 @@ class LocalRuntime private constructor(private val context: Context) {
         try {
             BleMeshForegroundService.start(context)
             val args=JSONObject().put("peerId",self)
-            aware().startPublish(NativeCall(args,{ aware().startSubscribe(NativeCall(args)) },{diag("aware_start_failed",detail=it)}))
+            val startingEngine=aware()
+            startingEngine.startPublish(NativeCall(args,{
+                // Never create a new engine from an old engine's delayed callback.
+                if(engine===startingEngine && allowed("aware")) startingEngine.startSubscribe(NativeCall(args))
+            },{diag("aware_start_failed",detail=it)}))
         }catch(e:Exception){diag("aware_start_failed",detail=e.javaClass.simpleName)}
         scheduleTick()
     }
@@ -551,5 +555,6 @@ class LocalRuntime private constructor(private val context: Context) {
         catch(e:Exception){call.reject("native inbox acknowledgement failed")}
     } }
 }
+
 
 

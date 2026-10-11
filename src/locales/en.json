@@ -107,6 +107,8 @@
     "unknown_error": "Unknown error"
   },
   "ui": {
+    "file_connection_setup_timeout": "File connection setup timed out (this is separate from permission to receive)",
+    "file_connection_unavailable": "Could not establish the Wi-Fi Aware data connection",
     "contact_id_copied": "Contact ID copied",
     "copy_contact_id": "Copy contact ID",
     "contact_saved_locally": "Contact saved on this device",

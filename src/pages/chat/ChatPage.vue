@@ -15,7 +15,7 @@
             </ion-avatar>
             <div>
               <div class="peer-name">{{ peerProfile?.displayName ?? shortKey }}</div>
-              <div class="peer-handle">@{{ peerProfile?.handle ?? '' }}</div>
+              <div v-if="peerProfile?.handle" class="peer-handle">@{{ peerProfile.handle }}</div>
             </div>
           </div>
         </ion-title>
@@ -191,7 +191,7 @@ import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonFooter,
   IonButtons, IonButton, IonBackButton, IonTextarea, IonChip,
   IonIcon, IonLabel, IonAvatar, IonActionSheet, IonModal, IonProgressBar,
-  toastController, actionSheetController, alertController,
+  toastController, actionSheetController, alertController, onIonViewWillEnter,
 } from '@ionic/vue'
 import {
   sendOutline, attachOutline, downloadOutline,
@@ -209,6 +209,8 @@ import { useConversationsStore } from '@/stores/conversations'
 import type { Attachment, Message, MessageTransport } from '@/types'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
+import { needsPeerProfile } from '@/services/peerProfile'
+import { attachmentFailureKey } from '@/services/attachmentFailure'
 import { debugLogger } from '@/services/debugLogger'
 import { useTransport } from '@/composables/useTransport'
 import { Capacitor } from '@capacitor/core'
@@ -643,10 +645,12 @@ function isReceivedAttachment(att: Attachment): boolean {
 }
 
 function attachmentStateLabel(att: Attachment): string {
+  const failureKey = attachmentFailureKey(att.error)
+  const failure = failureKey ? t(failureKey) : att.error
   if (!att.transferState) return ''
   const labels: Record<string, string> = {
     offered: t('ui.waiting_for_permission'), accepted: t('ui.connecting'), transferring: t('ui.transferring', { p0: att.progress ?? 0 }),
-    complete: t('ui.verified'), failed: t('ui.failed', { p0: att.error ? `: ${att.error}` : '' }),
+    complete: t('ui.verified'), failed: t('ui.failed', { p0: failure ? `: ${failure}` : '' }),
     cancelled: t('ui.cancelled'),
   }
   return labels[att.transferState] ?? att.transferState
@@ -854,39 +858,46 @@ onMounted(async () => {
   scrollToBottom()
   isNearBottom.value = true
 
-  // プロフィールが未取得の場合: BLEピア情報 → Nostr の順で補完
-  if (!peerProfile.value || !peerProfile.value.displayName) {
+})
+
+let profileLookup: Promise<void> | undefined
+async function refreshPeerProfile() {
+  if (profileLookup || conversationsStore.blockList.has(peerPubkey.value) ||
+      !needsPeerProfile(peerProfile.value, peerPubkey.value)) return
+  const key = peerPubkey.value
+  const owner = accountStore.publicKey
+  profileLookup = (async () => {
     // BLEで見えているピアから情報を補完
-    const blePeer = bleService.getPeersSortedByDistance().find(p => p.pubkey === peerPubkey.value)
+    const blePeer = bleService.getPeersSortedByDistance().find(p => p.pubkey === key)
     if (blePeer) {
       await conversationsStore.saveContact({
-        publicKey: peerPubkey.value,
+        publicKey: key,
         handle: blePeer.handle ?? '',
-        displayName: blePeer.displayName ?? peerPubkey.value.slice(0, 12),
+        displayName: blePeer.displayName ?? key.slice(0, 12),
         avatarUri: blePeer.avatar ?? undefined,
-        following: true,
-        blocked: false,
+        following: conversationsStore.followList.has(key),
+        blocked: conversationsStore.blockList.has(key),
       })
       debugLogger.info('APP', `ChatPage: profile from BLE: ${blePeer.displayName}`)
     }
     // Nostrからも非同期で取得（アバター更新のため）
-    nostrService.fetchProfile(peerPubkey.value).then(async profile => {
-      if (profile) {
-        // 既存のprofileとマージ（BLEデータを優先しつつアバターをNostrから補完）
-        const current = conversationsStore.contacts.get(peerPubkey.value)
-        await conversationsStore.saveContact({
-          publicKey: peerPubkey.value,
-          handle: current?.handle || profile.handle,
-          displayName: current?.displayName || profile.displayName,
-          avatarUri: profile.avatarUri ?? current?.avatarUri,
-          following: current?.following ?? true,
-          blocked: current?.blocked ?? false,
-        })
-        debugLogger.info('APP', `ChatPage: profile updated from Nostr: ${profile.displayName}`)
-      }
-    })
-  }
-})
+    const profile = await nostrService.fetchProfile(key)
+    if (profile && key === peerPubkey.value && owner === accountStore.publicKey && !conversationsStore.blockList.has(key)) {
+      const current = conversationsStore.contacts.get(key)
+      await conversationsStore.saveContact({
+        ...profile,
+        publicKey: key,
+        avatarUri: profile.avatarUri ?? current?.avatarUri,
+        following: current?.following ?? false,
+        blocked: current?.blocked ?? false,
+      })
+      debugLogger.info('APP', `ChatPage: profile updated from Nostr: ${profile.displayName}`)
+    }
+  })().catch(error => debugLogger.warn('NOSTR', 'Chat profile lookup failed', String(error)))
+  try { await profileLookup } finally { profileLookup = undefined }
+}
+// Ionic keeps pages mounted; re-entry must retry an earlier offline lookup.
+onIonViewWillEnter(() => { void refreshPeerProfile() })
 </script>
 
 <style>

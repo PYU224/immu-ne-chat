@@ -9,7 +9,7 @@
  * インメモリに差し替えている(= 端末再起動 = 新しいストア + 同じ Preferences)。
  */
 import { createPinia, setActivePinia } from 'pinia'
-import { useConversationsStore, __reset, __messageWrites } from './bundle.mjs'
+import { useConversationsStore, __reset, __messageWrites, needsPeerProfile, attachmentFailureKey } from './bundle.mjs'
 
 const A = 'a'.repeat(64)
 const B = 'b'.repeat(64)
@@ -299,6 +299,32 @@ async function run() {
     await s.saveContact({ publicKey: A, displayName: 'Saved', handle: 'saved', relayHints: ['wss://inbox.example'] })
     await s.saveContact({ publicKey: A, displayName: 'Refreshed', handle: 'refreshed' })
     check('profile refresh preserves contact relay hints', s.contacts.get(A).relayHints[0] === 'wss://inbox.example')
+  }
+
+  console.log('\n[T19] QR fallback never overwrites resolved names; legacy fallbacks can resolve')
+  __reset()
+  {
+    const s = freshStore()
+    await s.saveContact({ publicKey: A, displayName: 'Known name', handle: 'known', avatarUri: 'avatar' })
+    s.getOrCreateConversation(A)
+    await s.saveContact({ publicKey: A, displayName: A.slice(0, 12), handle: '', relayHints: ['wss://hint.example'] })
+    check('QR preserves known name and handle', s.contacts.get(A).displayName === 'Known name' && s.contacts.get(A).handle === 'known')
+    check('conversation uses merged profile', s.getConversationByPeer(A).peerProfile.displayName === 'Known name')
+    check('QR can still add relay hints', s.contacts.get(A).relayHints[0] === 'wss://hint.example')
+    check('missing avatar does not erase existing avatar', s.contacts.get(A).avatarUri === 'avatar')
+    for (const displayName of ['', B.slice(0, 12), `User ${B.slice(0, 8)}`, `ユーザー ${B.slice(0, 8)}`]) {
+      check(`fallback ${displayName} is unresolved`, needsPeerProfile({ publicKey: B, displayName, handle: '' }, B))
+    }
+    await s.saveContact({ publicKey: B, displayName: B.slice(0, 12), handle: '' })
+    const restarted = freshStore(); await restarted.load()
+    check('persisted ID remains eligible for lookup', needsPeerProfile(restarted.contacts.get(B), B))
+    await restarted.saveContact({ publicKey: B, displayName: 'Resolved', handle: 'resolved' })
+    check('lookup replaces old ID', restarted.contacts.get(B).displayName === 'Resolved' && !needsPeerProfile(restarted.contacts.get(B), B))
+    await restarted.saveContact({ publicKey: B, displayName: 'Renamed', handle: 'renamed' })
+    check('real profile updates remain possible', restarted.contacts.get(B).displayName === 'Renamed')
+    check('consent and connection timeout are distinct', attachmentFailureKey('prepareFile failed: file transfer timed out (no accept)') === 'ui.file_connection_setup_timeout')
+    check('peer path failure has actionable UI', attachmentFailureKey('peer aborted: datapath_recovery_exhausted') === 'ui.file_connection_unavailable')
+    check('unknown error remains available', attachmentFailureKey('other error') === undefined)
   }
 
   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)
