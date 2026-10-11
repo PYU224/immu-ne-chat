@@ -9,7 +9,7 @@
  * インメモリに差し替えている(= 端末再起動 = 新しいストア + 同じ Preferences)。
  */
 import { createPinia, setActivePinia } from 'pinia'
-import { useConversationsStore, __reset } from './bundle.mjs'
+import { useConversationsStore, __reset, __messageWrites } from './bundle.mjs'
 
 const A = 'a'.repeat(64)
 const B = 'b'.repeat(64)
@@ -268,8 +268,42 @@ async function run() {
     check('receipt cannot mark an incoming message delivered', s.getMessages(conv.id).find(m=>m.id===inbound).status === 'sending')
   }
 
+  console.log('\n[T17] Nostr acceptance and receipt are distinct; retraction is terminal')
+  __reset()
+  {
+    const s = freshStore()
+    const mid = await s.sendMessage(A, 'remote')
+    await s.markSent(mid, A, 'nostr')
+    const conv = s.getConversationByPeer(A)
+    const msg = () => s.getMessages(conv.id).find(m => m.id === mid)
+    check('relay acceptance records the actual route, not delivery', msg().status === 'sent' && msg().transport === 'nostr')
+    check('wrong recipient returns false', await s.handleAck(mid, B, 'self') === false)
+    await s.markRetracted(conv.id, mid)
+    check('late receipt cannot undo a retraction', await s.handleAck(mid, A, 'self') === false && msg().status === 'retracted')
+  }
+
+  console.log('\n[T18] failed persistence remains retryable despite in-memory duplicate')
+  __reset()
+  {
+    const s = freshStore()
+    const conv = s.getOrCreateConversation(A)
+    const message = { id: 'persist-retry', senderPubkey: A, senderPublicKey: A, recipientPubkey: B,
+      content: 'save me', status: 'delivered', transport: 'nostr', createdAt: Date.now(), read: false }
+    __messageWrites.fail = 1
+    const first = s.addMessage(conv.id, message)
+    const duplicate = s.addMessage(conv.id, message)
+    const results = await Promise.allSettled([first, duplicate])
+    check('failed save propagates to the inbound ledger', results[0].status === 'rejected')
+    check('simultaneous duplicate recommits before completing', results[1].status === 'fulfilled' && results[1].value === true && __messageWrites.rows.some(m => m.id === message.id))
+    check('only one message and unread count', s.getMessages(conv.id).length === 1 && conv.unreadCount === 1)
+    await s.saveContact({ publicKey: A, displayName: 'Saved', handle: 'saved', relayHints: ['wss://inbox.example'] })
+    await s.saveContact({ publicKey: A, displayName: 'Refreshed', handle: 'refreshed' })
+    check('profile refresh preserves contact relay hints', s.contacts.get(A).relayHints[0] === 'wss://inbox.example')
+  }
+
   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)
   process.exit(fail === 0 ? 0 : 1)
 }
 
 run().catch(e => { console.error(e); process.exit(1) })
+

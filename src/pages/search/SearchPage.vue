@@ -100,6 +100,10 @@
             <ion-icon v-else :icon="personAddOutline" slot="start" />
             {{ isConnected(selectedProfile.publicKey) ? t('ui.following_eccff1') : t('ui.send_connection_request') }}
           </ion-button>
+          <ion-button expand="block" fill="outline" @click="saveLocally(selectedProfile)">
+            {{ t('ui.save_contact_locally') }}
+          </ion-button>
+          <p class="hint-sub">{{ t('ui.local_contact_notice') }}</p>
           <ion-button expand="block" fill="outline" @click="openChat(selectedProfile)">
             <ion-icon :icon="chatbubbleOutline" slot="start" /> {{ t('ui.send_message') }} </ion-button>
         </div>
@@ -115,10 +119,10 @@ import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonSearchbar,
   IonList, IonListHeader, IonItem, IonLabel, IonAvatar, IonButton,
   IonIcon, IonSpinner, IonModal,
-  toastController,
+  toastController, onIonViewWillLeave,
 } from '@ionic/vue'
 import { searchOutline, personOutline, personAddOutline, chatbubbleOutline } from 'ionicons/icons'
-import { ref, computed } from 'vue'
+import { ref, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { nostrService } from '@/services/nostrService'
 import { useConversationsStore } from '@/stores/conversations'
@@ -147,53 +151,61 @@ function isSending(pubkey: string): boolean {
   return sendingSet.value.has(pubkey)
 }
 
+let searchGeneration = 0
+let searchTimeout: ReturnType<typeof setTimeout> | undefined
+
 async function onSearch() {
   const q = query.value.trim()
-  if (!q) { clearResults(); return }
-
-  // 前の検索をキャンセル
-  cancelPrev?.()
-  results.value = []
-  seenKeys.clear()
-  searched.value = false
+  clearResults()
+  if (!q) return
+  const generation = searchGeneration
   searching.value = true
-
-  // 少し遅延してからタイムアウト設定
-  const searchTimeout = setTimeout(() => {
+  searchTimeout = setTimeout(() => {
+    if (generation !== searchGeneration) return
     searching.value = false
     searched.value = true
-  }, 8000)
-
-  cancelPrev = await nostrService.searchUsers(q, (profile) => {
-    if (!seenKeys.has(profile.publicKey)) {
+    cancelPrev?.()
+    cancelPrev = null
+  }, 8500)
+  try {
+    const cancel = await nostrService.searchUsers(q, (profile) => {
+      if (generation !== searchGeneration || seenKeys.has(profile.publicKey)) return
       seenKeys.add(profile.publicKey)
       results.value.push(profile)
-      // 最初のヒットでローディングを消す
-      if (searching.value) {
-        searching.value = false
-        searched.value = true
-        clearTimeout(searchTimeout)
-      }
-    }
-  })
-
-  // searchUsersが同期的に終わる場合（公開鍵直接検索）
-  setTimeout(() => {
-    if (searching.value) {
       searching.value = false
       searched.value = true
-      clearTimeout(searchTimeout)
+    })
+    if (generation !== searchGeneration) cancel()
+    else cancelPrev = cancel
+  } finally {
+    if (generation === searchGeneration && !nostrService.isEnabled()) {
+      searching.value = false
+      searched.value = true
     }
-  }, 100)
+  }
 }
 
 function clearResults() {
+  searchGeneration++
+  clearTimeout(searchTimeout)
   cancelPrev?.()
   cancelPrev = null
   results.value = []
   searched.value = false
   searching.value = false
   seenKeys.clear()
+}
+onUnmounted(clearResults)
+onIonViewWillLeave(clearResults)
+
+async function saveLocally(profile: PeerProfile) {
+  await conversationsStore.saveContact(profile)
+  await conversationsStore.follow(profile.publicKey)
+  showProfile.value = false
+  const toast = await toastController.create({
+    message: t('ui.contact_saved_locally'), duration: 2000, position: 'top',
+  })
+  await toast.present()
 }
 
 function openProfile(profile: PeerProfile) {
@@ -229,7 +241,8 @@ async function sendRequest(profile: PeerProfile) {
   }
 }
 
-function openChat(profile: PeerProfile) {
+async function openChat(profile: PeerProfile) {
+  await conversationsStore.saveContact(profile)
   showProfile.value = false
   router.push(`/chat/${profile.publicKey}`)
 }
@@ -266,3 +279,4 @@ function openChat(profile: PeerProfile) {
 }
 .modal-actions { display: flex; flex-direction: column; gap: 8px; padding-bottom: 16px; }
 </style>
+

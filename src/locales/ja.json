@@ -107,6 +107,12 @@
     "unknown_error": "不明なエラー"
   },
   "ui": {
+    "contact_id_copied": "連絡先IDをコピーしました",
+    "copy_contact_id": "連絡先IDをコピー",
+    "contact_saved_locally": "この端末に連絡先を登録しました",
+    "local_contact_notice": "登録した相手はプロフィールのフォロー一覧から開けます。フォロー関係は公開しません。",
+    "save_contact_locally": "この端末に登録（フォロー）",
+    "relay_accepted": "リレー受付済み",
     "nearby_communication": "近くのデバイスとの通信",
     "for_high_speed_communication_using_wi_fi": "Wi-Fi Awareを使った高速通信には",
     "nearby_devices": "「付近のデバイス」権限",
@@ -257,7 +263,7 @@
     "this_qr_code_contains": "このQRは",
     "public_information_only": "公開情報のみ",
     "others_can_scan_it_to_follow_you": "です。相手に読み取らせてフォローしてもらえます。",
-    "supports_contact_qr_codes_public_keys_and": "コンタクトQR（公開鍵）またはアカウント移行QRに対応しています",
+    "supports_contact_qr_codes_public_keys_and": "連絡先QR・npub・nprofile・公開鍵・アカウント移行QRに対応しています。",
     "following": "フォロー中 ({p0})",
     "remove": "解除",
     "you_are_not_following_anyone": "フォロー中のアカウントはありません",
@@ -285,9 +291,9 @@
     "delete_your_account_this_cannot_be_undone": "アカウントを削除しますか？この操作は取り消せません。",
     "delete": "削除",
     "find_users": "ユーザー検索",
-    "search_by_name_handle_or_public_key": "名前・{'@'}ハンドル・公開鍵で検索",
+    "search_by_name_handle_or_public_key": "名前・公開鍵・連絡先IDで検索",
     "search_by_name_or_handle": "名前や{'@'}ハンドルで検索できます",
-    "you_can_also_enter_a_full_64": "64文字の公開鍵でも直接検索できます",
+    "you_can_also_enter_a_full_64": "公開鍵、npub、nprofile、連絡先QRの文字列も入力できます。",
     "users": "{p0}件のユーザー",
     "following_eccff1": "フォロー中",
     "connect": "繋がる",
@@ -396,3 +402,4 @@
     "license_pending": "検討中"
   }
 }
+

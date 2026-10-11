@@ -18,6 +18,8 @@ export interface Account {
 
 // --- ピアプロフィール ---
 export interface PeerProfile {
+  /** Untrusted relay hints for locating signed NIP-17 inbox metadata. */
+  relayHints?: string[]
   publicKey: InternalID
   handle: ExternalHandle
   displayName: string
@@ -158,3 +160,4 @@ export interface AppSettings {
   messagePendingHours?: number | null        // 保留メッセージ保持時間(null=無期限, 0=保留なし)
   transportMode?: TransportMode              // 通信経路。既定はauto
 }
+

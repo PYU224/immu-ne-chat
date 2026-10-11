@@ -107,6 +107,12 @@
     "unknown_error": "Unknown error"
   },
   "ui": {
+    "contact_id_copied": "Contact ID copied",
+    "copy_contact_id": "Copy contact ID",
+    "contact_saved_locally": "Contact saved on this device",
+    "local_contact_notice": "Open saved contacts from Following in your profile. Your follow list is not published.",
+    "save_contact_locally": "Save contact (follow locally)",
+    "relay_accepted": "Accepted by relay",
     "nearby_communication": "Nearby communication",
     "for_high_speed_communication_using_wi_fi": "For high-speed communication using Wi-Fi Aware, allow",
     "nearby_devices": "Nearby devices",
@@ -257,7 +263,7 @@
     "this_qr_code_contains": "This QR code contains",
     "public_information_only": "public information only",
     "others_can_scan_it_to_follow_you": ". Others can scan it to follow you.",
-    "supports_contact_qr_codes_public_keys_and": "Supports contact QR codes (public keys) and account transfer QR codes.",
+    "supports_contact_qr_codes_public_keys_and": "Supports contact QR codes, npub, nprofile, public keys and account transfer QR codes.",
     "following": "Following ({p0})",
     "remove": "Remove",
     "you_are_not_following_anyone": "You are not following anyone",
@@ -285,9 +291,9 @@
     "delete_your_account_this_cannot_be_undone": "Delete your account? This cannot be undone.",
     "delete": "Delete",
     "find_users": "Find users",
-    "search_by_name_handle_or_public_key": "Search by name, {'@'}handle, or public key",
+    "search_by_name_handle_or_public_key": "Search name, public key or contact ID",
     "search_by_name_or_handle": "Search by name or {'@'}handle",
-    "you_can_also_enter_a_full_64": "You can also enter a full 64-character public key.",
+    "you_can_also_enter_a_full_64": "You can paste a public key, npub, nprofile or contact QR text.",
     "users": "{p0} users",
     "following_eccff1": "Following",
     "connect": "Connect",
@@ -396,3 +402,4 @@
     "license_pending": "Under consideration"
   }
 }
+

@@ -19,6 +19,7 @@ import {
   type Filter, type Event, type UnsignedEvent,
 } from 'nostr-tools'
 import ngeohash from 'ngeohash'
+import { encodeNostrContact, normalizeRelayHints, parseNostrContact } from './nostrContact'
 import type { Account, PeerProfile } from '@/types'
 import { debugLogger } from './debugLogger'
 import { encryptNip44, decryptNip44, generateKeyPair } from './crypto'
@@ -50,7 +51,8 @@ type RumorEvent = UnsignedEvent & { id?: string }
 
 const CONNECT_CONTROL_TTL_MS = 24 * 60 * 60_000
 const SEEN_WRAP_LIMIT = 4096
-const SEEN_WRAP_KEY_PREFIX = 'immunechat_nostr_seen_wraps_v1:'
+// v1 marked wraps before durable processing; replay the existing seven-day window once.
+const SEEN_WRAP_KEY_PREFIX = 'immunechat_nostr_seen_wraps_v2:'
 const PENDING_CONNECT_KEY_PREFIX = 'immunechat_pending_connect_v1:'
 
 function hexToBytes(hex: string): Uint8Array {
@@ -146,6 +148,10 @@ export class NostrService {
   private _lastProfilePublishAt = 0
   private _profilePublishInFlight: Promise<void> | null = null
   private readonly _profileRepublishIntervalMs = 6 * 60 * 60_000
+  private _inboundGeneration = 0
+  private _inboundQueue: Promise<void> = Promise.resolve()
+  private _processingWraps = new Set<string>()
+  private _contactRelayHints = new Map<string, string[]>()
   private _dmRelayCache = new Map<string, { relays: string[]; expiresAt: number }>()
   private readonly _dmRelayCacheMs = 10 * 60_000
 
@@ -159,6 +165,9 @@ export class NostrService {
 
   setAccount(account: Account) {
     if (this.account?.publicKey !== account.publicKey) {
+      this._inboundGeneration++
+      this._contactRelayHints.clear()
+      this._dmRelayCache.clear()
       this._lastProfilePublishKey = ''
       this._lastProfilePublishAt = 0
       this._resetInboundLedger()
@@ -167,7 +176,26 @@ export class NostrService {
     }
     this.account = account
   }
-  setRelays(relays: string[]) { this.relays = relays.length > 0 ? relays : DEFAULT_RELAYS }
+  setRelays(relays: string[]) {
+    const clean = normalizeRelayHints(relays, 16)
+    this.relays = clean.length > 0 ? clean : DEFAULT_RELAYS
+    this._dmRelayCache.clear()
+  }
+
+  setContactRelayHints(publicKey: string, hints: string[] = []) {
+    if (!/^[0-9a-f]{64}$/.test(publicKey)) return
+    const clean = normalizeRelayHints(hints)
+    if (!clean.length) return
+    this._contactRelayHints.delete(publicKey)
+    this._contactRelayHints.set(publicKey, clean)
+    if (this._contactRelayHints.size > 256) this._contactRelayHints.delete(this._contactRelayHints.keys().next().value!)
+    this._dmRelayCache.delete(publicKey)
+  }
+
+  contactReference(): string {
+    if (!this.account) throw new Error('No account set')
+    return encodeNostrContact(this.account.publicKey, this.dmInboxRelays)
+  }
 
   /** TransportPolicyからNostrの全ソケット・購読を一括で停止/再開する。 */
   setEnabled(enabled: boolean, reason = 'runtime'): void {
@@ -175,6 +203,8 @@ export class NostrService {
     this.enabled = enabled
     debugLogger.info('POLICY', `Nostr ${enabled ? 'enabled' : 'disabled'}`, reason)
     if (!enabled) {
+      this._inboundGeneration++
+      this._processingWraps.clear()
       try { this._dmSub?.close() } catch { /* ignore */ }
       this._dmSub = null
       this.closeDiscovery()
@@ -334,7 +364,7 @@ export class NostrService {
     this.requireEnabled('fetchDmInboxRelays')
     const cached = this._dmRelayCache.get(publicKey)
     if (cached && cached.expiresAt > Date.now()) return cached.relays
-    const lookupRelays = [...new Set([...this.relays, ...DEFAULT_RELAYS])]
+    const lookupRelays = [...new Set([...(this._contactRelayHints.get(publicKey) ?? []), ...this.relays, ...DEFAULT_RELAYS])]
     return new Promise((resolve) => {
       let latest: Event | null = null
       let settled = false
@@ -346,11 +376,7 @@ export class NostrService {
         if (timer) clearTimeout(timer)
         try { sub?.close() } catch { /* ignore */ }
         const relays = latest
-          ? latest.tags
-              .filter(tag => tag[0] === 'relay' && typeof tag[1] === 'string')
-              .map(tag => tag[1])
-              .filter(url => /^wss:\/\//i.test(url))
-              .slice(0, 3)
+          ? normalizeRelayHints(latest.tags.filter(tag => tag[0] === 'relay').map(tag => tag[1]))
           : []
         if (relays.length > 0) {
           this._dmRelayCache.set(publicKey, {
@@ -365,7 +391,8 @@ export class NostrService {
       }, {
         onevent: (event) => {
           if (event.pubkey !== publicKey || !verifyEvent(event)) return
-          if (!latest || event.created_at > latest.created_at) latest = event
+          if (event.kind !== 10050 || event.created_at > Math.floor(Date.now() / 1000) + 60) return
+          if (!latest || event.created_at > latest.created_at || (event.created_at === latest.created_at && event.id < latest.id)) latest = event
         },
         oneose: finish,
       })
@@ -381,9 +408,10 @@ export class NostrService {
   async sendEncryptedDM(recipientPublicKey: string, plaintext: string): Promise<Event> {
     this.requireEnabled('sendEncryptedDM')
     if (!this.account) throw new Error('No account set')
-    if (!recipientPublicKey || recipientPublicKey.length !== 64)
+    if (!/^[0-9a-f]{64}$/.test(recipientPublicKey))
       throw new Error(`invalid recipientPublicKey: "${recipientPublicKey?.slice(0,20)}"`)
 
+    const sendGeneration = this._inboundGeneration
     const senderPrivHex = this.account.privateKey
     const senderPubkey = this.account.publicKey
     debugLogger.info('NOSTR', `sendEncryptedDM(NIP-17) → ${recipientPublicKey.slice(0,16)}`,
@@ -426,6 +454,7 @@ export class NostrService {
     const allSendRelays = await this.fetchDmInboxRelays(recipientPublicKey)
     // 設定変更中に非同期lookupが完了しても、無効化後の新しいpoolへ送らない。
     this.requireEnabled('sendEncryptedDM:publish')
+    if (this.account?.publicKey !== senderPubkey || sendGeneration !== this._inboundGeneration) throw new Error('NOSTR_ACCOUNT_CHANGED')
     if (allSendRelays.length === 0) {
       debugLogger.warn('NOSTR', `recipient has no NIP-17 inbox relay: ${recipientPublicKey.slice(0,16)}`)
       throw new Error('Recipient has not published a NIP-17 inbox relay list (kind 10050)')
@@ -448,7 +477,9 @@ export class NostrService {
       )
     ).then(url => { ackOk = true; debugLogger.success('NOSTR', `relay ACK OK: ${url}`); return url })
      .catch(() => { debugLogger.warn('NOSTR', 'all relays rejected or unreachable'); return null })
-    await Promise.race([ackPromise, new Promise(res => setTimeout(res, 8000))])
+    let ackTimer: ReturnType<typeof setTimeout> | undefined
+    try { await Promise.race([ackPromise, new Promise(res => { ackTimer = setTimeout(res, 8000) })]) }
+    finally { clearTimeout(ackTimer) }
     if (!ackOk) {
       // どのリレーにも受理されなかった場合のみ失敗(呼び出し元が保留キューへ)
       debugLogger.warn('NOSTR', 'no relay ACK — message may not be delivered')
@@ -521,7 +552,7 @@ export class NostrService {
    * 張り直す(重複受信はwrap idのLRUで排除)。sinceは常に「今−7日」で
    * 再計算(NIP-17のcreated_atジッター最大48hをカバー)。
    */
-  subscribeDMs(_since: number, onMessage: (event: Event, plaintext: string) => void) {
+  subscribeDMs(_since: number, onMessage: (event: Event, plaintext: string) => void | Promise<void>) {
     if (!this.enabled) {
       debugLogger.info('POLICY', 'Nostr operation blocked: subscribeDMs')
       return
@@ -540,16 +571,15 @@ export class NostrService {
   private _seenWrapsLoadedFor = ''
   private _seenWrapLoad: Promise<void> | null = null
   private _seenWrapSaveTimer: ReturnType<typeof setTimeout> | null = null
-  private _duplicateWrapCount = 0
 
   private _resetInboundLedger() {
     if (this._seenWrapSaveTimer) clearTimeout(this._seenWrapSaveTimer)
     this._seenWrapSaveTimer = null
     this._seenWrapLoad = null
     this._seenWrapsLoadedFor = ''
+    this._processingWraps.clear()
     this._seenWraps.clear()
     this._seenWrapOrder = []
-    this._duplicateWrapCount = 0
   }
 
   private async _ensureInboundLedgerLoaded(): Promise<void> {
@@ -557,22 +587,26 @@ export class NostrService {
     const pubkey = this.account.publicKey
     if (this._seenWrapsLoadedFor === pubkey) return
     if (this._seenWrapLoad) return this._seenWrapLoad
-    this._seenWrapLoad = (async () => {
+    const generation = this._inboundGeneration
+    const loading = (async () => {
       try {
         const { value } = await Preferences.get({ key: SEEN_WRAP_KEY_PREFIX + pubkey })
+        if (this.account?.publicKey !== pubkey || generation !== this._inboundGeneration) return
         const parsed = value ? JSON.parse(value) : []
         const ids = Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string').slice(-SEEN_WRAP_LIMIT) : []
         this._seenWrapOrder = ids
         this._seenWraps = new Set(ids)
         debugLogger.info('NOSTR', `inbound ledger restored: ${ids.length} wrap ids`)
       } catch (e: any) {
+        if (generation !== this._inboundGeneration) return
         this._seenWrapOrder = []
         this._seenWraps.clear()
         debugLogger.warn('NOSTR', 'inbound ledger restore failed; starting empty', e?.message)
       }
-      this._seenWrapsLoadedFor = pubkey
-    })().finally(() => { this._seenWrapLoad = null })
-    return this._seenWrapLoad
+      if (this.account?.publicKey === pubkey) this._seenWrapsLoadedFor = pubkey
+    })().finally(() => { if (this._seenWrapLoad === loading) this._seenWrapLoad = null })
+    this._seenWrapLoad = loading
+    return loading
   }
 
   private _scheduleInboundLedgerSave() {
@@ -633,39 +667,39 @@ export class NostrService {
     await this._ensurePendingConnectLoaded()
     const pending = this._pendingConnect.get(fromPubkey)
     if (!pending || pending.requestId !== payload.requestId) return false
-    this._pendingConnect.delete(fromPubkey)
-    await this._savePendingConnect()
     return true
   }
 
-  private _openDmSub(onMessage: (event: Event, plaintext: string) => void) {
+  private _openDmSub(onMessage: (event: Event, plaintext: string) => void | Promise<void>) {
     if (!this.account || !this.enabled) return
     try { this._dmSub?.close() } catch { /* ignore */ }
     const since = Math.floor(Date.now() / 1000) - 7 * 86400
     const allSubRelays = this.dmInboxRelays
     debugLogger.info('NOSTR', `subscribeDMs(NIP-17): listening on ${allSubRelays.length} relays`, `pubkey=${this.account.publicKey.slice(0,16)}`)
-    const myPrivHex = this.account.privateKey
+    const generation = this._inboundGeneration
+    const account = this.account
+    const myPrivHex = account.privateKey
+    const active = () => this.enabled && this.account?.publicKey === account.publicKey && generation === this._inboundGeneration
     const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
     const sub = this.pool.subscribeMany(allSubRelays, filter, {
-      onevent: async (wrap) => {
-        if (!this.enabled) return
+      onevent: (wrap) => {
+        if (!active()) return
+        if (this._seenWraps.has(wrap.id) || this._processingWraps.has(wrap.id)) return
+        this._processingWraps.add(wrap.id)
+        // Process in order: two relay copies must not race persistence or notifications.
+        const task = this._inboundQueue.then(async () => {
+        if (!active()) return
         // ── 入口ログ (2026-08-07 追加) ──────────────────────────────
         // 従来は wrap が届いたかどうかを示すログが一切なく、
         // 「リレーはACKを返すのに相手に届かない」現象(2026-08-07実測)が
         // 「そもそも配信されていない」のか「復号に失敗している」のか
         // 判別できなかった。まず到達を可視化する。
         // 再購読で7日窓を再取得するため、同じwrapが繰り返し届く → idで排除
-        if (!this._markWrapSeen(wrap.id)) {
-          this._duplicateWrapCount++
-          if (this._duplicateWrapCount % 100 === 0) {
-            debugLogger.debug('NOSTR', `historical gift wraps skipped: ${this._duplicateWrapCount}`)
-          }
-          return
-        }
         debugLogger.debug('NOSTR', `gift wrap受信 id=${wrap.id.slice(0, 12)}`,
           `kind=${wrap.kind} created_at=${wrap.created_at} tags=${wrap.tags.length}`)
         try {
           // 1. wrap復号: wrap.pubkeyは使い捨て鍵なので中身(seal)を取り出すためだけに使う
+          if (wrap.kind !== 1059 || !verifyEvent(wrap) || !wrap.tags.some(tag => tag[0] === 'p' && tag[1] === account.publicKey)) return
           const sealJson = decryptNip44(wrap.content, myPrivHex, wrap.pubkey)
           const seal = JSON.parse(sealJson) as Event
           // seal自体の署名を必ず検証する。ここを飛ばすと「本物の送信者を名乗るだけの偽装」を
@@ -677,14 +711,16 @@ export class NostrService {
           // 2. seal復号: seal.pubkeyが本物の送信者
           const rumorJson = decryptNip44(seal.content, myPrivHex, seal.pubkey)
           const rumor = JSON.parse(rumorJson) as RumorEvent
-          if (rumor.kind !== 14 || rumor.pubkey !== seal.pubkey) {
+          if (rumor.kind !== 14 || rumor.pubkey !== seal.pubkey || typeof rumor.content !== 'string' ||
+              rumor.id !== getEventHash(rumor) || !rumor.tags.some(tag => tag[0] === 'p' && tag[1] === account.publicKey)) {
             debugLogger.warn('NOSTR', 'rumor sender does not match signed seal — discarding')
             return
           }
           const plaintext = rumor.content
 
-          try {
-            const parsed = JSON.parse(plaintext)
+          let parsed: any = null
+          try { parsed = JSON.parse(plaintext) } catch { /* ordinary text */ }
+          if (parsed && typeof parsed === 'object') {
             if (parsed.type === CONNECT_REQUEST_TYPE) {
               const createdAt = typeof parsed.createdAt === 'number' ? parsed.createdAt : rumor.created_at * 1000
               const expiresAt = typeof parsed.expiresAt === 'number' ? parsed.expiresAt : createdAt + CONNECT_CONTROL_TTL_MS
@@ -704,6 +740,7 @@ export class NostrService {
                 createdAt,
                 expiresAt,
               } as ConnectRequestPayload)
+              if (active()) this._markWrapSeen(wrap.id)
               return
             }
             if (parsed.type === CONNECT_ACCEPT_TYPE || parsed.type === CONNECT_REJECT_TYPE) {
@@ -722,9 +759,14 @@ export class NostrService {
                 reason: parsed.type === CONNECT_ACCEPT_TYPE ? 'accepted' : 'rejected',
               })
               await this.onConnectResponse?.(rumor.pubkey, parsed.type === CONNECT_ACCEPT_TYPE, response)
+              if (active()) {
+                this._pendingConnect.delete(rumor.pubkey)
+                await this._savePendingConnect()
+                this._markWrapSeen(wrap.id)
+              }
               return
             }
-          } catch { /* 通常DM */ }
+          }
 
           // 呼び出し元(App.vue等)には実送信者・実時刻を持つ論理イベントを渡す
           // (wrap自体のpubkey/created_atは使い捨て鍵・ジッター済み時刻なので会話の紐付けに使えない)
@@ -736,13 +778,20 @@ export class NostrService {
           }
           debugLogger.success('NOSTR', `DM復号OK from ${rumor.pubkey.slice(0, 16)}`,
             `${plaintext.length}chars`)
-          onMessage(logicalEvent, plaintext)
+          await onMessage(logicalEvent, plaintext)
+          if (active()) {
+            this._markWrapSeen(wrap.id)
+            debugLogger.info('NOSTR', 'inbound_committed', `event=${rumor.id?.slice(0, 12)}`)
+          }
         } catch (e: any) {
           // 自分宛てでないgift wrap、または復号失敗
-          debugLogger.warn('NOSTR', 'gift wrap decode skipped', e?.message)
+          debugLogger.warn('NOSTR', 'inbound_not_committed; retry on next subscription', e?.message)
         }
+        }).finally(() => { if (generation === this._inboundGeneration) this._processingWraps.delete(wrap.id) })
+        this._inboundQueue = task.catch(() => {})
+        return task
       },
-      onauth: async eventTemplate => finalizeEvent(eventTemplate, this.privateKeyBytes),
+      onauth: async eventTemplate => finalizeEvent(eventTemplate, hexToBytes(myPrivHex)),
     })
     this._dmSub = sub
     return sub
@@ -785,7 +834,7 @@ export class NostrService {
     return new Promise((resolve) => {
       const filter: Filter = { kinds: [0], authors: [publicKey], limit: 1 }
       let resolved = false
-      const sub = this.pool.subscribeMany(this.relays, filter, {
+      const sub = this.pool.subscribeMany([...new Set([...(this._contactRelayHints.get(publicKey) ?? []), ...this.relays])], filter, {
         onevent: (event) => {
           if (resolved) return
           // authorsフィルタはリレーを信用した場合の条件に過ぎない。
@@ -841,17 +890,29 @@ export class NostrService {
    * NIP-50検索 + 公開鍵直接検索のみに絞る
    */
   async searchUsers(query: string, onFound: (profile: PeerProfile) => void): Promise<() => void> {
-    if (!this.enabled) return () => {}
     const trimmed = query.trim().replace(/^@/, '')
     if (!trimmed) return () => {}
 
     const subs: { close: () => void }[] = []
 
-    if (/^[0-9a-f]{64}$/i.test(trimmed)) {
-      const profile = await this.fetchProfile(trimmed)
-      if (profile) onFound(profile)
+    const reference = parseNostrContact(query)
+    if (reference) {
+      if (reference.publicKey === this.account?.publicKey) return () => {}
+      this.setContactRelayHints(reference.publicKey, reference.relayHints)
+      const profile = await this.fetchProfile(reference.publicKey)
+      onFound({
+        ...(profile ?? {
+          publicKey: reference.publicKey,
+          handle: reference.handle ?? reference.publicKey.slice(0, 12),
+          displayName: reference.displayName ?? reference.publicKey.slice(0, 12),
+        }),
+        relayHints: reference.relayHints,
+      })
       return () => {}
     }
+    if (!this.enabled) return () => {}
+    // Never forward a mistyped public identifier or a secret/account export to search relays.
+    if (/^(?:nostr:|nsec1|npub1|nprofile1|\{)/i.test(query.trim())) return () => {}
 
     if (/^[a-zA-Z0-9_]{1,30}$/.test(trimmed)) {
       this.lookupByHandle(trimmed).then(profile => {
@@ -894,3 +955,4 @@ export class NostrService {
 }
 
 export const nostrService = new NostrService()
+

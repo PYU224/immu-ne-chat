@@ -600,14 +600,16 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   debugLogger.info('APP', `inbound message from ${msg.fromPubkey.slice(0,16)}`, `via=${msg.transport ?? 'ble'}`)
   // 復号済みコンテンツの内包JSON型ルーティング(全トランスポート共通)
   if (msg.content.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(msg.content)
+    let parsed: any = null
+    try { parsed = JSON.parse(msg.content) } catch { /* ordinary text */ }
+    if (parsed && typeof parsed === 'object') {
       // 統一配達ACK
-      if (!msg.nativeReceipt && parsed.type === 'ack' && parsed.mid) {
+      if (!msg.nativeReceipt && parsed.type === 'ack' && typeof parsed.mid === 'string') {
         // 配達確認が取れたので、awareの遅延失敗によるフォールバックを止める
         // (AWARE_PENDING_TTL_MS延長に伴う二重送信の防止)
-        notifyAwareDelivered(parsed.mid)
-        await conversationsStore.handleAck(parsed.mid)
+        if (await conversationsStore.handleAck(parsed.mid, msg.fromPubkey, accountStore.publicKey)) {
+          notifyAwareDelivered(parsed.mid)
+        }
         return
       }
       // awareチャンク欠損の再要求(NACK) → キャッシュから該当チャンク再送
@@ -628,7 +630,7 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
         }
         return
       }
-    } catch { /* 通常メッセージ */ }
+    }
   }
   const conv = conversationsStore.getOrCreateConversation(msg.fromPubkey)
   // mid がある場合はそれをIDに使用（Nostrとの重複排除）
@@ -784,6 +786,9 @@ async function initializeWithAccount(acc: any) {
     initializedAccountPubkey = acc.publicKey
     nostrService.setAccount(acc)
     nostrService.setRelays(settingsStore.settings.nostrRelays ?? [])
+    for (const contact of conversationsStore.contacts.values()) {
+      nostrService.setContactRelayHints(contact.publicKey, contact.relayHints)
+    }
 
     // ── チャット画面のアクティブ状態を追跡 ──
     window.addEventListener('immunechat:opened', (e: any) => {
@@ -1513,7 +1518,7 @@ async function initializeWithAccount(acc: any) {
         if (plaintext.startsWith('{"_mid":')) {
           try {
             const wrapped = JSON.parse(plaintext)
-            if (wrapped._mid && wrapped.c !== undefined) {
+            if (typeof wrapped._mid === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(wrapped._mid) && typeof wrapped.c === 'string') {
               canonicalId = wrapped._mid  // BLE受信と同じIDを使用
               finalContent = wrapped.c
             }
@@ -1562,4 +1567,5 @@ async function initializeWithAccount(acc: any) {
 }
 .request-actions { display: flex; flex-direction: column; gap: 8px; }
 </style>
+
 
