@@ -14,6 +14,7 @@ import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import { marked } from 'marked'
 import type { Attachment, Conversation, Message, PeerProfile, ExportFormat } from '@/types'
 import { nostrService } from '@/services/nostrService'
+import { mergePeerProfile } from '@/services/peerProfile'
 import { bleService } from '@/services/bleService'
 import { isAttachmentContent } from '@/services/localPayloadPolicy'
 import { transportSend } from '@/composables/useTransport'
@@ -820,8 +821,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function saveContact(profile: PeerProfile) {
-    const saved = { ...contacts.value.get(profile.publicKey), ...profile }
-    if (!saved.relayHints?.length) saved.relayHints = contacts.value.get(profile.publicKey)?.relayHints
+    const saved = mergePeerProfile(contacts.value.get(profile.publicKey), profile)
     contacts.value.set(profile.publicKey, saved)
     nostrService.setContactRelayHints(profile.publicKey, saved.relayHints)
     const conversation = getConversationByPeer(profile.publicKey)

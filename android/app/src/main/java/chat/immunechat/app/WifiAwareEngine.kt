@@ -57,6 +57,15 @@ class WifiAwareEngine(val context: Context) {
     private val discoveryFreshness = NanDiscoveryFreshness { SystemClock.elapsedRealtime() }
     private var lastPathRediscovery = -10_000L
     private var subscribeEpoch = 0
+    private var publishEpoch = 0
+    private var closed = false
+    private val sessionOwner = AwareSessionOwner<WifiAwareSession> { session ->
+        try { session.close() } catch (_: Exception) {}
+    }
+    private fun lifecycleDiagnostic(stage: String, detail: String = "") {
+        BackgroundDiagnostics.record(context, stage, "aware", detail =
+            "engine=${System.identityHashCode(this)} generation=${sessionOwner.generation} closed=$closed $detail")
+    }
 
 
     fun retryHandshakeAssist() {
@@ -126,7 +135,7 @@ class WifiAwareEngine(val context: Context) {
             handleAwareAvailabilityChanged("state_changed")
         }
     }
-    private var awareSession:    WifiAwareSession?        = null
+    private val awareSession: WifiAwareSession? get() = sessionOwner.session
     private var publishSession:  PublishDiscoverySession?  = null
     private val publishStarting = AtomicBoolean(false)
 
@@ -931,19 +940,19 @@ class WifiAwareEngine(val context: Context) {
      * Session/PeerHandleを一括破棄する。復帰後のattachはJS側の単一所有者が行う。
      */
     private fun discardAwareStateForAvailabilityLoss() {
+        publishEpoch++
+        subscribeEpoch++
         releaseAllTransfers()
         publishStarting.set(false)
         subscribeStarting.set(false)
 
         val oldPublish = publishSession
         val oldSubscribe = subscribeSession
-        val oldAware = awareSession
         publishSession = null
         subscribeSession = null
-        awareSession = null
         oldPublish?.close()
         oldSubscribe?.close()
-        oldAware?.close()
+        sessionOwner.invalidate()
 
         peerHandles.clear()
         peerDiscoveredDebounce.clear()
@@ -1022,6 +1031,9 @@ class WifiAwareEngine(val context: Context) {
             .put("awareAvailable", awareManager?.isAvailable == true)
             .put("awareStateReceiverRegistered", awareStateReceiverRegistered)
             .put("awareAttached", awareSession != null)
+            .put("engineId", System.identityHashCode(this))
+            .put("sessionGeneration", sessionOwner.generation)
+            .put("engineClosed", closed)
             .put("publishActive", publishSession != null)
             .put("subscribeActive", subscribeSession != null)
             .put("publishStarting", publishStarting.get())
@@ -1056,29 +1068,27 @@ class WifiAwareEngine(val context: Context) {
         fun ready(session: WifiAwareSession) {
             runAwareOperation(::fail) { onReady(session) }
         }
-        val existing = awareSession
-        if (existing != null) {
-            ready(existing)
-            return
-        }
         val mgr = awareManager ?: run { onFail(); return }
-        runAwareOperation(::fail) {
+        sessionOwner.ensure(start = { attached, failed ->
+            val generation = sessionOwner.generation
+            lifecycleDiagnostic("aware_attach_requested")
             mgr.attach(object : AttachCallback() {
                 override fun onAttached(session: WifiAwareSession) {
-                    awareSession = session
-                    ready(session)
+                    lifecycleDiagnostic(if (sessionOwner.current(generation)) "aware_attach_ready" else "aware_attach_stale_closed")
+                    attached(session)
                 }
                 override fun onAttachFailed() {
-                    Log.e(TAG, "WiFi Aware attach failed")
-                    onFail()
+                    lifecycleDiagnostic("aware_attach_failed")
+                    failed()
                 }
             }, mainHandler)
-        }
+        }, ready = ::ready, failed = onFail)
     }
 
     // ── startPublish ─────────────────────────────────────────────────
     // serviceSpecificInfo に myId を載せることで Subscribe 側が peerId を取得できる
     fun startPublish(call: NativeCall) {
+        if (closed) { call.reject("WiFi Aware engine closed"); return }
         val myId = call.getString("peerId") ?: run { call.reject("peerId required"); return }
         val myHandle = call.getString("handle")?.trim()?.take(16).orEmpty()
         val myDisplayName = call.getString("displayName")?.trim()?.take(20).orEmpty()
@@ -1093,8 +1103,10 @@ class WifiAwareEngine(val context: Context) {
             call.resolve(JSObject().put("status", "publishing")); return
         }
 
+        val epoch = ++publishEpoch
         ensureAttached(
-            onReady = { session ->
+            onReady = ready@ { session ->
+                if (closed || epoch != publishEpoch) { call.reject("WiFi Aware publish superseded"); return@ready }
                 // 公開鍵だけでは受信側が表示名を解決できず、BLE announceが失敗した
                 // 端末で「不明」になる。NANのSSIへ小さいプロフィールを同梱し、
                 // ピア発見そのものとID解決を同じ原子的イベントにする。
@@ -1116,9 +1128,16 @@ class WifiAwareEngine(val context: Context) {
                     private var ownedSession: PublishDiscoverySession? = null
 
                     override fun onPublishStarted(pub: PublishDiscoverySession) {
+                        if (closed || epoch != publishEpoch) {
+                            lifecycleDiagnostic("aware_publish_stale_closed", "epoch=$epoch")
+                            pub.close()
+                            call.reject("WiFi Aware publish superseded")
+                            return
+                        }
                         ownedSession = pub
                         publishSession = pub
                         publishStarting.set(false)
+                        lifecycleDiagnostic("aware_publish_started", "epoch=$epoch session=${System.identityHashCode(pub)}")
                         Log.d(TAG, "Publish started myId=$myId")
                         call.resolve(JSObject().put("status", "publishing"))
                     }
@@ -1133,10 +1152,12 @@ class WifiAwareEngine(val context: Context) {
                     }
 
                     override fun onMessageSendSucceeded(messageId: Int) {
+                        if (closed || epoch != publishEpoch) return
                         takePendingSend(messageId)?.let(::handleNativeSendSuccess)
                     }
 
                     override fun onMessageSendFailed(messageId: Int) {
+                        if (closed || epoch != publishEpoch) return
                         val ps = takePendingSend(messageId) ?: return
                         handleNativeSendFailure("Pub", ps)
                     }
@@ -1144,8 +1165,8 @@ class WifiAwareEngine(val context: Context) {
                     override fun onSessionTerminated() {
                         val terminated = ownedSession
                         ownedSession = null
+                        if (closed || epoch != publishEpoch || terminated == null || publishSession !== terminated) return
                         publishStarting.set(false)
-                        if (terminated == null || publishSession !== terminated) return
                         abortAllFileTransfers("publish session terminated")
                         publishSession = null
                         peerHandles.clear()
@@ -1154,13 +1175,14 @@ class WifiAwareEngine(val context: Context) {
                     }
 
                     override fun onSessionConfigFailed() {
+                        if (closed || epoch != publishEpoch) return
                         publishStarting.set(false)
                         call.reject("WiFi Aware publish config failed")
                     }
                 }, mainHandler)
             },
             onFail = {
-                publishStarting.set(false)
+                if (epoch == publishEpoch) publishStarting.set(false)
                 call.reject("WiFi Aware attach failed")
             }
         )
@@ -1169,6 +1191,7 @@ class WifiAwareEngine(val context: Context) {
     // ── startSubscribe ───────────────────────────────────────────────
     // onServiceDiscovered で相手の peerId と PeerHandle を紐づける
     fun startSubscribe(call: NativeCall) {
+        if (closed) { call.reject("WiFi Aware engine closed"); return }
         val myId = call.getString("peerId") ?: run { call.reject("peerId required"); return }
         if (subscribeSession != null) {
             call.resolve(JSObject().put("status", "subscribing")); return
@@ -1180,7 +1203,7 @@ class WifiAwareEngine(val context: Context) {
         val epoch = ++subscribeEpoch
         ensureAttached(
             onReady = ready@ { session ->
-                if (epoch != subscribeEpoch) return@ready
+                if (closed || epoch != subscribeEpoch) { call.reject("WiFi Aware subscribe superseded"); return@ready }
                 val config = SubscribeConfig.Builder()
                     .setServiceName(SERVICE_NAME)
                     .build()
@@ -1189,10 +1212,14 @@ class WifiAwareEngine(val context: Context) {
                     private var ownedSession: SubscribeDiscoverySession? = null
 
                     override fun onSubscribeStarted(sub: SubscribeDiscoverySession) {
-                        if (epoch != subscribeEpoch) { sub.close(); return }
+                        if (closed || epoch != subscribeEpoch) {
+                            lifecycleDiagnostic("aware_subscribe_stale_closed", "epoch=$epoch")
+                            sub.close(); call.reject("WiFi Aware subscribe superseded"); return
+                        }
                         ownedSession = sub
                         subscribeSession = sub
                         subscribeStarting.set(false)
+                        lifecycleDiagnostic("aware_subscribe_started", "epoch=$epoch session=${System.identityHashCode(sub)}")
                         Log.d(TAG, "Subscribe started myId=$myId")
                         call.resolve(JSObject().put("status", "subscribing"))
                     }
@@ -1255,10 +1282,12 @@ class WifiAwareEngine(val context: Context) {
                     }
 
                     override fun onMessageSendSucceeded(messageId: Int) {
+                        if (closed || epoch != subscribeEpoch) return
                         takePendingSend(messageId)?.let(::handleNativeSendSuccess)
                     }
 
                     override fun onMessageSendFailed(messageId: Int) {
+                        if (closed || epoch != subscribeEpoch) return
                         val ps = takePendingSend(messageId) ?: return
                         handleNativeSendFailure("Sub", ps)
                     }
@@ -3149,6 +3178,7 @@ class WifiAwareEngine(val context: Context) {
 
     // ── stopSession ──────────────────────────────────────────────────
     fun stopSession(call: NativeCall) {
+        publishEpoch++
         subscribeEpoch++
         discoveryFreshness.clear()
         releaseAllTransfers()
@@ -3158,6 +3188,7 @@ class WifiAwareEngine(val context: Context) {
         subscribeSession?.close()
         publishSession = null
         subscribeSession = null
+        sessionOwner.invalidate()
         peerHandles.clear()
         pendingMsgTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
         pendingMsgTimeouts.clear()
@@ -3167,6 +3198,10 @@ class WifiAwareEngine(val context: Context) {
 
     // ── プラグイン破棄時 ──────────────────────────────────────────────
     fun close() {
+        if (closed) return
+        closed = true
+        lifecycleDiagnostic("aware_engine_closed")
+        publishEpoch++
         subscribeEpoch++
         discoveryFreshness.clear()
         releaseAllTransfers()
@@ -3177,7 +3212,10 @@ class WifiAwareEngine(val context: Context) {
         pendingMsgTokens.clear()
         publishSession?.close()
         subscribeSession?.close()
-        awareSession?.close()
+        publishSession = null
+        subscribeSession = null
+        peerHandles.clear()
+        sessionOwner.invalidate(permanent = true)
         if (awareStateReceiverRegistered) {
             try {
                 context.unregisterReceiver(awareStateReceiver)
@@ -3189,4 +3227,5 @@ class WifiAwareEngine(val context: Context) {
         ioExecutor.shutdownNow()
     }
 }
+
 

@@ -68,6 +68,7 @@ import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
 import { configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
+import { needsPeerProfile } from '@/services/peerProfile'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwareFileKey, getAwarePsk } from '@/services/transportCrypto'
@@ -272,8 +273,7 @@ const profileResolveLastAttempt = new Map<string, number>()
 const PROFILE_RESOLVE_RETRY_MS = 5 * 60_000
 
 function hasResolvedProfile(peerId: string): boolean {
-  const p = conversationsStore.contacts.get(peerId)
-  return !!p && !!p.handle && !!p.displayName && !['ユーザー ', 'User '].some(prefix => p.displayName.startsWith(prefix))
+  return !needsPeerProfile(conversationsStore.contacts.get(peerId), peerId)
 }
 
 function resolvePeerProfile(peerId: string): Promise<void> {

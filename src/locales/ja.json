@@ -107,6 +107,8 @@
     "unknown_error": "不明なエラー"
   },
   "ui": {
+    "file_connection_setup_timeout": "ファイル転送の接続準備が時間内に完了しませんでした（受信許可とは別の段階です）",
+    "file_connection_unavailable": "Wi-Fi Awareのデータ接続を確立できませんでした",
     "contact_id_copied": "連絡先IDをコピーしました",
     "copy_contact_id": "連絡先IDをコピー",
     "contact_saved_locally": "この端末に連絡先を登録しました",
