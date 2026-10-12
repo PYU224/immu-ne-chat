@@ -297,6 +297,7 @@
 </template>
 
 <script setup lang="ts">
+import { requestConnection } from '@/services/connectionService'
 import { debugLogger } from '@/services/debugLogger'
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
@@ -644,6 +645,28 @@ async function copyContactReference() {
   ;(await toastController.create({ message: t('ui.contact_id_copied'), duration: 1500 })).present()
 }
 
+async function registerQrContact(reference: NonNullable<ReturnType<typeof parseNostrContact>>, connect: boolean) {
+  const self = account.value
+  if (!self || conversationsStore.blockList.has(reference.publicKey)) return
+  try {
+    await conversationsStore.saveContact({ publicKey: reference.publicKey, relayHints: reference.relayHints,
+      handle: reference.handle ?? '', displayName: reference.displayName ?? reference.publicKey.slice(0,12) })
+    nostrService.setContactRelayHints(reference.publicKey, reference.relayHints)
+    if (!connect) await conversationsStore.follow(reference.publicKey)
+    void nostrService.fetchProfile(reference.publicKey).then(async profile => {
+      if (profile && account.value?.publicKey === self.publicKey && !conversationsStore.blockList.has(reference.publicKey)) {
+        await conversationsStore.saveContact({ ...profile, following: conversationsStore.followList.has(reference.publicKey) })
+      }
+    }).catch(e => debugLogger.warn('NOSTR', 'QR profile lookup failed', String(e)))
+    const route = connect ? await requestConnection(self, reference.publicKey) : undefined
+    ;(await toastController.create({ message: route ? t('ui.connection_waiting_via', { p0: route === 'ble' ? 'BLE' : 'Nostr' }) : t('ui.contact_saved_one_way'),
+      duration: 3500, position: 'top' })).present()
+  } catch (e) {
+    debugLogger.warn('APP', 'QR connection failed', String(e))
+    ;(await toastController.create({ message: t('ui.connection_send_failed'), duration: 4500, color: 'warning', position: 'top' })).present()
+  }
+}
+
 async function handleScannedQR(data: string) {
   const reference = parseNostrContact(data)
   if (reference) {
@@ -654,23 +677,8 @@ async function handleScannedQR(data: string) {
       message: reference.publicKey,
       buttons: [
         { text: t('ui.cancel'), role: 'cancel' },
-        { text: t('ui.save_contact_locally'), handler: async () => {
-          await conversationsStore.saveContact({
-            publicKey: reference.publicKey, relayHints: reference.relayHints,
-            handle: reference.handle ?? '', displayName: reference.displayName ?? reference.publicKey.slice(0, 12),
-          })
-          await conversationsStore.follow(reference.publicKey)
-          // nprofile contains an address and relay hints, not a display name.
-          // Register immediately, then fill the placeholder from signed metadata.
-          const owner = account.value?.publicKey
-          void nostrService.fetchProfile(reference.publicKey).then(async profile => {
-            if (profile && owner === account.value?.publicKey && !conversationsStore.blockList.has(reference.publicKey)) {
-              await conversationsStore.saveContact({ ...profile,
-                following: conversationsStore.followList.has(reference.publicKey) })
-            }
-          }).catch(error => debugLogger.warn('NOSTR', 'QR profile lookup failed', String(error)))
-          ;(await toastController.create({ message: t('ui.contact_saved_locally'), duration: 1500 })).present()
-        }},
+        { text: t('ui.save_contact_only'), handler: () => { void registerQrContact(reference, false) } },
+        { text: t('ui.send_connection_request'), handler: () => { void registerQrContact(reference, true) } },
       ],
     })
     await confirmed.present()

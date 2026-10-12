@@ -8,7 +8,8 @@
       :initial-breakpoint="0.72"
       :breakpoints="[0, 0.72]"
       handle-behavior="cycle"
-      @didDismiss="showConnectDialog = false"
+      @didDismiss="connectionDismissed"
+      :can-dismiss="!connectionBusy"
     >
       <ion-header>
         <ion-toolbar>
@@ -34,8 +35,10 @@
           <p class="request-desc"> {{ t('ui.this_person_wants_to_connect_with_you') }} </p>
         </div>
         <div class="request-actions">
-          <ion-button expand="block" color="success" @click="acceptRequest"> {{ t('ui.accept') }} </ion-button>
-          <ion-button expand="block" fill="outline" color="danger" @click="rejectRequest"> {{ t('ui.decline') }} </ion-button>
+          <p v-if="connectionError" role="alert">{{ connectionError }}</p>
+          <ion-button v-if="savedDecision !== undefined" expand="block" :disabled="connectionBusy" @click="retryConnectionReply">{{ t('ui.connection_retry_reply') }}</ion-button>
+          <ion-button v-else expand="block" color="success" :disabled="connectionBusy" @click="acceptRequest"> {{ t('ui.accept') }} </ion-button>
+          <ion-button v-if="savedDecision === undefined" expand="block" fill="outline" color="danger" :disabled="connectionBusy" @click="rejectRequest"> {{ t('ui.decline') }} </ion-button>
           <!-- ナビゲーションバー分の余白（safe-area対応） -->
           <div style="height: env(safe-area-inset-bottom, 16px); min-height: 16px;"></div>
         </div>
@@ -61,7 +64,7 @@ import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useSettingsStore } from '@/stores/settings'
 import { useConversationsStore } from '@/stores/conversations'
-import { nostrService, type ConnectRequestPayload, type ConnectResponsePayload } from '@/services/nostrService'
+import { nostrService, type ConnectRequestPayload } from '@/services/nostrService'
 import { LocalNotifications } from '@capacitor/local-notifications'
 import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
@@ -76,22 +79,19 @@ import { transportPolicy } from '@/services/transportPolicy'
 import { BUILD_INFO } from '@/services/buildInfo'
 import { WifiAwareLifecycleController } from '@/services/wifiAwareLifecycle'
 
+import { connectionLedger, CONNECTION_TTL, type ConnectionRequest } from '@/services/connectionLedger'
+import { replyConnection } from '@/services/connectionService'
+
 const router = useRouter()
 const accountStore = useAccountStore()
 const settingsStore = useSettingsStore()
 const conversationsStore = useConversationsStore()
 
-interface IncomingRequestState {
-  fromPubkey: string
-  fromDeviceAddress?: string   // BLEの場合のみ
-  displayName: string
-  handle: string
-  avatarUri?: string
-  transport: 'nostr' | 'ble'
-  requestId?: string
-  createdAt?: number
-  expiresAt?: number
-}
+type IncomingRequestState = ConnectionRequest
+const connectionBusy = ref(false)
+const connectionError = ref('')
+const savedDecision = ref<boolean | undefined>(undefined)
+const replying = new Set<string>()
 
 const showConnectDialog = ref(false)
 const activeChatPubkey = ref<string | null>(null)
@@ -99,131 +99,114 @@ const incomingRequest = ref<IncomingRequestState | null>(null)
 let initializedAccountPubkey = ''
 let awareLifecycle: WifiAwareLifecycleController | null = null
 
-// ── 承認 ──
-async function acceptRequest() {
-  if (!incomingRequest.value) return
-  await acceptRequestFor(incomingRequest.value, true)
-}
-
-/**
- * 接続リクエストを承認する。
- * @param interactive 利用者がダイアログで押した場合はtrue。
- *   falseのときは画面遷移とトーストを出さない(既にフォロー済みの相手が
- *   承認を受け取れず再送しているケースで、黙って承認を返し直すため)。
- */
-async function acceptRequestFor(req: IncomingRequestState, interactive = false) {
-  try {
-    if (req.transport === 'ble' && req.fromDeviceAddress) {
-      // BLE経由で承認を返す
-      const sent = await bleMessaging.sendConnectAccept(req.fromDeviceAddress, req.fromPubkey, req.requestId)
-      if (!sent) throw new Error(t('ui.could_not_send_the_ble_connection_acceptance'))
-      // BLEアドレスをpeerCapabilitiesに登録（承認後すぐに送信できるようにする）
-      updatePeerBle(req.fromPubkey, req.fromDeviceAddress)
-      debugLogger.success('APP', `BLE accept sent to ${req.handle}`)
-    } else {
-      // Nostr経由
-      await nostrService.sendConnectionResponse(req.fromPubkey, true, req.requestId)
-    }
-    await conversationsStore.saveContact({
-      publicKey: req.fromPubkey,
-      handle: req.handle,
-      displayName: req.displayName,
-      avatarUri: req.avatarUri,
-      following: true,
-      blocked: false,
-    })
-    await conversationsStore.follow(req.fromPubkey)
-    // フォロー成立 → 会話を自動作成（チャットルーム即時開設）
-    conversationsStore.getOrCreateConversation(req.fromPubkey)
-    if (!interactive) {
-      debugLogger.success('APP', `acceptRequest(auto): re-accepted ${req.handle}`)
-      return
-    }
-    showConnectDialog.value = false
-    debugLogger.success('APP', `acceptRequest: conversation created, navigating to chat with ${req.handle}`)
-    router.push(`/chat/${req.fromPubkey}`)
-    ;(await toastController.create({
-      message: t('ui.connected_with_you_can_start_chatting', { p0: req.displayName }),
-      duration: 3000, color: 'success', position: 'top',
-    })).present()
-  } catch (e: any) {
-    debugLogger.error('APP', 'acceptRequest failed', e?.message)
-    if (interactive) showConnectDialog.value = false
-  }
-}
-
-// ── 拒否 ──
-async function rejectRequest() {
-  if (!incomingRequest.value) return
-  try {
-    const req = incomingRequest.value
-    if (req.transport === 'ble' && req.fromDeviceAddress) {
-      await bleMessaging.sendConnectDecline(req.fromDeviceAddress, req.fromPubkey, req.requestId)
-    } else {
-      await nostrService.sendConnectionResponse(req.fromPubkey, false, req.requestId)
-    }
-  } catch { }
+watch(() => accountStore.account?.publicKey, () => {
   showConnectDialog.value = false
+  incomingRequest.value = null
+  savedDecision.value = undefined
+  connectionError.value = ''
+})
+
+// Local contact/follow and a peer's consent are independent states.
+async function acceptRequest() { if (incomingRequest.value) await decideRequest(incomingRequest.value, true, true) }
+async function rejectRequest() { if (incomingRequest.value) await decideRequest(incomingRequest.value, false, true) }
+async function retryConnectionReply() {
+  if (incomingRequest.value && savedDecision.value !== undefined) await decideRequest(incomingRequest.value, savedDecision.value, true)
+}
+async function decideRequest(req: IncomingRequestState, accepted: boolean, interactive: boolean) {
+  const account = accountStore.account
+  if (!account || conversationsStore.blockList.has(req.fromPubkey)) return
+  const owner = account.publicKey
+  const key = `${owner}:${req.fromPubkey}:${req.requestId}`
+  if (replying.has(key)) return
+  replying.add(key)
+  if (interactive) { connectionBusy.value = true; connectionError.value = '' }
+  try {
+    await connectionLedger.decide(owner, req, accepted)
+    if (interactive) savedDecision.value = accepted
+    let sent = false
+    for (let attempt = 0; attempt < (interactive ? 3 : 1); attempt++) {
+      if (accountStore.account?.publicKey !== owner || conversationsStore.blockList.has(req.fromPubkey)) return
+      if (!await connectionLedger.decisionIs(owner, req, accepted)) return
+      if (!await connectionLedger.reserveReply(owner, req, interactive)) return
+      try { await replyConnection(account, req, accepted); sent = true; break }
+      catch (e) {
+        debugLogger.warn('APP', 'connection_response_retry', `requestId=${req.requestId} attempt=${attempt+1} error=${String(e)}`)
+        if (interactive && attempt < 2) await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 2000 : 5000))
+      }
+    }
+    if (!sent) throw new Error('Reply not sent')
+    if (!await connectionLedger.decisionIs(owner, req, accepted)) return
+    if (accountStore.account?.publicKey !== owner || conversationsStore.blockList.has(req.fromPubkey)) return
+    if (accepted) {
+      await conversationsStore.saveContact({ publicKey: req.fromPubkey, handle: req.handle,
+        displayName: req.displayName, avatarUri: req.avatarUri })
+      if (accountStore.account?.publicKey !== owner || conversationsStore.blockList.has(req.fromPubkey) ||
+          !await connectionLedger.decisionIs(owner, req, accepted)) return
+      await conversationsStore.follow(req.fromPubkey)
+      conversationsStore.getOrCreateConversation(req.fromPubkey)
+    }
+    await connectionLedger.replied(owner, req)
+    debugLogger.info('APP', 'connection_decision_committed', `requestId=${req.requestId} accepted=${accepted}`)
+    if (interactive) {
+      showConnectDialog.value = false
+      ;(await toastController.create({ message: t('ui.connection_reply_sent'), duration: 2500, position: 'top' })).present()
+    }
+  } catch (e) {
+    debugLogger.error('APP', 'connection_response_failed', `requestId=${req.requestId} ${String(e)}`)
+    if (interactive) connectionError.value = t('ui.connection_reply_failed')
+  } finally {
+    replying.delete(key)
+    if (interactive) connectionBusy.value = false
+  }
 }
 
-// ── 接続リクエスト受信ハンドラ（共通） ──
-/**
- * 同一相手からの接続リクエストを短時間に何度も表示しないための記録。
- *
- * 【2026-08-17】起動直後にダイアログが連続で開く不具合があった。
- * `subscribeDMs` は毎回「今から7日前まで」を購読し直すため、
- * 過去に受け取った接続リクエストがNostrから丸ごと再配達される。
- * メッセージ本文は addMessage の重複排除で吸収されるが、
- * **接続リクエストには重複排除も有効期限も無かった**ため、
- * 実機ログでは起動後2秒間に同じ相手から5回ダイアログが開いていた。
- */
-const _recentRequests = new Map<string, number>()
-const REQUEST_DEDUP_MS = 10 * 60 * 1000
-
-function handleIncomingRequest(req: IncomingRequestState) {
-  if ((conversationsStore.blockList as Set<string>).has(req.fromPubkey)) {
-    debugLogger.info('APP', `connect request from blocked peer discarded: ${req.fromPubkey.slice(0,16)}`)
-    return
-  }
-  if (settingsStore.settings.connectionNotificationsEnabled === false) return
-
-  // 同じ相手からの再配達は無視する
-  const now = Date.now()
-  for (const [k, t] of _recentRequests) if (now - t > REQUEST_DEDUP_MS) _recentRequests.delete(k)
-  const requestKey = `${req.fromPubkey}:${req.requestId ?? 'legacy'}`
-  const last = _recentRequests.get(requestKey)
-  if (last !== undefined && now - last < REQUEST_DEDUP_MS) {
-    debugLogger.debug('APP',
-      `connect request ignored (duplicate within ${REQUEST_DEDUP_MS / 60000}min): ${req.fromPubkey.slice(0,16)}`)
-    return
-  }
-  _recentRequests.set(requestKey, now)
-
-  // 既に成立した関係へ過去の要求を再適用しない。ここで承認を返し直すと、
-  // その新しい応答もリレーに保存され、相手の次回起動時に再生されて
-  // 「自動再承認の増幅ループ」になる。
-  if ((conversationsStore.followList as Set<string>).has(req.fromPubkey)) {
-    debugLogger.info('APP',
-      `connect request from already-followed peer ignored: ${req.fromPubkey.slice(0,16)}`)
-    return
-  }
-
-  // ダイアログ表示中に別の相手から来た場合、上書きすると
-  // 先に出ていたリクエストが利用者に見えないまま消える。後着は捨てる。
-  if (showConnectDialog.value) {
-    debugLogger.debug('APP',
-      `connect request queued-out (dialog busy): ${req.fromPubkey.slice(0,16)}`)
-    _recentRequests.delete(requestKey)   // あとで再送されたら表示する
-    return
-  }
-
-  incomingRequest.value = req
+async function restoreConnectionRequest() {
+  const owner = accountStore.account?.publicKey
+  if (!owner || showConnectDialog.value || settingsStore.settings.connectionNotificationsEnabled === false) return
+  const pending = await connectionLedger.pendingIncoming(owner)
+  if (owner !== accountStore.account?.publicKey || showConnectDialog.value) return
+  const next = pending.find(v => !conversationsStore.blockList.has(v.request.fromPubkey))
+  if (!next) return
+  incomingRequest.value = next.request; savedDecision.value = next.decision
+  connectionError.value = next.decision === undefined ? '' : t('ui.connection_reply_failed')
   showConnectDialog.value = true
-  debugLogger.info('APP', `Incoming connect request from ${req.handle}`, `transport=${req.transport}`)
+}
+async function connectionDismissed() {
+  const completed = !showConnectDialog.value
+  showConnectDialog.value = false
+  if (completed) await restoreConnectionRequest()
+}
+
+async function handleIncomingRequest(req: IncomingRequestState) {
+  const owner = accountStore.account?.publicKey
+  if (!owner || conversationsStore.blockList.has(req.fromPubkey)) return
+  const item = await connectionLedger.receive(owner, req)
+  if (!item || owner !== accountStore.account?.publicKey) return
+  debugLogger.info('APP', 'connection_request_stored', `requestId=${req.requestId} route=${req.transport} decision=${item.decision ?? 'pending'}`)
+  // A durable decision can be resent, with a per-request cooldown/attempt budget.
+  // A unilateral follow has no decision and must still offer the approval dialog.
+  if (item.decision !== undefined) {
+    await decideRequest(item.request, item.decision, false)
+    return
+  }
+  await restoreConnectionRequest()
 }
 
 // ── 接続応答受信ハンドラ（共通） ──
-async function handleConnectResponse(fromPubkey: string, accepted: boolean, _payload?: ConnectResponsePayload) {
+const processingResponses = new Set<string>()
+async function handleConnectResponse(fromPubkey: string, accepted: boolean, payload?: { requestId?: string }) {
+  const key = `${accountStore.account?.publicKey}:${fromPubkey}:${payload?.requestId}`
+  if (processingResponses.has(key)) return
+  processingResponses.add(key)
+  try { await applyConnectResponse(fromPubkey, accepted, payload) }
+  finally { processingResponses.delete(key) }
+}
+async function applyConnectResponse(fromPubkey: string, accepted: boolean, payload?: { requestId?: string }) {
+  const owner = accountStore.account?.publicKey
+  if (!owner || !await connectionLedger.matches(owner, fromPubkey, payload?.requestId)) {
+    debugLogger.info('APP', 'connection_response_unmatched', `peer=${fromPubkey.slice(0,16)}`); return
+  }
+  if (owner !== accountStore.account?.publicKey) return
   if ((conversationsStore.blockList as Set<string>).has(fromPubkey)) {
     debugLogger.info('APP', `connect response from blocked peer discarded: ${fromPubkey.slice(0,16)}`)
     return
@@ -233,8 +216,10 @@ async function handleConnectResponse(fromPubkey: string, accepted: boolean, _pay
     // リレー再配達や複数経路で同じ承認を受けても、トースト・画面遷移・
     // LWWタイムスタンプ更新を繰り返さない。
     const changed = await conversationsStore.follow(fromPubkey)
+    await connectionLedger.finish(owner, fromPubkey, payload!.requestId!, true)
     if (!changed) {
-      debugLogger.debug('APP', `connect accept replay ignored: ${fromPubkey.slice(0,16)}`)
+      debugLogger.info('APP', 'connection_existing_contact_confirmed', `peer=${fromPubkey.slice(0,16)} requestId=${payload!.requestId}`)
+      ;(await toastController.create({ message: t('ui.connection_status_accepted'), duration: 2500, position: 'top' })).present()
       return
     }
     // 承認された → 会話を自動作成（チャットルーム即時開設）
@@ -249,6 +234,7 @@ async function handleConnectResponse(fromPubkey: string, accepted: boolean, _pay
     router.push(`/chat/${fromPubkey}`)
     return
   }
+  await connectionLedger.finish(owner, fromPubkey, payload!.requestId!, false)
   const contact = conversationsStore.contacts.get(fromPubkey)
   const name = contact?.displayName ?? fromPubkey.slice(0, 12)
   ;(await toastController.create({
@@ -848,8 +834,10 @@ async function initializeWithAccount(acc: any) {
     }
 
     // BLE接続リクエスト受信
-    bleMessaging.onConnectRequest = (req: IncomingBleRequest) => {
-      handleIncomingRequest({ ...req, transport: 'ble' })
+    bleMessaging.onConnectRequest = async (req: IncomingBleRequest) => {
+      const createdAt = req.createdAt ?? Date.now()
+      await handleIncomingRequest({ ...req, transport: 'ble', requestId: req.requestId ?? '',
+        createdAt, expiresAt: req.expiresAt ?? createdAt + CONNECTION_TTL })
     }
     // BLE接続応答受信
     bleMessaging.onConnectResponse = handleConnectResponse
@@ -1493,19 +1481,21 @@ async function initializeWithAccount(acc: any) {
     // Nostr接続リクエスト受信
     nostrService.onConnectRequest = async (fromPubkey: string, payload: ConnectRequestPayload) => {
       if (!transportPolicy.isAllowed('nostr')) return
-      handleIncomingRequest({
+      const createdAt = payload.createdAt ?? Date.now()
+      await handleIncomingRequest({
         fromPubkey,
         displayName: payload.displayName,
         handle: payload.handle,
         avatarUri: payload.avatarUri,
         transport: 'nostr',
-        requestId: payload.requestId,
-        createdAt: payload.createdAt,
-        expiresAt: payload.expiresAt,
+        requestId: payload.requestId ?? '',
+        createdAt,
+        expiresAt: payload.expiresAt ?? createdAt + CONNECTION_TTL,
       })
     }
     // Nostr接続応答受信
     nostrService.onConnectResponse = handleConnectResponse
+    await restoreConnectionRequest()
 
     // Nostr DM受信
     if (transportPolicy.isAllowed('nostr')) nostrService.subscribeDMs(

@@ -30,6 +30,7 @@
 
       <!-- アクションボタン -->
       <div class="action-buttons ion-padding">
+        <ion-button v-if="!isBlocked" expand="block" :disabled="requestBusy" @click="connectPeer">{{ t('ui.connection_send_or_retry') }}</ion-button>
         <ion-button expand="block" @click="sendMessage">
           <ion-icon :icon="chatbubbleOutline" slot="start" />
           {{ t('discovery.message') }}
@@ -72,6 +73,7 @@
 </template>
 
 <script setup lang="ts">
+import { requestConnection } from '@/services/connectionService'
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonButtons,
   IonBackButton, IonButton, IonChip, IonIcon, IonLabel, IonList, IonItem,
@@ -107,6 +109,19 @@ function rssiToDistance(rssi: number): number {
 function formatDistance(m: number): string {
   if (m < 1000) return `${Math.round(m)}m`
   return `${(m / 1000).toFixed(1)}km`
+}
+
+const requestBusy = ref(false)
+async function connectPeer() {
+  const self = nostrService.account
+  if (!self || isBlocked.value || requestBusy.value) return
+  requestBusy.value = true
+  try {
+    const route = await requestConnection(self, props.publicKey)
+    ;(await toastController.create({ message: t('ui.connection_waiting_via', { p0: route === 'ble' ? 'BLE' : 'Nostr' }), duration: 3500 })).present()
+  } catch {
+    ;(await toastController.create({ message: t('ui.connection_send_failed'), duration: 4500, color: 'warning' })).present()
+  } finally { requestBusy.value = false }
 }
 
 function sendMessage() {
@@ -204,3 +219,4 @@ onMounted(async () => {
   color: var(--ion-color-medium);
 }
 </style>
+

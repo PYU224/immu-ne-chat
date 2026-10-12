@@ -346,6 +346,35 @@ class BleMeshPlugin : Plugin() {
         if (ok) call.resolve() else call.reject("Failed to send message")
     }
 
+    /** A request may arrive on the server side without a reverse client connection.
+     * Use that subscribed connection first, then resolve current READY client addresses.
+     * Notification completion is a transport handoff, not remote approval.
+     */
+    @PluginMethod
+    fun sendConnectionControl(call: PluginCall) {
+        val obj = call.getObject("message")
+        val msg = if (obj != null) parseMeshMessage(obj) else null
+        val payload = try { org.json.JSONObject(msg?.payload ?: "") } catch (_: Exception) { null }
+        if (msg == null || msg.dstPubkey.isNullOrBlank() || payload?.optInt("v") != 3 ||
+            payload.optString("t") !in setOf("cr", "ca", "cd")) {
+            call.reject("Invalid connection control"); return
+        }
+        val reply = call.getString("replyAddress")
+        Thread {
+            try {
+                var ok = reply != null && service.sendReplyToAddress(reply, msg)
+                if (!ok) {
+                    for (address in service.getAllAddressesForPubkey(msg.dstPubkey!!)) {
+                        // Native dedup consumes a wire id even if an earlier write failed.
+                        val attempt = msg.copy(msgId = java.util.UUID.randomUUID().toString())
+                        if (service.sendToAddress(address, attempt)) { ok = true; break }
+                    }
+                }
+                if (ok) call.resolve() else call.reject("No usable BLE connection control route")
+            } catch (e: Exception) { call.reject("Connection control send failed", e) }
+        }.apply { name = "ble-connect-control"; start() }
+    }
+
     @PluginMethod
     fun broadcast(call: PluginCall) {
         val msgObj = call.getObject("message") ?: run {
@@ -460,3 +489,4 @@ class BleMeshPlugin : Plugin() {
         return if (getPermissionState(alias) == PermissionState.GRANTED) "granted" else "denied"
     }
 }
+

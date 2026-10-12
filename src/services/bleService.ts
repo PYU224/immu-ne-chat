@@ -264,6 +264,12 @@ export class BleService {
     }
   }
 
+  async sendConnectionControl(peer: string, self: string, payload: string, replyAddress?: string): Promise<void> {
+    if (!transportPolicy.guard('ble', 'connection_control', undefined, peer)) throw new Error('BLE disabled')
+    await BleMesh.sendConnectionControl({ replyAddress,
+      message: { msgId: crypto.randomUUID(), ttl: 3, type: 'message', srcPubkey: self, dstPubkey: peer, payload } })
+  }
+
   async sendToAddress(deviceAddress: string, myPubkey: string, dstPubkey: string,
     payload: string, type: 'message' | 'wd_invite' = 'message', ttl = 3): Promise<void> {
     if (!transportPolicy.guard('ble', 'ble_send', undefined, dstPubkey)) {
@@ -495,3 +501,4 @@ export class BleService {
 }
 
 export const bleService = new BleService()
+

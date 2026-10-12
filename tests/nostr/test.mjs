@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { generateSecretKey, getPublicKey, getEventHash, finalizeEvent, nip19 } from 'nostr-tools'
-import { NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
+import { connectionLedger, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
 const key = () => { const sk = generateSecretKey(); return { privateKey: Buffer.from(sk).toString('hex'), publicKey: getPublicKey(sk), handle: 'test', displayName: 'Test', createdAt: Date.now() } }
 const a = key(), b = key(), c = key()
 const bytes = account => Buffer.from(account.privateKey, 'hex')
@@ -115,6 +115,30 @@ try {
   await legacyLedger.service._ensureInboundLedgerLoaded()
   assert(!legacyLedger.service._seenWraps.has(old.id), 'unsafe old ledger does not suppress recovery')
   console.log('PASS one-time replay of v1 ledger')
+
+  const control = setup(b)
+  const pending = await connectionLedger.begin(b.publicKey,a.publicKey) // created by the shared BLE/QR entry point
+  let approvals=0
+  control.service.onConnectResponse=async(peer,accepted,payload)=>{
+    approvals++
+    await connectionLedger.finish(b.publicKey,peer,payload.requestId,accepted)
+  }
+  control.service._openDmSub(async()=>assert.fail('connection response became a chat message'))
+  const deliverControl=control.subscriptions.at(-1).handlers.onevent
+  const response={type:'immunechat_connect_accept',requestId:pending.requestId,createdAt:Date.now(),expiresAt:Date.now()+60000}
+  await deliverControl(wrap(c,b,JSON.stringify(response)))
+  await deliverControl(wrap(a,b,JSON.stringify({...response,requestId:'wrong'})))
+  assert.equal(approvals,0)
+  await deliverControl(wrap(a,b,JSON.stringify(response)))
+  assert.equal(approvals,1,'Nostr response can complete a shared pending BLE request')
+  await deliverControl(wrap(a,b,JSON.stringify(response)))
+  assert.equal(approvals,1,'new gift-wrap of old approval cannot replay the UI')
+  lists.set(a.publicKey,[finalizeEvent({kind:10050,tags:[['relay','wss://a-inbox.example']],content:'',created_at:100},bytes(a))])
+  const sent1=await control.service.sendConnectionRequest(a.publicKey)
+  const sent2=await control.service.sendConnectionRequest(a.publicKey)
+  assert.equal(sent1,sent2,'Nostr resend reuses durable request id')
+  console.log('PASS Nostr connection controls: shared pending state, peer/ID checks, duplicate responses, stable retry ID')
+
 } finally {
   for (const service of services) { service.destroy(); clearTimeout(service._seenWrapSaveTimer) }
 }

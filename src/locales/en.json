@@ -394,7 +394,20 @@
     "this_message_was_retracted": "(This message was retracted)",
     "receive_this_file": "Receive this file?",
     "decline_589a7d": "Decline",
-    "receive": "Receive"
+    "receive": "Receive",
+    "save_contact_only": "Save to my contacts",
+    "contact_saved_one_way": "Saved to your contacts. The other person's contacts have not changed.",
+    "connection_waiting_via": "Connection request sent via {p0}. Waiting for approval.",
+    "connection_send_failed": "Could not send the connection request. Rediscover the peer or check the communication mode, then retry.",
+    "connection_send_or_retry": "Send / retry connection request",
+    "connection_reply_sent": "Connection reply sent.",
+    "connection_reply_failed": "Could not send the reply. Your decision is saved. Check the connection and retry.",
+    "connection_retry_reply": "Retry saved reply",
+    "connection_status_saved": "Your local contact and their approval are separate.",
+    "connection_status_pending": "Request delivery is unconfirmed. You can retry.",
+    "connection_status_sent": "Waiting for approval. You can resend the same request.",
+    "connection_status_accepted": "Your connection request was accepted.",
+    "connection_status_rejected": "Your connection request was declined."
   },
   "about": {
     "purpose": "Created by PYU as part of personal efforts to support Moldova.",
@@ -404,4 +417,3 @@
     "license_pending": "Under consideration"
   }
 }
-

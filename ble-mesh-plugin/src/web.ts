@@ -2,6 +2,7 @@ import { WebPlugin } from '@capacitor/core'
 import type { BleMeshPlugin, InitializeOptions, SendOptions, BroadcastOptions, PermissionStatus, StartResult } from './definitions'
 
 export class BleMeshWeb extends WebPlugin implements BleMeshPlugin {
+  async sendConnectionControl(_options: any): Promise<void> { throw new Error('BLE unavailable') }
   async setAppLanguage(_options: { language: 'en' | 'ja' }): Promise<void> {}
   async getBackgroundDiagnostics(): Promise<Record<string, unknown>> { return { supported: false, events: [] } }
   async clearBackgroundDiagnostics(): Promise<void> {}
@@ -45,3 +46,4 @@ export class BleMeshWeb extends WebPlugin implements BleMeshPlugin {
     return { connected: false }
   }
 }
+

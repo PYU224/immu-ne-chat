@@ -23,6 +23,7 @@ import { encodeNostrContact, normalizeRelayHints, parseNostrContact } from './no
 import type { Account, PeerProfile } from '@/types'
 import { debugLogger } from './debugLogger'
 import { encryptNip44, decryptNip44, generateKeyPair } from './crypto'
+import { connectionLedger, type ConnectionIdentity } from './connectionLedger'
 import { Preferences } from '@capacitor/preferences'
 
 export const CONNECT_REQUEST_TYPE = 'immunechat_connect_request'
@@ -53,7 +54,6 @@ const CONNECT_CONTROL_TTL_MS = 24 * 60 * 60_000
 const SEEN_WRAP_LIMIT = 4096
 // v1 marked wraps before durable processing; replay the existing seven-day window once.
 const SEEN_WRAP_KEY_PREFIX = 'immunechat_nostr_seen_wraps_v2:'
-const PENDING_CONNECT_KEY_PREFIX = 'immunechat_pending_connect_v1:'
 
 function hexToBytes(hex: string): Uint8Array {
   const arr = new Uint8Array(hex.length / 2)
@@ -171,8 +171,6 @@ export class NostrService {
       this._lastProfilePublishKey = ''
       this._lastProfilePublishAt = 0
       this._resetInboundLedger()
-      this._pendingConnectLoadedFor = ''
-      this._pendingConnect.clear()
     }
     this.account = account
   }
@@ -488,11 +486,12 @@ export class NostrService {
     return wrap
   }
 
-  async sendConnectionRequest(recipientPublicKey: string): Promise<string> {
+  async sendConnectionRequest(recipientPublicKey: string, identity?: ConnectionIdentity): Promise<string> {
     if (!this.account) throw new Error('No account set')
-    await this._ensurePendingConnectLoaded()
-    const now = Date.now()
-    const requestId = `cr_${Buffer.from(generateSecretKey()).toString('hex').slice(0, 24)}`
+    const owner = this.account.publicKey
+    const request = identity ?? await connectionLedger.begin(owner, recipientPublicKey)
+    if (this.account?.publicKey !== owner) throw new Error('Account changed')
+    const { requestId, createdAt, expiresAt } = request
     const traceId = `request:${requestId}`
     const payload: ConnectRequestPayload = {
       type: CONNECT_REQUEST_TYPE,
@@ -500,11 +499,8 @@ export class NostrService {
       handle: this.account.handle,
       avatarUri: this.account.avatarUri,
       requestId,
-      createdAt: now,
-      expiresAt: now + CONNECT_CONTROL_TTL_MS,
+      createdAt, expiresAt,
     }
-    this._pendingConnect.set(recipientPublicKey, { requestId, expiresAt: payload.expiresAt! })
-    await this._savePendingConnect()
     debugLogger.trace('INFO', {
       traceId, operation: 'connection_request', stage: 'ROUTE_ATTEMPT',
       transport: 'nostr', peerPubkey: recipientPublicKey, requestId,
@@ -514,6 +510,7 @@ export class NostrService {
       traceId, operation: 'connection_request', stage: 'TRANSPORT_ACCEPTED',
       transport: 'nostr', peerPubkey: recipientPublicKey, requestId, outcome: 'success',
     })
+    await connectionLedger.markSent(owner, recipientPublicKey, requestId, 'nostr')
     return requestId
   }
 
@@ -634,40 +631,9 @@ export class NostrService {
     return true
   }
 
-  private _pendingConnect = new Map<string, { requestId: string; expiresAt: number }>()
-  private _pendingConnectLoadedFor = ''
-
-  private async _ensurePendingConnectLoaded() {
-    if (!this.account || this._pendingConnectLoadedFor === this.account.publicKey) return
-    const { value } = await Preferences.get({ key: PENDING_CONNECT_KEY_PREFIX + this.account.publicKey })
-    const now = Date.now()
-    this._pendingConnect.clear()
-    try {
-      const parsed = value ? JSON.parse(value) as Record<string, { requestId: string; expiresAt: number }> : {}
-      for (const [peer, item] of Object.entries(parsed)) {
-        if (item?.requestId && item.expiresAt > now) this._pendingConnect.set(peer, item)
-      }
-    } catch { /* corrupted state is safely replaced on next save */ }
-    this._pendingConnectLoadedFor = this.account.publicKey
-  }
-
-  private async _savePendingConnect() {
-    if (!this.account) return
-    await Preferences.set({
-      key: PENDING_CONNECT_KEY_PREFIX + this.account.publicKey,
-      value: JSON.stringify(Object.fromEntries(this._pendingConnect)),
-    })
-  }
-
   private async _acceptsConnectionResponse(fromPubkey: string, payload: ConnectResponsePayload): Promise<boolean> {
-    const createdAt = typeof payload.createdAt === 'number' ? payload.createdAt : Date.now()
-    const expiresAt = typeof payload.expiresAt === 'number' ? payload.expiresAt : createdAt + CONNECT_CONTROL_TTL_MS
-    if (expiresAt < Date.now()) return false
-    if (!payload.requestId) return true // legacy peer; App.vue still gates on a real state transition
-    await this._ensurePendingConnectLoaded()
-    const pending = this._pendingConnect.get(fromPubkey)
-    if (!pending || pending.requestId !== payload.requestId) return false
-    return true
+    if (!this.account || (payload.expiresAt ?? Infinity) < Date.now()) return false
+    return connectionLedger.matches(this.account.publicKey, fromPubkey, payload.requestId)
   }
 
   private _openDmSub(onMessage: (event: Event, plaintext: string) => void | Promise<void>) {
@@ -760,8 +726,6 @@ export class NostrService {
               })
               await this.onConnectResponse?.(rumor.pubkey, parsed.type === CONNECT_ACCEPT_TYPE, response)
               if (active()) {
-                this._pendingConnect.delete(rumor.pubkey)
-                await this._savePendingConnect()
                 this._markWrapSeen(wrap.id)
               }
               return
