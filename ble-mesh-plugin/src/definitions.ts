@@ -96,6 +96,7 @@ export interface PendingMessageEntry extends MessageReceivedEvent {
 }
 
 export interface BleMeshPlugin {
+  sendConnectionControl(options: { message: MeshMessage; replyAddress?: string }): Promise<void>
   setAppLanguage(options: { language: 'en' | 'ja' }): Promise<void>
   getBackgroundDiagnostics(): Promise<Record<string, unknown>>
   clearBackgroundDiagnostics(): Promise<void>
@@ -181,3 +182,4 @@ export interface WifiDirectMessageEvent {
   message: MeshMessage
   fromPubkey: string
 }
+

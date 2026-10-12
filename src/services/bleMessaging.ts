@@ -17,6 +17,7 @@
  */
 
 import { canSendTextOverBle, isAttachmentContent, BLE_MAX_SEALED_TEXT_BYTES } from './localPayloadPolicy'
+import type { ConnectionIdentity } from './connectionLedger'
 import { bleService } from './bleService'
 import { debugLogger } from './debugLogger'
 import { sealForPeer, openFromPeer, isSealed } from './transportCrypto'
@@ -63,6 +64,8 @@ export interface IncomingBleRequest {
   avatarUri?: string
   transport: 'ble'
   requestId?: string
+  createdAt?: number
+  expiresAt?: number
 }
 
 export interface IncomingBleMessage {
@@ -78,7 +81,7 @@ export interface IncomingBleMessage {
 
 export class BleMessagingService {
   onConnectRequest?: (req: IncomingBleRequest) => void | Promise<void>
-  onConnectResponse?: (fromPubkey: string, accepted: boolean) => void | Promise<void>
+  onConnectResponse?: (fromPubkey: string, accepted: boolean, payload?: { requestId?: string }) => void | Promise<void>
   /** 復号済みチャットメッセージ */
   onMessage?: (msg: IncomingBleMessage) => void | Promise<void>
   /** 暗号化ACK受信: 元メッセージmid */
@@ -181,7 +184,7 @@ export class BleMessagingService {
 
       case 'cr': {
         // plain = JSON {dn, h, av?}
-        let meta = { dn: '', h: '', av: undefined as string | undefined }
+        let meta: { dn: string; h: string; av?: string; requestId?: string; createdAt?: number; expiresAt?: number } = { dn: '', h: '' }
         try { meta = { ...meta, ...JSON.parse(plain) } } catch { /* メタなしでも受理 */ }
         if (!this.onConnectRequest) throw new Error('connect request handler unavailable')
         await this.onConnectRequest({
@@ -191,22 +194,23 @@ export class BleMessagingService {
           handle: meta.h,
           avatarUri: meta.av,
           transport: 'ble',
-          requestId: payload.mid,
+          requestId: meta.requestId ?? payload.mid,
+          createdAt: meta.createdAt,
+          expiresAt: meta.expiresAt,
         })
         break
       }
 
       case 'ca':
-        debugLogger.success('BLE', `connect_accept from ${msg.srcPubkey.slice(0, 12)}`)
+      case 'cd': {
+        let response: { requestId?: string }
+        try { response = JSON.parse(plain) } catch { break }
+        // Correlation is inside authenticated ciphertext, never just the outer mid.
+        if (!response?.requestId) { debugLogger.warn('BLE', 'Uncorrelated connection response discarded'); break }
         if (!this.onConnectResponse) throw new Error('connect response handler unavailable')
-        await this.onConnectResponse(msg.srcPubkey, true)
+        await this.onConnectResponse(msg.srcPubkey, payload.t === 'ca', response)
         break
-
-      case 'cd':
-        debugLogger.info('BLE', `connect_decline from ${msg.srcPubkey.slice(0, 12)}`)
-        if (!this.onConnectResponse) throw new Error('connect response handler unavailable')
-        await this.onConnectResponse(msg.srcPubkey, false)
-        break
+      }
 
       case 'sync':
         if (!this.onSyncMessage) throw new Error('sync handler unavailable')
@@ -230,19 +234,19 @@ export class BleMessagingService {
 
   /** 接続リクエスト(表示名等は暗号化ペイロード内) */
   async sendConnectRequest(deviceAddress: string, dstPubkey: string,
-                           dn: string, h: string, av?: string): Promise<boolean> {
+                           dn: string, h: string, av?: string, request?: ConnectionIdentity): Promise<boolean> {
     return this._sealAndSend(deviceAddress, dstPubkey, 'cr',
-      JSON.stringify({ dn, h, ...(av ? { av } : {}) }), undefined, false)
+      JSON.stringify({ dn, h, ...(av ? { av } : {}), ...request }), request?.requestId, false)
   }
 
   /** 接続承認(全既知アドレスへ) */
   async sendConnectAccept(deviceAddress: string, dstPubkey: string, requestId?: string): Promise<boolean> {
-    return this._sealAndSend(deviceAddress, dstPubkey, 'ca', '{}', requestId, true)
+    return this._sealAndSend(deviceAddress, dstPubkey, 'ca', JSON.stringify({ requestId }), requestId, true)
   }
 
   /** 接続拒否 */
   async sendConnectDecline(deviceAddress: string, dstPubkey: string, requestId?: string): Promise<boolean> {
-    return this._sealAndSend(deviceAddress, dstPubkey, 'cd', '{}', requestId, true)
+    return this._sealAndSend(deviceAddress, dstPubkey, 'cd', JSON.stringify({ requestId }), requestId, true)
   }
 
   /** 同一アカウント端末への同期ペイロード送信 */
@@ -274,6 +278,13 @@ export class BleMessagingService {
       return false
     }
     const payload: BlePayload = { v: BLE_PROTOCOL_VERSION, t, c: sealed, mid: wireMid }
+    if (t === 'cr' || t === 'ca' || t === 'cd') {
+      try {
+        await bleService.sendConnectionControl(dstPubkey, this.myPubkey, JSON.stringify(payload), fallbackAddress || undefined)
+        debugLogger.info('BLE', 'connection_control_queued', `type=${t} requestId=${wireMid} peer=${dstPubkey.slice(0,16)}`)
+        return true
+      } catch (e) { debugLogger.warn('BLE', 'connection_control_failed', String(e)); return false }
+    }
     return toAllDevices
       ? this._sendToAllDevices(fallbackAddress, dstPubkey, payload)
       : this._send(fallbackAddress, dstPubkey, payload)
@@ -336,3 +347,4 @@ export class BleMessagingService {
 }
 
 export const bleMessaging = new BleMessagingService()
+

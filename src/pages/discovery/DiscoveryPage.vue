@@ -168,21 +168,14 @@
         </div>
 
         <div class="modal-actions">
-          <!-- フォロー済みならリクエストボタン非表示、メッセージボタンを優先表示 -->
-          <template v-if="isFollowed(selectedPeer)">
-            <ion-button expand="block" @click="openChat" :disabled="!hasNostrKey(selectedPeer)">
-              <ion-icon :icon="chatbubbleOutline" slot="start" /> {{ t('ui.send_message') }} </ion-button>
-          </template>
-          <template v-else>
-            <ion-button expand="block" @click="sendRequest"
-              :disabled="requestSending || !hasNostrKey(selectedPeer)">
-              <ion-spinner v-if="requestSending" slot="start" name="crescent" />
-              <ion-icon v-else :icon="personAddOutline" slot="start" />
-              {{ hasNostrKey(selectedPeer) ? t('ui.send_connection_request') : t('ui.retrieving_public_key') }}
-            </ion-button>
-            <ion-button expand="block" fill="outline" @click="openChat" :disabled="!hasNostrKey(selectedPeer)">
-              <ion-icon :icon="chatbubbleOutline" slot="start" /> {{ t('ui.send_message') }} </ion-button>
-          </template>
+          <p v-if="connectionStatus">{{ connectionStatus }}</p>
+          <ion-button expand="block" @click="sendRequest" :disabled="requestSending || !hasNostrKey(selectedPeer)">
+            <ion-spinner v-if="requestSending" slot="start" name="crescent" />
+            {{ t('ui.connection_send_or_retry') }}
+          </ion-button>
+          <ion-button expand="block" fill="outline" @click="openChat" :disabled="!hasNostrKey(selectedPeer)">
+            <ion-icon :icon="chatbubbleOutline" slot="start" />{{ t('ui.send_message') }}
+          </ion-button>
           <ion-button expand="block" fill="outline" color="danger" @click="blockPeer"> {{ t('ui.block') }} </ion-button>
         </div>
       </ion-content>
@@ -191,6 +184,8 @@
 </template>
 
 <script setup lang="ts">
+import { requestConnection } from '@/services/connectionService'
+import { connectionLedger } from '@/services/connectionLedger'
 import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonList, IonItem,
   IonLabel, IonAvatar, IonChip, IonIcon, IonButton, IonButtons,
@@ -348,10 +343,16 @@ async function resolveBleNostrKey(peer: NearbyPeer) {
 }
 
 // ── ピアタップ ──
+const connectionStatus = ref('')
 async function onPeerTap(peer: NearbyPeer) {
+  connectionStatus.value = ''
   selectedPeer.value = peer
   showRequestModal.value = true
   const key = peerKey(peer)
+  if (accountStore.account) {
+    const state = await connectionLedger.status(accountStore.account.publicKey, key)
+    connectionStatus.value = t(`ui.connection_status_${state}`)
+  }
   if (transportPolicy.isAllowed('nostr') && isValidNostrKey(key) && !peer.profile) {
     nostrService.fetchProfile(key).then(profile => {
       if (profile) {
@@ -386,31 +387,10 @@ async function sendRequest() {
   let sent = false
 
   try {
-    // ① BLEで直接見えている場合はBLE経由で送信
-    const bleAddress = transportPolicy.isAllowed('ble')
-      ? bleService.getDeviceAddressByPubkey(targetPubkey) : undefined
-    if (bleAddress) {
-      debugLogger.info('APP', `sendConnectRequest via BLE → ${peer.handle ?? targetPubkey.slice(0,16)}`)
-      // v3: 表示名等は暗号化ペイロード内で送る(平文メタデータ漏洩対策)
-      sent = await bleMessaging.sendConnectRequest(
-        bleAddress, targetPubkey,
-        accountStore.account?.displayName ?? '',
-        accountStore.account?.handle ?? '',
-        accountStore.account?.avatarUri || undefined,
-      )
-      if (sent) debugLogger.success('APP', 'BLE connect request sent')
-      else debugLogger.warn('APP', 'BLE connect request failed, trying Nostr...')
-    }
-
-    // ② BLEが使えない or 失敗 → Nostr経由
-    if (!sent && transportPolicy.isAllowed('nostr')) {
-      debugLogger.info('APP', `sendConnectRequest via Nostr → ${targetPubkey.slice(0,16)}`)
-      await nostrService.sendConnectionRequest(targetPubkey)
-      sent = true
-      debugLogger.success('APP', 'Nostr connect request sent')
-    }
-
-    if (!sent) throw new Error(t('ui.no_transport_is_available_in_the_current', { p0: transportPolicy.snapshot().mode }))
+    const self = accountStore.account
+    if (!self || conversationsStore.blockList.has(targetPubkey)) throw new Error('Unavailable contact')
+    const route = await requestConnection(self, targetPubkey)
+    sent = true
 
     if (sent) {
       // 送信元プロフィールをコンタクトに仮登録
@@ -423,16 +403,16 @@ async function sendRequest() {
       if (profile) await conversationsStore.saveContact(profile)
 
       showRequestModal.value = false
-      const label = peer.transport === 'ble' ? 'BLE' : 'Nostr'
+      const label = route === 'ble' ? 'BLE' : 'Nostr'
       ;(await toastController.create({
-        message: t('ui.connection_request_sent', { p0: label }),
+        message: t('ui.connection_waiting_via', { p0: label }),
         duration: 2000, color: 'success', position: 'top',
       })).present()
     }
   } catch (e: any) {
     debugLogger.error('APP', 'sendRequest failed', e?.message)
     ;(await toastController.create({
-      message: t('ui.could_not_send_the_request'),
+      message: t('ui.connection_send_failed'),
       duration: 3000, color: 'danger', position: 'top',
     })).present()
   } finally {
@@ -759,3 +739,4 @@ onUnmounted(() => {
 }
 .modal-actions { display: flex; flex-direction: column; gap: 8px; padding-bottom: 16px; }
 </style>
+

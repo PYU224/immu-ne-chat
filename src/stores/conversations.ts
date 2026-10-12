@@ -14,6 +14,7 @@ import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import { marked } from 'marked'
 import type { Attachment, Conversation, Message, PeerProfile, ExportFormat } from '@/types'
 import { nostrService } from '@/services/nostrService'
+import { connectionLedger } from '@/services/connectionLedger'
 import { mergePeerProfile } from '@/services/peerProfile'
 import { bleService } from '@/services/bleService'
 import { isAttachmentContent } from '@/services/localPayloadPolicy'
@@ -785,6 +786,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function unfollow(publicKey: string): Promise<boolean> {
+    if (nostrService.account) await connectionLedger.cancelPeer(nostrService.account.publicKey, publicKey)
     if ((followTimestamps.value.get(publicKey) ?? 0) <= 0) return false
     followTimestamps.value.set(publicKey, -Date.now())  // 負値=解除済み
     debugLogger.info('APP', `unfollow() removed: ${publicKey.slice(0,16)}`, `total=${followList.value.size}`)
@@ -795,6 +797,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function block(publicKey: string) {
+    if (nostrService.account) await connectionLedger.cancelPeer(nostrService.account.publicKey, publicKey)
     blockTimestamps.value.set(publicKey, Date.now())
     // ── ブロック時はフォローも強制解除 ────────────────────────────
     // 旧実装は `followList.value.delete(publicKey)` としていたが、

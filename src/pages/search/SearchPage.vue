@@ -113,6 +113,7 @@
 </template>
 
 <script setup lang="ts">
+import { requestConnection } from '@/services/connectionService'
 import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
 import {
@@ -221,16 +222,18 @@ async function sendRequest(profile: PeerProfile) {
   showProfile.value = false
 
   try {
-    await nostrService.sendConnectionRequest(profile.publicKey)
+    const self = nostrService.account
+    if (!self || conversationsStore.blockList.has(profile.publicKey)) throw new Error('Unavailable contact')
+    const route = await requestConnection(self, profile.publicKey)
     await conversationsStore.saveContact(profile)
     const toast = await toastController.create({
-      message: t('ui.connection_request_sent_to', { p0: profile.displayName }),
+      message: t('ui.connection_waiting_via', { p0: route === 'ble' ? 'BLE' : 'Nostr' }),
       duration: 2500, color: 'success', position: 'top',
     })
     await toast.present()
   } catch {
     const toast = await toastController.create({
-      message: t('ui.could_not_send_check_your_network_connection'),
+      message: t('ui.connection_send_failed'),
       duration: 3000, color: 'danger', position: 'top',
     })
     await toast.present()

@@ -394,7 +394,20 @@
     "this_message_was_retracted": "(このメッセージは取り消されました)",
     "receive_this_file": "ファイルを受信しますか？",
     "decline_589a7d": "拒否",
-    "receive": "受信"
+    "receive": "受信",
+    "save_contact_only": "自分の連絡先に保存",
+    "contact_saved_one_way": "自分の連絡先に保存しました。相手側の登録は変更していません。",
+    "connection_waiting_via": "{p0}で接続申請を送りました。相手の承認を待っています。",
+    "connection_send_failed": "接続申請を送信できませんでした。相手を再発見するか通信モードを確認し、申請を再試行してください。",
+    "connection_send_or_retry": "接続申請を送る／再試行",
+    "connection_reply_sent": "接続申請への返信を送信しました。",
+    "connection_reply_failed": "返信を送信できませんでした。選んだ内容は保存しています。通信を確認して再試行してください。",
+    "connection_retry_reply": "保存した返信を再送",
+    "connection_status_saved": "自分側の登録と、相手の承認は別です。",
+    "connection_status_pending": "接続申請は送信未確認です。再試行できます。",
+    "connection_status_sent": "相手の承認待ちです。必要なら同じ申請を再送できます。",
+    "connection_status_accepted": "この端末からの接続申請は承認されました。",
+    "connection_status_rejected": "接続申請は拒否されました。"
   },
   "about": {
     "purpose": "PYUが、個人としてのモルドバ支援の一環として制作しています。",
@@ -404,4 +417,3 @@
     "license_pending": "検討中"
   }
 }
-
