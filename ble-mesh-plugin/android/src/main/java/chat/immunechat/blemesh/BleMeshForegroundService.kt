@@ -56,6 +56,7 @@ class BleMeshForegroundService : Service() {
             )
             false
         }
+        if (BleMeshService.isActive) BleWakeRecovery.reset(this, "engine_active")
         BackgroundDiagnostics.record(
             this, "foreground_started",
             detail = "bleEngineActive=${BleMeshService.isActive} restored=$restored"
@@ -127,3 +128,4 @@ class BleMeshForegroundService : Service() {
         }
     }
 }
+

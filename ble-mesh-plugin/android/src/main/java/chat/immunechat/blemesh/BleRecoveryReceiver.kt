@@ -50,6 +50,7 @@ class BleRecoveryReceiver : BroadcastReceiver() {
         }
 
         fun cancel(context: Context, reason: String) {
+            BleWakeRecovery.reset(context, reason)
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val scheduled = prefs.getLong(PENDING, 0)
             if (scheduled != 0L) BackgroundDiagnostics.record(context, "recovery_pending_cleared", "ble",
@@ -71,16 +72,11 @@ class BleRecoveryReceiver : BroadcastReceiver() {
         if (!BleRecoveryPolicy.keepChecking(enabled, background)) return
         if (!BleMeshService.isActive) {
             BleWakeReceiver.registerBackgroundScan(context)
-            try {
-                BleMeshForegroundService.start(context)
-                BackgroundDiagnostics.record(context, "recovery_foreground_requested", "ble")
-            } catch (e: Exception) {
-                BackgroundDiagnostics.record(context, "recovery_foreground_failed", "ble", detail = e.javaClass.simpleName)
-                BleWakeReceiver().showWakeNotification(context, recovery = true)
-            }
+            BleWakeRecovery.requestStart(context, "recovery")
         }
         // Also retain a check if the first alarm fired while the old process was still alive.
         // Fifteen-minute inexact checks avoid fast restart loops and continuous wake locks.
         arm(context, BleRecoveryPolicy.BACKGROUND_CHECK_MS)
     }
 }
+

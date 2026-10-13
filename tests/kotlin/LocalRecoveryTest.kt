@@ -20,6 +20,16 @@ fun main() {
     check(recovered)
     runAwareOperation({ failures += it }) { throw IllegalStateException("session closed") }
     check(failures.size == 2)
+    // A late discovery callback closes a child whose Android attach is already gone.
+    // Cleanup must still reject the old operation and continue releasing other resources.
+    val teardown = mutableListOf<String>()
+    runAwareOperation({ teardown += "invalid-session" }) {
+        throw SecurityException("Attempting to use invalid uid+clientId mapping")
+    }
+    teardown += "stale-call-rejected"
+    runAwareOperation({ error("second resource should close") }) { teardown += "other-session-closed" }
+    teardown += "parent-invalidated"
+    check(teardown == listOf("invalid-session", "stale-call-rejected", "other-session-closed", "parent-invalidated"))
     check(!shouldRefreshBleScan(20_000, 0, 0, true))
     check(shouldRefreshBleScan(30_000, 0, 0, true))
     check(!shouldRefreshBleScan(90_000, 0, 85_000, true))
@@ -28,3 +38,4 @@ fun main() {
     check(shouldRefreshBleScan(90_000, 85_000, 0, false))
     println("PASS local recovery: asynchronous permission/session failure, recovery, fresh/stale/stopped BLE scan")
 }
+

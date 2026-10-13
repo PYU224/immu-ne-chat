@@ -60,11 +60,29 @@ class WifiAwareEngine(val context: Context) {
     private var publishEpoch = 0
     private var closed = false
     private val sessionOwner = AwareSessionOwner<WifiAwareSession> { session ->
-        try { session.close() } catch (_: Exception) {}
+        closeAwareSession("attach") { session.close() }
     }
     private fun lifecycleDiagnostic(stage: String, detail: String = "") {
         BackgroundDiagnostics.record(context, stage, "aware", detail =
             "engine=${System.identityHashCode(this)} generation=${sessionOwner.generation} closed=$closed $detail")
+    }
+
+
+    /** Android may have already invalidated the uid/client mapping before this callback. */
+    private fun closeAwareSession(kind: String, close: () -> Unit) {
+        runAwareOperation({ error ->
+            lifecycleDiagnostic("aware_session_close_rejected", "kind=$kind error=${error.javaClass.simpleName}")
+            Log.w(TAG, "Aware $kind already invalid while closing: ${error.javaClass.simpleName}")
+        }, close)
+    }
+
+    private fun releaseDiscoverySessions() {
+        // Detach ownership first: a failed Binder close must not retain stale sessions or
+        // prevent the other discovery session / parent attach from being released.
+        val pub = publishSession; val sub = subscribeSession
+        publishSession = null; subscribeSession = null
+        pub?.let { closeAwareSession("publish") { it.close() } }
+        sub?.let { closeAwareSession("subscribe") { it.close() } }
     }
 
 
@@ -949,12 +967,7 @@ class WifiAwareEngine(val context: Context) {
         publishStarting.set(false)
         subscribeStarting.set(false)
 
-        val oldPublish = publishSession
-        val oldSubscribe = subscribeSession
-        publishSession = null
-        subscribeSession = null
-        oldPublish?.close()
-        oldSubscribe?.close()
+        releaseDiscoverySessions()
         sessionOwner.invalidate()
 
         peerHandles.clear()
@@ -1133,7 +1146,7 @@ class WifiAwareEngine(val context: Context) {
                     override fun onPublishStarted(pub: PublishDiscoverySession) {
                         if (closed || epoch != publishEpoch) {
                             lifecycleDiagnostic("aware_publish_stale_closed", "epoch=$epoch")
-                            pub.close()
+                            closeAwareSession("stale_publish") { pub.close() }
                             call.reject("WiFi Aware publish superseded")
                             return
                         }
@@ -1217,7 +1230,7 @@ class WifiAwareEngine(val context: Context) {
                     override fun onSubscribeStarted(sub: SubscribeDiscoverySession) {
                         if (closed || epoch != subscribeEpoch) {
                             lifecycleDiagnostic("aware_subscribe_stale_closed", "epoch=$epoch")
-                            sub.close(); call.reject("WiFi Aware subscribe superseded"); return
+                            closeAwareSession("stale_subscribe") { sub.close() }; call.reject("WiFi Aware subscribe superseded"); return
                         }
                         ownedSession = sub
                         subscribeSession = sub
@@ -3143,10 +3156,7 @@ class WifiAwareEngine(val context: Context) {
         releaseAllTransfers()
         publishStarting.set(false)
         subscribeStarting.set(false)
-        publishSession?.close()
-        subscribeSession?.close()
-        publishSession = null
-        subscribeSession = null
+        releaseDiscoverySessions()
         sessionOwner.invalidate()
         peerHandles.clear()
         pendingMsgTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
@@ -3169,10 +3179,7 @@ class WifiAwareEngine(val context: Context) {
         pendingMsgTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
         pendingMsgTimeouts.clear()
         pendingMsgTokens.clear()
-        publishSession?.close()
-        subscribeSession?.close()
-        publishSession = null
-        subscribeSession = null
+        releaseDiscoverySessions()
         peerHandles.clear()
         sessionOwner.invalidate(permanent = true)
         if (awareStateReceiverRegistered) {

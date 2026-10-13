@@ -133,3 +133,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.app.AwareSessionOwnerTestKt
   "$repo_root/android/app/src/main/java/chat/immunechat/app/LocalSendQueue.kt" \
   "$script_dir/LocalSendQueueTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.LocalSendQueueTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleWakePolicy.kt" \
+  "$script_dir/BleWakePolicyTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleWakePolicyTestKt
