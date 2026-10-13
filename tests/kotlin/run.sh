@@ -128,3 +128,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.app.NanMetadataRecoveryTestKt
   "$script_dir/AwareSessionOwnerTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.AwareSessionOwnerTestKt
 
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/android/app/src/main/java/chat/immunechat/app/LocalSendQueue.kt" \
+  "$script_dir/LocalSendQueueTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.app.LocalSendQueueTestKt

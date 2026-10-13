@@ -20,12 +20,17 @@ class LocalRuntime private constructor(private val context: Context) {
         @Synchronized fun get(context: Context): LocalRuntime = instance ?: LocalRuntime(context.applicationContext).also { instance=it }
     }
     private val handler=Handler(Looper.getMainLooper())
+    private val bleSendQueue = LocalSendQueue { SystemClock.elapsedRealtime() }
+    private val textRoutes = NanTextRoutePolicy { SystemClock.elapsedRealtime() }
+    @Volatile private var radioGeneration = 0L
+    private val sendWakeLock = (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:ble-send").apply { setReferenceCounted(false) }
     private val store=LocalStore(context)
     @Volatile private var config=store.config()
     private var owner: WeakReference<Any>?=null
     private var sink: ((String,JSObject)->Unit)?=null
     private var foreground=false
-    private var engine: WifiAwareEngine?=null
+    @Volatile private var engine: WifiAwareEngine?=null
     private var lastUse=0L
     private val wakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:local-transfer").apply { setReferenceCounted(false) }
     private data class Offer(val peer:String,val data:JSONObject,val expires:Long,var approved:Boolean=false,var nextReady:Long=0)
@@ -86,6 +91,8 @@ class LocalRuntime private constructor(private val context: Context) {
             val next=call.data
             require(next.optString("pubkey").matches(Regex("[0-9a-f]{64}")) || (next.optString("pubkey").isEmpty() && next.optJSONObject("enabled")?.optBoolean("ble")!=true && next.optJSONObject("enabled")?.optBoolean("aware")!=true))
             if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();failureReplies.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
+            if (self != next.optString("pubkey") || allowed("ble") != (next.optJSONObject("enabled")?.optBoolean("ble") == true)) radioGeneration++
+            if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) textRoutes.clear()
             store.configure(next);config=JSONObject(next.toString())
             if(!allowed("aware")){stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("NAN disabled") };sending.clear()}
             if(!allowed("ble")) BleMeshService.getOrCreate(context).stop()
@@ -99,7 +106,10 @@ class LocalRuntime private constructor(private val context: Context) {
         e.handshakePowerState={ "foreground=$foreground transferWakeLock=${wakeLock.isHeld}" }
         e.handshakeBleAvailable={ allowed("ble") }
         e.sendHandshakeControl={peer,gid,kind ->
-            try { sendBle(peer,controlCipher(peer,JSONObject().put("t",kind).put("gid",gid))) } catch(_:Exception){false}
+            try { queueBle(peer,controlCipher(peer,JSONObject().put("t",kind).put("gid",gid)),
+                "$kind:$gid", current = { engine === e && e.fileTransferPeer(gid) == peer }) { ok ->
+                    diag("handshake_ble_completed",gid,"kind=$kind sent=$ok")
+                } } catch(_:Exception){false}
         }
         e.persistAttachment={ data -> store.put("file:${data.optString("peerId")}:${data.optString("gid")}",JSONObject().put("name","fileReceived").put("data",data));Unit }
         e.eventSink={name,data->handler.post { onAwareEvent(name,data) }} }
@@ -155,22 +165,55 @@ class LocalRuntime private constructor(private val context: Context) {
         body.put("issued",System.currentTimeMillis()).put("nonce",UUID.randomUUID().toString())
         return LocalCipher.seal(peerKey(peer)?:error("peer key missing"),self,peer,body.toString())
     }
-    private fun sendBle(peer:String,sealed:String):Boolean {
-        if(!allowed("ble"))return false
-        val message=MeshMessage(ttl=3,type=MeshMessageType.MESSAGE,srcPubkey=self,dstPubkey=peer,
+    /** Blocking GATT writes are forbidden on the runtime/UI owner thread. */
+    private fun sendBle(peer:String,sealed:String,account:String=self):Boolean {
+        check(Looper.myLooper() != Looper.getMainLooper()) { "BLE write on main thread" }
+        if(self!=account || !allowed("ble") || peerKey(peer)==null)return false
+        val message=MeshMessage(ttl=3,type=MeshMessageType.MESSAGE,srcPubkey=account,dstPubkey=peer,
             payload=JSONObject().put("v",4).put("c",sealed).toString())
         return BleMeshService.getOrCreate(context).sendToPubkey(peer,message)
     }
+    private fun queueBle(peer:String,sealed:String,id:String,current:()->Boolean={true},done:(Boolean)->Unit):Boolean {
+        if(!allowed("ble") || peerKey(peer)==null)return false
+        val account=self; val generation=radioGeneration
+        val enqueuedAt=SystemClock.elapsedRealtime()
+        // Handshake guards only read the volatile engine and its concurrent transfer registry.
+        if(!current())return false
+        return bleSendQueue.submit("$generation:$peer:$id",
+            { self==account && radioGeneration==generation && allowed("ble") && peerKey(peer)!=null && current() },
+            {
+                diag("ble_send_started",id,"queueMs=${SystemClock.elapsedRealtime()-enqueuedAt} thread=${Thread.currentThread().name}")
+                sendWakeLock.acquire(30_000)
+                try { sendBle(peer,sealed,account) } finally { if(sendWakeLock.isHeld)sendWakeLock.release() }
+            }, { ok -> handler.post {
+                val valid=self==account && radioGeneration==generation && allowed("ble") && peerKey(peer)!=null
+                diag("ble_send_completed",id,"sent=$ok current=$valid")
+                done(ok && valid)
+            } })
+    }
+    private fun sendAwareControl(peer:String,sealed:String):Boolean {
+        if(!allowed("aware") || engine?.hasPeer(peer)!=true || peerKey(peer)==null)return false
+        return try {
+        val gid=UUID.randomUUID().toString()
+        aware().sendFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("messageId",gid)
+            .put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4")
+            .put("mimeType","application/octet-stream").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))))
+        true
+        } catch (_: Exception) { false }
+    }
+    /** true means queued, never peer delivery. NAN fallback runs on main after radio IO. */
     private fun sendControl(peer:String,body:JSONObject):Boolean = try {
         val sealed=controlCipher(peer,body)
-        if(sendBle(peer,sealed)) true
-        else if(allowed("aware") && engine?.hasPeer(peer)==true) {
-            val gid=UUID.randomUUID().toString()
-            aware().sendFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("messageId",gid)
-                .put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4")
-                .put("mimeType","application/octet-stream").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))))
-            true
-        }else false
+        val account=self; val generation=radioGeneration
+        val expires=SystemClock.elapsedRealtime()+15_000
+        val id="${body.optString("t")}:${body.optString("gid",body.optString("mid"))}"
+        if(!allowed("ble"))sendAwareControl(peer,sealed)
+        else queueBle(peer,sealed,id) { ok ->
+            if(!ok && self==account && radioGeneration==generation && peerKey(peer)!=null && SystemClock.elapsedRealtime()<expires) {
+                val scheduled=try { sendAwareControl(peer,sealed) }catch(_:Exception){false}
+                diag("control_fallback",id,"awareQueued=$scheduled")
+            }
+        }
     }catch(_:Exception){false}
     /** Called before the legacy JS path. v4 never falls through to an unauthenticated notification. */
     fun receiveBle(msg:MeshMessage,address:String):Boolean {
@@ -206,7 +249,7 @@ class LocalRuntime private constructor(private val context: Context) {
                         val msg = MeshMessage(ttl=3,type=MeshMessageType.MESSAGE,srcPubkey=account,dstPubkey=peer,
                             payload=JSONObject().put("v",4).put("c",sealed).toString())
                         if (address != null && service.sendReplyToAddress(address,msg)) { via="ble_reply"; true }
-                        else if (sendBle(peer,sealed)) { via="ble_write"; true } else false
+                        else if (sendBle(peer,sealed,account)) { via="ble_write"; true } else false
                     }
                 } catch (_: Exception) { false }
                 finally { if (receiptWakeLock.isHeld) receiptWakeLock.release() }
@@ -214,7 +257,7 @@ class LocalRuntime private constructor(private val context: Context) {
                     if (self != account) { pendingReceipts.remove(id); return@post }
                     diag("text_receipt_attempt",mid,"attempt=$number route=$via sent=$ok")
                     if (ok) pendingReceipts.remove(id)
-                    else if (allowed("aware") && engine?.hasPeer(peer)==true && sendControl(peer,body)) {
+                    else if (allowed("aware") && engine?.hasPeer(peer)==true && sendAwareControl(peer,sealed)) {
                         diag("text_receipt_aware_scheduled",mid);pendingReceipts.remove(id)
                     } else if (number < 4) {
                         val delay = longArrayOf(2_000,5_000,10_000,30_000)[number]
@@ -372,16 +415,25 @@ class LocalRuntime private constructor(private val context: Context) {
             fun clear() { expiry?.let{handler.removeCallbacks(it)};negotiations.remove(mid);readyGate.remove(requestId) }
             fun fallback() {
                 if(!budget.finish())return
+                val attemptedAware = negotiations.containsKey(mid)
                 clear()
                 transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
                 if(account!=self){call.reject("account changed");return}
-                if(transferEngine!=null)sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
+                if(attemptedAware)textRoutes.failed(peer)
                 diag("text_ble_fallback",mid,"budgetExpired=${budget.expired()}")
-                if(allowed("ble")&&sealed.toByteArray().size<=4096&&sendBle(peer,sealed))call.resolve(JSObject().put("route","ble"))
-                else call.reject("local message pending")
+                // Queue the text before cancellation so cleanup cannot hold delivery hostage.
+                val queued=allowed("ble") && sealed.toByteArray().size<=4096 && queueBle(peer,sealed,"text:$mid") { sent ->
+                    if(sent)call.resolve(JSObject().put("route","ble")) else call.reject("local message pending")
+                }
+                if(!queued)call.reject("local message pending")
+                if(transferEngine!=null)sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
             }
             abort = { if(budget.finish()){clear();transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false))) } }
             if(!allowed("aware")){fallback();return@post}
+            if(budget.bleEligible && textRoutes.preferBle(peer)) {
+                diag("text_route_cooldown",mid,"route=ble reason=recent_nan_failure")
+                fallback();return@post
+            }
             if(sealed.toByteArray().size<=4096 && engine?.hasPeer(peer)!=true && allowed("ble")) {
                 if(foreground){startAware();sendControl(peer,JSONObject().put("t","wake"))}
                 fallback();return@post
@@ -408,7 +460,7 @@ class LocalRuntime private constructor(private val context: Context) {
                             handler.post {
                                 if(budget.finish()){
                                     clear()
-                                    if(account==self)call.resolve(JSObject().put("route","aware"))
+                                    if(account==self){textRoutes.succeeded(peer);call.resolve(JSObject().put("route","aware"))}
                                     else call.reject("account changed")
                                 }
                             }
@@ -524,7 +576,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 }
                 "fileSent","fileError" -> {
                     if(name=="fileSent" && data.optInt("protocolVersion")!=2) return
-                    if(name=="fileSent")cancellations.complete(peer,gid)
+                    if(name=="fileSent"){cancellations.complete(peer,gid);textRoutes.succeeded(peer)}
                     persist(name,data,"$name:$peer:$gid")
                     return
                 }

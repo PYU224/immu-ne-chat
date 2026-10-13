@@ -63,3 +63,41 @@ internal class TextSendBudget(private val now: () -> Long, val bleEligible: Bool
     @Synchronized fun finish(): Boolean { if (finished) return false; finished = true; return true }
     companion object { const val BLE_WAIT_MS = 5_000L }
 }
+
+
+/** Failed NAN setup should not cost every short message another five seconds. */
+internal class NanTextRoutePolicy(private val now: () -> Long) {
+    private val failures = mutableMapOf<String, Long>()
+    fun failed(peer: String) {
+        failures.entries.removeAll { now() - it.value >= 30_000 }
+        if (failures.size >= 256) failures.remove(failures.keys.first())
+        failures[peer] = now()
+    }
+    fun preferBle(peer: String) = failures[peer]?.let { now() - it in 0 until 30_000L } == true
+    fun succeeded(peer: String) { failures.remove(peer) }
+    fun clear() { failures.clear() }
+}
+
+/** A released responder request is replaced at most once; stale callbacks cannot end its replacement. */
+internal class NanResponderRecovery(private val now: () -> Long) {
+    private val expires = now() + 60_000
+    private var attempt = 0
+    private var active = false
+    private var closed = false
+    @Synchronized fun next(): Int? {
+        if (closed || active || attempt >= 2 || now() >= expires) return null
+        active = true
+        return ++attempt
+    }
+    @Synchronized fun current(token: Int) = !closed && active && token == attempt
+    @Synchronized fun failed(token: Int): Boolean {
+        if (!current(token)) return false
+        active = false
+        return true
+    }
+    @Synchronized fun close() { closed = true; active = false }
+    fun remaining() = (expires - now()).coerceAtLeast(0)
+}
+
+internal fun preferStableResponder(version: Int, sdk: Int, hasPublish: Boolean) =
+    version == 2 && sdk >= 31 && hasPublish

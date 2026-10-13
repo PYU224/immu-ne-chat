@@ -73,5 +73,33 @@ fun main() {
     val longText = TextSendBudget({ now }, false)
     now += 5_000; check(!longText.expired())
     now += 15_000; check(longText.expired())
+    now = 0
+    val responder = NanResponderRecovery { now }
+    check(responder.next() == 1 && responder.current(1))
+    check(responder.next() == null) // duplicate approval cannot create a second listener
+    check(responder.failed(1))
+    check(responder.next() == 2)
+    check(!responder.current(1) && !responder.failed(1)) // released callback is stale
+    check(responder.current(2))
+    check(responder.failed(2) && responder.next() == null) // two requests maximum
+    val closedResponder = NanResponderRecovery { now }
+    closedResponder.next(); closedResponder.close()
+    check(!closedResponder.failed(1) && closedResponder.next() == null)
+    val expiredResponder = NanResponderRecovery { now }
+    now = 60_000; check(expiredResponder.next() == null && expiredResponder.remaining() == 0L)
+    check(preferStableResponder(2, 31, true))
+    check(preferStableResponder(2, 37, true))
+    check(!preferStableResponder(1, 37, true))
+    check(!preferStableResponder(2, 30, true) && !preferStableResponder(2, 37, false))
+
+    val routes = NanTextRoutePolicy { now }
+    check(!routes.preferBle("peer"))
+    routes.failed("peer"); check(routes.preferBle("peer") && !routes.preferBle("other"))
+    now += 29_999; check(routes.preferBle("peer"))
+    now++; check(!routes.preferBle("peer")) // NAN is retried after bounded cooldown
+    routes.failed("peer"); routes.succeeded("peer"); check(!routes.preferBle("peer"))
+    routes.failed("peer"); routes.clear(); check(!routes.preferBle("peer")) // account/mode change
+
     println("NanRecovery: discovery loss, stale sessions/callbacks, retry bounds, cancellation and text deadlines passed")
 }
+

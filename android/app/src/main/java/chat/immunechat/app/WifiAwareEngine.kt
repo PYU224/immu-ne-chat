@@ -624,9 +624,10 @@ class WifiAwareEngine(val context: Context) {
         /** 診断用の平文処理量。相手での検証・保存完了を意味しない。 */
         @Volatile var diagnosticPlainBytes: Int = 0,
         var serverSocket: ServerSocket? = null,
-        var clientSocket: Socket? = null,
+        @Volatile var clientSocket: Socket? = null,
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
+        var responderRecovery: NanResponderRecovery? = null,
     )
     /**
      * file_metaだけを送った段階の軽量オファー。
@@ -693,6 +694,8 @@ class WifiAwareEngine(val context: Context) {
      * enqueue時点から数えると、端末キュー滞留だけで猶予を消費してしまう。 */
     private fun armOutgoingAcceptTimeout(gid: String) {
         val out = outgoingFiles[gid] ?: return
+        // A delayed metadata-send callback must not replace the already accepted transfer's deadline.
+        if (out.serverSocket != null || out.responderRecovery != null) return
         out.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         val timeout = Runnable {
             val o = outgoingFiles[gid] ?: return@Runnable
@@ -2034,21 +2037,17 @@ class WifiAwareEngine(val context: Context) {
                 notifyListeners("fileProgress", JSObject()
                     .put("gid", gid).put("peerId", peerId).put("stage", "net_available"))
             }
-            override fun onLost(network: Network) {
-                if (!current()) return
-                Log.w(TAG, "acceptFile: network lost gid=$gid")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", peerId).put("stage", "net_lost"))
-            }
-            override fun onUnavailable() {
-                if (!current() || !inc.pathRecovery.failed(attempt)) return
-                fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", "attempt=$attempt ${powerDetail()}")
+            private fun recover(reason: String) {
+                if (!current() || inc.connecting || !inc.pathRecovery.failed(attempt)) return
+                fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", "attempt=$attempt reason=$reason ${powerDetail()}")
                 inc.netCb = null
                 try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
                 discoveryFreshness.forget(initEntry.session)
                 inc.discoveryRequested = false
                 advanceIncomingPath(inc)
             }
+            override fun onLost(network: Network) { recover("network_lost_before_tcp") }
+            override fun onUnavailable() { recover("network_unavailable") }
         }
 
         inc.netCb = cb
@@ -2152,146 +2151,105 @@ class WifiAwareEngine(val context: Context) {
             .put("gid", gid).put("peerId", out.peerId).put("stage", "responder_listening")
             .put("detail", "port=${ss.localPort}"))
 
-        // ── Responder(サーバ側) ────────────────────────────────────────
-        // publishセッションを渡すことで Responder になる。ここが今回の
-        // 修正の本体。旧実装は onFileAccept に渡ってきた session
-        // (実質subscribe)をそのまま使っており、受信側と同じ Initiator に
-        // なってDataPathが成立しなかった。
-        // setPort も Responder でしか有効でないため、旧実装では無効だった。
-        val respEntry = findEntryForRole(out.peerId, wantPublish = true)
-        val pub = publishSession
-        val specifier = try { when {
-            respEntry != null -> {
-                // 相手を限定したResponder(最も安全)
-                Log.i(TAG, "onFileAccept: Responder(peer限定) gid=$gid port=${ss.localPort}")
-                WifiAwareNetworkSpecifier.Builder(respEntry.session, respEntry.handle)
-                    .setPskPassphrase(out.psk)
-                    .setPort(ss.localPort)
-                    .build()
-            }
-            pub != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                (!authenticatedBle || out.protocolVersion == 2) -> {
-                // publish由来のハンドルがまだ無い場合のフォールバック。
-                // 相手を限定しないResponderとして待ち受ける。
-                // 誰でも接続を試せる形になるが、PSKは相手のpubkeyから導出した
-                // 共有秘密なので、正しいPSKを持たない第三者はDataPathを
-                // 確立できない。ハンドルが無いだけで転送を諦めるより実用的。
-                Log.i(TAG, "onFileAccept: Responder(peer限定なし・publishハンドル未登録) gid=$gid port=${ss.localPort}")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", out.peerId).put("stage", "responder_open"))
-                WifiAwareNetworkSpecifier.Builder(pub)
-                    .setPskPassphrase(out.psk)
-                    .setPort(ss.localPort)
-                    .build()
-            }
-            else -> {
-                // publishセッション自体が無い = Responderになりようがない。
-                // 30秒待っても絶対に成立しないので即座に失敗させ、
-                // BLE/Nostrへフォールバックさせる。
-                Log.w(TAG, "onFileAccept: publishSessionが無くResponderになれない gid=$gid")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", out.peerId).put("stage", "no_publish_session"))
-                try { ss.close() } catch (_: Exception) {}
-                failOutgoing(out, "no publish session for responder role")
+        val recovery = NanResponderRecovery { SystemClock.elapsedRealtime() }
+        out.responderRecovery = recovery
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        out.timeoutTask = Runnable {
+            if (outgoingFiles[gid] === out && out.clientSocket == null)
+                failOutgoing(out, "responder setup timeout")
+        }
+        mainHandler.postDelayed(out.timeoutTask!!, recovery.remaining())
+        fun sendReady() {
+            // ── Responder確立を相手に通知 (2026-08-09 追加) ────────────────
+            // NANのDataPathはResponderが先に待ち受けていないと成立しない。
+            // requestNetwork(Responder)とServerSocketが揃った「今」を伝えて、
+            // 受信側にInitiatorとして要求を出させる。
+            // これが無いと受信側が先走り、相手が居ない状態で要求して
+            // 永久にコールバックが来ない(2026-08-09 03:14 実測)。
+            if (out.protocolVersion == 2 && handshakeBleAvailable?.invoke() == true)
+                handshakeAssist.begin(out.peerId, gid, "nan_ready")
+            fileDiagnostic(gid, out.peerId, "handshake_responder_requested", "outgoing", powerDetail())
+            val readyJson = JSONObject().put("_type", "file_ready").put("g", gid)
+            selfPubkey?.let { readyJson.put("s", it) }
+            val readyBytes = readyJson.toString().toByteArray(Charsets.UTF_8)
+            val readyEntry = findEntryForRole(out.peerId, wantPublish = false) ?: findEntryForRole(out.peerId, wantPublish = true)
+            if (readyEntry != null) {
+                val rToken = msgTokenCounter.getAndIncrement()
+                trackPendingSend(rToken,
+                    PendingSend("fileready_$gid", out.peerId, readyBytes, readyEntry, 1))
+                try {
+                    readyEntry.session.sendMessage(readyEntry.handle, rToken, readyBytes)
+                    Log.i(TAG, "onFileAccept: file_ready sent gid=$gid")
+                    notifyListeners("fileProgress", JSObject()
+                        .put("gid", gid).put("peerId", out.peerId).put("stage", "file_ready_sent"))
+                } catch (e: Exception) {
+                    takePendingSend(rToken)
+                    Log.e(TAG, "onFileAccept: file_ready send threw gid=$gid: ${e.message}")
+                    fileDiagnostic(gid, out.peerId, "nan_control_throw", "control", "kind=fileready exception=${e.javaClass.simpleName} ${powerDetail()}")
+                    if (!handshakeAssist.contains(gid)) {
+                        failOutgoing(out, "file_ready send failed: ${e.message}")
+                        return
+                    }
+                }
+            } else if (!handshakeAssist.contains(gid)) {
+                Log.e(TAG, "onFileAccept: file_ready を送るハンドルが無い gid=$gid")
+                failOutgoing(out, "no handle for file_ready")
                 return
             }
         }
-        } catch (e: Exception) {
-            failOutgoing(out, "responder specifier failed: ${e.javaClass.simpleName}")
-            return
-        }
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
-            .setNetworkSpecifier(specifier)
-            .build()
-
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                fileDiagnostic(gid, out.peerId, "handshake_datapath_available", "outgoing", powerDetail())
-                Log.i(TAG, "sendFile: DataPath up (responder) gid=$gid port=${ss.localPort}")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", out.peerId).put("stage", "responder_datapath_up")
-                    .put("detail", "port=${ss.localPort}"))
+        fun requestResponder() {
+            if (outgoingFiles[gid] !== out || out.clientSocket != null) return
+            val attempt = recovery.next() ?: run {
+                failOutgoing(out, "responder recovery exhausted"); return
             }
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                val info = caps.transportInfo as? WifiAwareNetworkInfo
-                Log.d(TAG, "sendFile: caps changed awareInfo=${info != null} gid=$gid")
+            val respEntry = findEntryForRole(out.peerId, wantPublish = true)
+            val pub = publishSession
+            // A receiver can replace Subscribe after consent. Binding to its previous
+            // PeerHandle pins the responder to a discovery instance which no longer exists.
+            // v2 still requires the pair PSK and per-transfer AEAD/hash/receipt verification.
+            val stablePsk = preferStableResponder(out.protocolVersion, Build.VERSION.SDK_INT, pub != null)
+            val specifier = try { when {
+                stablePsk -> WifiAwareNetworkSpecifier.Builder(pub!!)
+                    .setPskPassphrase(out.psk).setPort(ss.localPort).build()
+                respEntry != null -> WifiAwareNetworkSpecifier.Builder(respEntry.session, respEntry.handle)
+                    .setPskPassphrase(out.psk).setPort(ss.localPort).build()
+                pub != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !authenticatedBle ->
+                    WifiAwareNetworkSpecifier.Builder(pub).setPskPassphrase(out.psk).setPort(ss.localPort).build()
+                else -> { failOutgoing(out, "no publish session for responder role"); return }
+            } } catch (e: Exception) {
+                failOutgoing(out, "responder specifier failed: ${e.javaClass.simpleName}"); return
             }
-            override fun onLost(network: Network) {
-                // ── リンク喪失で即座に畳む (2026-08-13 修正) ─────────────
-                // 旧実装はログを出すだけで、その後もServerSocket.acceptを
-                // ACCEPT_TIMEOUT_MS(90秒)まで待ち続けていた。
-                // 実測(2026-08-13 12:45:26)ではDataPath確立の20秒後に
-                // リンクを失っており、以降接続が来ることはない。
-                // 待っても無駄なので、ここで失敗させてBLE/Nostrへ回す。
-                Log.w(TAG, "sendFile: network lost (responder) — 転送を中止 gid=$gid")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", out.peerId).put("stage", "responder_net_lost"))
-                // 既に転送中(TCP接続済み)ならソケット側で検知されるので触らない
-                if (outgoingFiles.containsKey(gid) && out.serverSocket?.isClosed == false) {
-                    try { out.serverSocket?.close() } catch (_: Exception) {}
+            fileDiagnostic(gid, out.peerId, "responder_request", "outgoing",
+                "attempt=$attempt binding=${if(stablePsk) "pair_psk" else "peer_handle"} publishSession=${System.identityHashCode(pub)} port=${ss.localPort}")
+            val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                .setNetworkSpecifier(specifier).build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                private fun current() = outgoingFiles[gid] === out && out.netCb === this && recovery.current(attempt)
+                private fun recover(reason: String) {
+                    if (!current() || out.clientSocket != null || !recovery.failed(attempt)) return
+                    out.netCb = null
+                    try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                    fileDiagnostic(gid, out.peerId, "responder_request_released", "outgoing", "attempt=$attempt reason=$reason")
+                    if (out.protocolVersion != 2) { failOutgoing(out, reason); return }
+                    // Keep consent, payload and TCP listener. A late old callback cannot close the replacement.
+                    mainHandler.postDelayed({ requestResponder() }, 500)
                 }
-            }
-            override fun onUnavailable() {
-                // onUnavailable は「相手がまだ来ていない」という途中通知ではない。
-                // Android API上、この時点で対応NetworkRequestは既にrelease済み。
-                // 待ち続けても同じcallbackにonAvailableは来ないため即座に畳む。
-                Log.w(TAG, "sendFile: network unavailable (responder) — request released gid=$gid")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", out.peerId)
-                    .put("stage", "responder_net_unavailable"))
-                if (outgoingFiles.containsKey(gid)) {
-                    failOutgoing(out, "responder network unavailable")
+                override fun onAvailable(network: Network) {
+                    if (!current()) return
+                    fileDiagnostic(gid, out.peerId, "handshake_datapath_available", "outgoing", "attempt=$attempt ${powerDetail()}")
+                    notifyListeners("fileProgress", JSObject().put("gid",gid).put("peerId",out.peerId)
+                        .put("stage","responder_datapath_up").put("detail","port=${ss.localPort}"))
                 }
+                override fun onLost(network: Network) { recover("responder network lost") }
+                override fun onUnavailable() { recover("responder network unavailable") }
             }
+            out.netCb = cb
+            try { cm.requestNetwork(request, cb, mainHandler, 30_000) }
+            catch (e: Exception) { failOutgoing(out, "requestNetwork failed: ${e.message}"); return }
+            sendReady()
         }
-        out.netCb = cb
-        try {
-            cm.requestNetwork(request, cb)
-        } catch (e: Exception) {
-            Log.e(TAG, "onFileAccept: requestNetwork failed: ${e.javaClass.simpleName}: ${e.message}")
-            try { ss.close() } catch (_: Exception) {}
-            failOutgoing(out, "requestNetwork failed: ${e.message}")
-            return
-        }
-
-        // ── Responder確立を相手に通知 (2026-08-09 追加) ────────────────
-        // NANのDataPathはResponderが先に待ち受けていないと成立しない。
-        // requestNetwork(Responder)とServerSocketが揃った「今」を伝えて、
-        // 受信側にInitiatorとして要求を出させる。
-        // これが無いと受信側が先走り、相手が居ない状態で要求して
-        // 永久にコールバックが来ない(2026-08-09 03:14 実測)。
-        if (out.protocolVersion == 2 && handshakeBleAvailable?.invoke() == true)
-            handshakeAssist.begin(out.peerId, gid, "nan_ready")
-        fileDiagnostic(gid, out.peerId, "handshake_responder_requested", "outgoing", powerDetail())
-        val readyJson = JSONObject().put("_type", "file_ready").put("g", gid)
-        selfPubkey?.let { readyJson.put("s", it) }
-        val readyBytes = readyJson.toString().toByteArray(Charsets.UTF_8)
-        val readyEntry = findEntryForRole(out.peerId, wantPublish = false) ?: respEntry
-        if (readyEntry != null) {
-            val rToken = msgTokenCounter.getAndIncrement()
-            trackPendingSend(rToken,
-                PendingSend("fileready_$gid", out.peerId, readyBytes, readyEntry, 1))
-            try {
-                readyEntry.session.sendMessage(readyEntry.handle, rToken, readyBytes)
-                Log.i(TAG, "onFileAccept: file_ready sent gid=$gid")
-                notifyListeners("fileProgress", JSObject()
-                    .put("gid", gid).put("peerId", out.peerId).put("stage", "file_ready_sent"))
-            } catch (e: Exception) {
-                takePendingSend(rToken)
-                Log.e(TAG, "onFileAccept: file_ready send threw gid=$gid: ${e.message}")
-                fileDiagnostic(gid, out.peerId, "nan_control_throw", "control", "kind=fileready exception=${e.javaClass.simpleName} ${powerDetail()}")
-                if (!handshakeAssist.contains(gid)) {
-                    failOutgoing(out, "file_ready send failed: ${e.message}")
-                    return
-                }
-            }
-        } else if (!handshakeAssist.contains(gid)) {
-            Log.e(TAG, "onFileAccept: file_ready を送るハンドルが無い gid=$gid")
-            failOutgoing(out, "no handle for file_ready")
-            return
-        }
+        requestResponder()
+        if (outgoingFiles[gid] !== out) return
 
         // accept(1接続のみ)して送出
         ioExecutor.execute {
@@ -2811,6 +2769,7 @@ class WifiAwareEngine(val context: Context) {
     }
 
     private fun cleanupOutgoing(o: OutgoingFile) {
+        o.responderRecovery?.close()
         handshakeAssist.remove(o.gid)
         // 転送が終わったので、先送りしていた再発見があれば実行する
         mainHandler.post { runDeferredRediscovery() }
