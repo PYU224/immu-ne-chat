@@ -176,11 +176,13 @@ class LocalRuntime private constructor(private val context: Context) {
     private fun queueBle(peer:String,sealed:String,id:String,current:()->Boolean={true},done:(Boolean)->Unit):Boolean {
         if(!allowed("ble") || peerKey(peer)==null)return false
         val account=self; val generation=radioGeneration
+        val enqueuedAt=SystemClock.elapsedRealtime()
         // Handshake guards only read the volatile engine and its concurrent transfer registry.
         if(!current())return false
         return bleSendQueue.submit("$generation:$peer:$id",
             { self==account && radioGeneration==generation && allowed("ble") && peerKey(peer)!=null && current() },
             {
+                diag("ble_send_started",id,"queueMs=${SystemClock.elapsedRealtime()-enqueuedAt} thread=${Thread.currentThread().name}")
                 sendWakeLock.acquire(30_000)
                 try { sendBle(peer,sealed,account) } finally { if(sendWakeLock.isHeld)sendWakeLock.release() }
             }, { ok -> handler.post {

@@ -694,6 +694,8 @@ class WifiAwareEngine(val context: Context) {
      * enqueue時点から数えると、端末キュー滞留だけで猶予を消費してしまう。 */
     private fun armOutgoingAcceptTimeout(gid: String) {
         val out = outgoingFiles[gid] ?: return
+        // A delayed metadata-send callback must not replace the already accepted transfer's deadline.
+        if (out.serverSocket != null || out.responderRecovery != null) return
         out.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         val timeout = Runnable {
             val o = outgoingFiles[gid] ?: return@Runnable
