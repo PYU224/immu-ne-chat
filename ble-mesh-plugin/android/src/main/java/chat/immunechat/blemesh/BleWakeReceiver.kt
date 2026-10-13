@@ -27,6 +27,13 @@ class BleWakeReceiver : BroadcastReceiver() {
         private const val WAKE_CHANNEL_ID = "immunechat_wake"
         private const val WAKE_NOTIFICATION_ID = 1002
 
+        internal fun clearWakeNotification(context: Context) {
+            try {
+                (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                    .cancel(WAKE_NOTIFICATION_ID)
+            } catch (_: Exception) {}
+        }
+
         private fun pendingIntentFor(context: Context): PendingIntent {
             val intent = Intent(context, BleWakeReceiver::class.java)
             return PendingIntent.getBroadcast(
@@ -92,10 +99,6 @@ class BleWakeReceiver : BroadcastReceiver() {
                 BackgroundDiagnostics.record(context, "wake_scan_discarded", "ble", detail = "normalActive=${BleMeshService.isActive} enabled=${BleMeshService.isRuntimeEnabled(context)}")
                 return
             }
-            // Live discovery can produce many callbacks; the engine heartbeat records counts.
-            if (!BleMeshService.isActive) {
-                BackgroundDiagnostics.record(context, "wake_receiver", "ble", detail = BackgroundDiagnostics.environment(context).toString())
-            }
             val errorCode = intent.getIntExtra(BluetoothLeScanner.EXTRA_ERROR_CODE, -1)
             if (errorCode != -1) {
                 BackgroundDiagnostics.record(context, "wake_scan_error", "ble", detail = "code=$errorCode")
@@ -115,32 +118,16 @@ class BleWakeReceiver : BroadcastReceiver() {
                 return
             }
 
-            // A cold process requests foreground-service restoration. Android may reject
-            // background startup; record failures and keep a tap-to-open notification.
-            try {
-                val svcIntent = Intent(context, BleMeshForegroundService::class.java)
-                    .setAction(BleMeshForegroundService.ACTION_START)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(svcIntent)
-                } else {
-                    context.startService(svcIntent)
-                }
-            } catch (e: Exception) {
-                BackgroundDiagnostics.record(context, "wake_foreground_failed", "ble", detail = e.javaClass.simpleName)
-                Log.w(TAG, "Failed to start foreground service from wake receiver: ${e.message}")
-            }
-
-            // 2) 「近くにピアがいます、タップして開く」通知を出す。
-            //    Activityを直接起動しようとするとAndroid 10+のバックグラウンド起動
-            //    制限に阻まれる可能性が高いため、確実に許可されている「通知」で
-            //    ユーザー自身にアプリを開いてもらう形にする。
-            showWakeNotification(context)
+            // The persisted gate is shared with recovery alarms. Repeated scan results
+            // must not repeatedly ask Android for a denied foreground start.
+            BleWakeRecovery.requestStart(context, "wake")
         } catch (e: Exception) {
             Log.e(TAG, "onReceive failed: ${e.message}")
         }
     }
 
     fun showWakeNotification(context: Context, recovery: Boolean = false) {
+        if (!BleWakeRecovery.claimNotification(context)) return
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -176,3 +163,4 @@ class BleWakeReceiver : BroadcastReceiver() {
         }
     }
 }
+
