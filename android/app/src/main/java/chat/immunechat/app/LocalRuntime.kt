@@ -192,21 +192,24 @@ class LocalRuntime private constructor(private val context: Context) {
             } })
     }
     private fun sendAwareControl(peer:String,sealed:String):Boolean {
-        if(!allowed("aware") || engine?.hasPeer(peer)!=true)return false
+        if(!allowed("aware") || engine?.hasPeer(peer)!=true || peerKey(peer)==null)return false
+        return try {
         val gid=UUID.randomUUID().toString()
         aware().sendFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("messageId",gid)
             .put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4")
             .put("mimeType","application/octet-stream").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))))
-        return true
+        true
+        } catch (_: Exception) { false }
     }
     /** true means queued, never peer delivery. NAN fallback runs on main after radio IO. */
     private fun sendControl(peer:String,body:JSONObject):Boolean = try {
         val sealed=controlCipher(peer,body)
         val account=self; val generation=radioGeneration
+        val expires=SystemClock.elapsedRealtime()+15_000
         val id="${body.optString("t")}:${body.optString("gid",body.optString("mid"))}"
         if(!allowed("ble"))sendAwareControl(peer,sealed)
         else queueBle(peer,sealed,id) { ok ->
-            if(!ok && self==account && radioGeneration==generation && peerKey(peer)!=null) {
+            if(!ok && self==account && radioGeneration==generation && peerKey(peer)!=null && SystemClock.elapsedRealtime()<expires) {
                 val scheduled=try { sendAwareControl(peer,sealed) }catch(_:Exception){false}
                 diag("control_fallback",id,"awareQueued=$scheduled")
             }
