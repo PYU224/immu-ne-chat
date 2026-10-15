@@ -34,13 +34,13 @@ class LocalRuntime private constructor(private val context: Context) {
     private var lastUse=0L
     private val wakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:local-transfer").apply { setReferenceCounted(false) }
     private data class Offer(val peer:String,val data:JSONObject,val expires:Long,var approved:Boolean=false,var nextReady:Long=0)
-    private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false,var offered:Boolean=false,var nextOffer:Long=0)
+    private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false,var offered:Boolean=false,var nextOffer:Long=0,var waitingForSlot:Boolean=false)
     private val offers=mutableMapOf<String,Offer>()
     init {
         try { store.loadOffers().forEach { data ->
             val remaining=data.optLong("expiresAt")-System.currentTimeMillis()
             val peer=data.optString("peerId");val gid=data.optString("gid")
-            if(remaining>0) offers["$peer:$gid"]=Offer(peer,data,SystemClock.elapsedRealtime()+remaining)
+            if(remaining>0 && !store.isRejected(peer,gid)) offers["$peer:$gid"]=Offer(peer,data,SystemClock.elapsedRealtime()+remaining)
             else store.deleteOffer("$peer:$gid")
         } }catch(_:Exception){diag("offer_restore_failed")}
     }
@@ -90,7 +90,7 @@ class LocalRuntime private constructor(private val context: Context) {
         try {
             val next=call.data
             require(next.optString("pubkey").matches(Regex("[0-9a-f]{64}")) || (next.optString("pubkey").isEmpty() && next.optJSONObject("enabled")?.optBoolean("ble")!=true && next.optJSONObject("enabled")?.optBoolean("aware")!=true))
-            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();failureReplies.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
+            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();failureReplies.clear();declineReplies.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
             if (self != next.optString("pubkey") || allowed("ble") != (next.optJSONObject("enabled")?.optBoolean("ble") == true)) radioGeneration++
             if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) textRoutes.clear()
             store.configure(next);config=JSONObject(next.toString())
@@ -151,9 +151,26 @@ class LocalRuntime private constructor(private val context: Context) {
             negotiations.entries.removeAll { now>it.value.second }
             recentControl.entries.removeAll { now-it.value>120_000 }
             sending.toMap().forEach { (gid,s)->
-                if(now>s.expires&&!s.started){diag("file_negotiation_failed",gid,if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out");s.call.reject(if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out")}
-                else if(!s.ready&&!s.started&&now>=s.nextOffer){s.nextOffer=now+5_000;s.offered=sendControl(s.peer,fileRequest(s.data));diag("file_offer_retry",gid,"queued=${s.offered}")}
-                else if(s.ready&&!s.started&&engine?.hasPeer(s.peer)==true){s.started=true;diag("file_transfer_start",gid,"peer=${s.peer.take(16)}");engine!!.sendAttachment(s.call)}
+                if(!s.started) when(attachmentStart(now,s.expires,s.ready,
+                    engine?.hasPeer(s.peer)==true,engine?.hasFileTransferForPeer(s.peer)==true)) {
+                    AttachmentStart.EXPIRED -> {
+                        val reason=if(s.waitingForSlot) "NAN transfer slot timed out" else if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out"
+                        diag("file_negotiation_failed",gid,reason);s.call.reject(reason)
+                    }
+                    AttachmentStart.WAIT_READY -> if(now>=s.nextOffer){
+                        s.nextOffer=now+5_000;s.offered=sendControl(s.peer,fileRequest(s.data))
+                        diag("file_offer_retry",gid,"queued=${s.offered}")
+                    }
+                    AttachmentStart.WAIT_PEER -> Unit
+                    AttachmentStart.WAIT_SLOT -> if(!s.waitingForSlot){
+                        s.waitingForSlot=true;diag("file_waiting_transfer_slot",gid,"peer=${s.peer.take(16)}")
+                    }
+                    AttachmentStart.START -> {
+                        s.started=true
+                        diag("file_transfer_start",gid,"peer=${s.peer.take(16)} waitedForSlot=${s.waitingForSlot}")
+                        engine!!.sendAttachment(s.call)
+                    }
+                }
             }
             val busy=engine?.isBusy()==true || negotiations.isNotEmpty() || wakeReplies.isNotEmpty() || sending.isNotEmpty() || offers.values.any { it.approved }
             if(busy){wakeLock.acquire(120_000)}else if(wakeLock.isHeld)wakeLock.release()
@@ -192,7 +209,7 @@ class LocalRuntime private constructor(private val context: Context) {
             } })
     }
     private fun sendAwareControl(peer:String,sealed:String):Boolean {
-        if(!allowed("aware") || engine?.hasPeer(peer)!=true || peerKey(peer)==null)return false
+        if(!allowed("aware") || engine?.hasPeer(peer)!=true || peerKey(peer)==null || engine?.hasFileTransferForPeer(peer)==true)return false
         return try {
         val gid=UUID.randomUUID().toString()
         aware().sendFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("messageId",gid)
@@ -310,6 +327,7 @@ class LocalRuntime private constructor(private val context: Context) {
             "wake_ready" -> { val mid=body.optString("mid");if(readyGate.acknowledge(mid,peer,SystemClock.elapsedRealtime()))diag("text_peer_ready",mid) }
             "file" -> {
                 val gid=body.getString("gid")
+                if(store.isRejected(peer,gid)){replyDeclined(peer,gid);return}
                 if(cancellations.state(peer,gid)!=null)return
                 require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
                 require(body.getInt("size") in 1..(5*1024*1024))
@@ -396,6 +414,16 @@ class LocalRuntime private constructor(private val context: Context) {
         val queued=sendControl(peer,JSONObject().put("t","cancel").put("gid",gid).put("reason","transfer_failed"))
         diag("file_failure_notification",gid,"queued=$queued")
         return queued
+    }
+    private val declineReplies=mutableMapOf<String,Long>()
+    private fun replyDeclined(peer:String,gid:String) {
+        val now=SystemClock.elapsedRealtime()
+        declineReplies.entries.removeAll { now-it.value>120_000 }
+        val key="$peer:$gid"
+        if(declineReplies[key]?.let { now-it<3_000 }==true || declineReplies.size>=128)return
+        declineReplies[key]=now
+        val queued=sendControl(peer,JSONObject().put("t","decline").put("gid",gid))
+        diag("file_decline_reply",gid,"queued=$queued")
     }
     private fun psk(peer:String)=LocalCipher.derive(peerKey(peer)?:error("missing peer key"),"immunechat-aware-psk-v1").joinToString(""){"%02x".format(it)}.take(32)
     fun sendText(call:NativeCall) { handler.post {
@@ -508,7 +536,17 @@ class LocalRuntime private constructor(private val context: Context) {
                     else if(offer!=null){removeOffer(peer,gid);aware().acceptFile(call)}
                     else call.reject("offer expired or not found")
                 }
-                "rejectFile" -> { diag("file_rejected",gid,call.getString("reason")?:"unknown");removeOffer(peer,gid);sendControl(peer,JSONObject().put("t","decline").put("gid",gid));engine?.rejectFile(NativeCall(call.data));call.resolve() }
+                "rejectFile" -> {
+                    require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
+                    check(offers.containsKey("$peer:$gid") || store.isRejected(peer,gid)){"offer expired or not found"}
+                    // Durable before UI dismissal or network IO: late BLE/NAN offers and
+                    // process recreation must not undo the user's decision.
+                    store.rejectOffer(peer,gid)
+                    diag("file_rejected",gid,call.getString("reason")?:"unknown")
+                    removeOffer(peer,gid)
+                    replyDeclined(peer,gid)
+                    engine?.rejectFile(NativeCall(call.data));call.resolve()
+                }
                 "cancelFile" -> {
                     require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
                     val result=cancelLocal(peer,gid,call.getBoolean("notifyPeer")!=false)
@@ -538,6 +576,11 @@ class LocalRuntime private constructor(private val context: Context) {
             val peer=data.optString("peerId");val gid=data.optString("gid")
             when(name) {
                 "fileOffer" -> {
+                    if(store.isRejected(peer,gid)){
+                        replyDeclined(peer,gid)
+                        engine?.rejectFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid)))
+                        return
+                    }
                     if(cancellations.state(peer,gid)!=null)return
                     if(engine?.fileTransferPeer(gid)!=null || engine?.fileTerminalState(peer,gid)!=null)return
                     val key=peerKey(peer)?:return

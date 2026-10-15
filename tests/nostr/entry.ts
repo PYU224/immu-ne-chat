@@ -4,3 +4,5 @@ export { encryptNip44 } from '../../src/services/crypto'
 export { Preferences, __reset, __store } from '../social/stubs/preferences.js'
 
 export { connectionLedger } from '../../src/services/connectionLedger'
+
+export { DmRelayRecovery } from '../../src/services/dmRelayRecovery'

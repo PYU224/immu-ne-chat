@@ -59,7 +59,10 @@ import {
   toastController, alertController,
 } from '@ionic/vue'
 import { bluetoothOutline, globeOutline } from 'ionicons/icons'
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { App as CapacitorApp } from '@capacitor/app'
+import { Network } from '@capacitor/network'
+import type { PluginListenerHandle } from '@capacitor/core'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useSettingsStore } from '@/stores/settings'
@@ -703,7 +706,26 @@ async function sendMessageNotification(fromPubkey: string, content: string) {
   }
 }
 
+const recoveryListeners: PluginListenerHandle[] = []
+let recoveryDisposed = false
+function keepRecoveryListener(pending: Promise<PluginListenerHandle>) {
+  void pending.then(handle => {
+    if (recoveryDisposed) void handle.remove()
+    else recoveryListeners.push(handle)
+  }).catch(error => debugLogger.warn('NOSTR', 'recovery_listener_failed', String(error)))
+}
+onUnmounted(() => {
+  recoveryDisposed = true
+  recoveryListeners.splice(0).forEach(handle => void handle.remove())
+})
+
 onMounted(async () => {
+  keepRecoveryListener(CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+    if (isActive) nostrService.recoverDMs('app_resume')
+  }))
+  keepRecoveryListener(Network.addListener('networkStatusChange', ({ connected }) => {
+    if (connected) nostrService.recoverDMs('network_online')
+  }))
   debugLogger.info('DIAG', 'app_mounted', JSON.stringify({ visibility: document.visibilityState }))
   // WiFi Awareのチャンク外装に載る送信者ヒント(先頭8hex)から
   // 完全なpubkeyを引けるようにする。既知ピアを知っているのはここだけ。
