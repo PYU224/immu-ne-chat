@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { generateSecretKey, getPublicKey, getEventHash, finalizeEvent, nip19 } from 'nostr-tools'
-import { connectionLedger, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
+import { connectionLedger, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
 const key = () => { const sk = generateSecretKey(); return { privateKey: Buffer.from(sk).toString('hex'), publicKey: getPublicKey(sk), handle: 'test', displayName: 'Test', createdAt: Date.now() } }
 const a = key(), b = key(), c = key()
 const bytes = account => Buffer.from(account.privateKey, 'hex')
@@ -37,6 +37,58 @@ function wrap(sender, receiver, text, mutate = () => {}) {
   const ephemeral = key()
   return finalizeEvent({ kind: 1059, created_at: rumor.created_at, tags: [['p', receiver.publicKey]], content: encryptNip44(JSON.stringify(seal), ephemeral.privateKey, receiver.publicKey) }, bytes(ephemeral))
 }
+// Deterministic relay failure/recovery without network or wall-clock sleeps.
+{
+  let now = 0, serial = 0
+  const timers = new Map(), opened = [], diagnostics = []
+  const clock = {
+    now: () => now,
+    later: (fn, ms) => { const id=++serial; timers.set(id,{fn,at:now+ms}); return id },
+    cancel: id => timers.delete(id),
+  }
+  const advance = ms => {
+    now += ms
+    for (const [id, task] of [...timers]) if(task.at<=now){timers.delete(id);task.fn()}
+  }
+  const recovery = new DmRelayRecovery(['a','b'], (relay,hooks) => {
+    const item={relay,hooks,closed:false}
+    opened.push(item)
+    return {close(){item.closed=true;hooks.closed('closed by caller')}}
+  }, (...args)=>diagnostics.push(args), clock)
+  const originalA=opened[0], originalB=opened[1]
+  originalA.hooks.eose() // library can emit this before reporting a failed connection
+  originalA.hooks.closed('network lost')
+  originalA.hooks.closed('duplicate')
+  assert.equal(timers.size,1)
+  assert.equal(originalB.closed,false,'healthy relay survives another relay failure')
+  advance(1999);assert.equal(opened.length,2)
+  advance(1);assert.equal(opened.length,3)
+  originalA.hooks.closed('stale callback');assert.equal(timers.size,0)
+  for (const delay of [4000,8000,16000,32000,60000,60000]) {
+    opened.at(-1).hooks.closed('still offline')
+    assert.equal([...timers.values()][0].at-now,delay)
+    recovery.refresh('app_resume')
+    assert.equal([...timers.values()][0].at-now,delay,'resume cannot bypass backoff')
+    advance(delay)
+  }
+  const before=opened.length
+  advance(30001)
+  recovery.refresh('app_resume');recovery.refresh('network_online')
+  assert.equal(opened.length,before+2,'resume and online create at most one subscription per relay')
+  const last=opened.at(-1)
+  recovery.close();last.hooks.closed('late close')
+  advance(60000)
+  assert.equal(timers.size,0)
+  assert.equal(opened.length,before+2,'disabled manager cannot resurrect')
+  let syncCalls=0
+  const sync=new DmRelayRecovery(['c'],(_relay,hooks)=>{
+    syncCalls++;hooks.closed('synchronous connection failure');return {close(){hooks.closed('echo')}}
+  },()=>{},clock)
+  assert.equal(timers.size,1)
+  sync.close();advance(60000);assert.equal(syncCalls,1)
+  console.log('PASS DM recovery: partial failures, exponential backoff/cap, stale callbacks, resume coalescing, close and synchronous errors')
+}
+
 try {
   __reset()
   const shared = encodeNostrContact(a.publicKey, ['wss://inbox.example/', 'https://bad.example', 'wss://inbox.example'])
@@ -138,6 +190,23 @@ try {
   const sent2=await control.service.sendConnectionRequest(a.publicKey)
   assert.equal(sent1,sent2,'Nostr resend reuses durable request id')
   console.log('PASS Nostr connection controls: shared pending state, peer/ID checks, duplicate responses, stable retry ID')
+
+  const recovered=setup(b)
+  recovered.service.setRelays(['wss://one.example','wss://two.example'])
+  let deliveries=0
+  recovered.service._openDmSub(async()=>{deliveries++})
+  const dmSubs=recovered.subscriptions.filter(s=>s.filter.kinds[0]===1059)
+  assert.equal(dmSubs.length,2)
+  assert.ok(dmSubs.every(s=>s.filter.since < Math.floor(Date.now()/1000)-6*86400), 'each relay keeps the NIP-17 backdated history window')
+  const duplicateWrap=wrap(a,b,'one logical delivery')
+  await Promise.all(dmSubs.map(s=>s.handlers.onevent(duplicateWrap)))
+  assert.equal(deliveries,1,'per-relay recovery retains cross-relay duplicate suppression')
+  dmSubs[0].handlers.onclose(['connection lost'])
+  recovered.service.setEnabled(false,'test')
+  await dmSubs[1].handlers.onevent(wrap(a,b,'late event'))
+  recovered.service.recoverDMs('app_resume')
+  assert.equal(deliveries,1,'local-only mode drops old Nostr callbacks')
+  console.log('PASS DM recovery integration: per-relay history, duplicates and disabled mode')
 
 } finally {
   for (const service of services) { service.destroy(); clearTimeout(service._seenWrapSaveTimer) }

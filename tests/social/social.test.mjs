@@ -323,6 +323,7 @@ async function run() {
     await restarted.saveContact({ publicKey: B, displayName: 'Renamed', handle: 'renamed' })
     check('real profile updates remain possible', restarted.contacts.get(B).displayName === 'Renamed')
     check('consent and connection timeout are distinct', attachmentFailureKey('prepareFile failed: file transfer timed out (no accept)') === 'ui.file_connection_setup_timeout')
+    check('transfer slot wait has a localized explanation', attachmentFailureKey('NAN transfer slot timed out') === 'ui.file_connection_setup_timeout')
     check('peer path failure has actionable UI', attachmentFailureKey('peer aborted: datapath_recovery_exhausted') === 'ui.file_connection_unavailable')
     check('unknown error remains available', attachmentFailureKey('other error') === undefined)
   }

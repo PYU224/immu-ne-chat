@@ -726,7 +726,7 @@ class WifiAwareEngine(val context: Context) {
     /** NAN DataPathと制御用follow-upを同一peerで直列化する。
      *  実機ログではout=1/in=1の最中に47チャンクのACK再送まで重なり、
      *  file_acceptが送達できず双方がタイムアウトしていた。 */
-    private fun hasFileTransferForPeer(peerId: String): Boolean =
+    internal fun hasFileTransferForPeer(peerId: String): Boolean =
         outgoingFiles.values.any { it.peerId == peerId } ||
             preparedFiles.values.any { it.peerId == peerId } ||
             incomingFiles.values.any { it.peerId == peerId }

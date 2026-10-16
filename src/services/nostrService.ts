@@ -1,3 +1,4 @@
+import { DmRelayRecovery } from './dmRelayRecovery'
 /**
  * nostrService.ts
  *
@@ -166,6 +167,9 @@ export class NostrService {
   setAccount(account: Account) {
     if (this.account?.publicKey !== account.publicKey) {
       this._inboundGeneration++
+      this._dmStartGeneration++
+      this._dmSub?.close()
+      this._dmSub = null
       this._contactRelayHints.clear()
       this._dmRelayCache.clear()
       this._lastProfilePublishKey = ''
@@ -205,6 +209,7 @@ export class NostrService {
       this._processingWraps.clear()
       try { this._dmSub?.close() } catch { /* ignore */ }
       this._dmSub = null
+      this._dmStartGeneration++
       this.closeDiscovery()
       if (this._dmResubTimer) clearInterval(this._dmResubTimer)
       this._dmResubTimer = null
@@ -534,7 +539,8 @@ export class NostrService {
    * NIP-17 gift wrap の受信・復号
    * wrap(使い捨て鍵で復号) → seal(署名検証 必須) → rumor(実送信者・実時刻)
    */
-  private _dmSub: { close: () => void } | null = null
+  private _dmSub: DmRelayRecovery | null = null
+  private _dmStartGeneration = 0
   /** discoverNearbyUsers の購読。scan()が30秒ごとに呼ぶため、保持して
    *  次回呼び出し時に必ず閉じる。放置すると購読が単調増加し、
    *  各購読が全リレーへのWebSocketを保持し続けて電池を消費する。
@@ -542,25 +548,22 @@ export class NostrService {
   private _discoverySub: { close: () => void } | null = null
   private _dmResubTimer: ReturnType<typeof setInterval> | null = null
 
-  /**
-   * NIP-17 DM購読。
-   * ★ 2026-07-19: WebSocketはアイドル切断・ネットワーク切替で沈黙死し、
-   * nostr-toolsのsubscribeManyは自動再接続しないため、5分ごとに購読を
-   * 張り直す(重複受信はwrap idのLRUで排除)。sinceは常に「今−7日」で
-   * 再計算(NIP-17のcreated_atジッター最大48hをカバー)。
-   */
+  /** Per-relay recovery plus a low-frequency refresh for silently stale sockets. */
   subscribeDMs(_since: number, onMessage: (event: Event, plaintext: string) => void | Promise<void>) {
-    if (!this.enabled) {
-      debugLogger.info('POLICY', 'Nostr operation blocked: subscribeDMs')
-      return
-    }
-    if (!this.account) return
+    if (!this.enabled || !this.account) return
+    const generation = ++this._dmStartGeneration
     if (this._dmResubTimer) clearInterval(this._dmResubTimer)
-    this._dmResubTimer = setInterval(() => {
-      debugLogger.debug('NOSTR', 'DM subscription refresh (5min)')
-      void this._ensureInboundLedgerLoaded().then(() => this._openDmSub(onMessage))
-    }, 5 * 60_000)
-    void this._ensureInboundLedgerLoaded().then(() => this._openDmSub(onMessage))
+    this._dmSub?.close()
+    this._dmSub = null
+    this._dmResubTimer = setInterval(() => this.recoverDMs('periodic_5min'), 5 * 60_000)
+    void this._ensureInboundLedgerLoaded().then(() => {
+      if (this.enabled && generation === this._dmStartGeneration) this._openDmSub(onMessage)
+    })
+  }
+
+  recoverDMs(reason: 'app_resume' | 'network_online' | 'periodic_5min'): void {
+    if (!this.enabled || !this.account) return
+    this._dmSub?.refresh(reason)
   }
 
   private _seenWraps = new Set<string>()
@@ -639,16 +642,13 @@ export class NostrService {
   private _openDmSub(onMessage: (event: Event, plaintext: string) => void | Promise<void>) {
     if (!this.account || !this.enabled) return
     try { this._dmSub?.close() } catch { /* ignore */ }
-    const since = Math.floor(Date.now() / 1000) - 7 * 86400
     const allSubRelays = this.dmInboxRelays
     debugLogger.info('NOSTR', `subscribeDMs(NIP-17): listening on ${allSubRelays.length} relays`, `pubkey=${this.account.publicKey.slice(0,16)}`)
     const generation = this._inboundGeneration
     const account = this.account
     const myPrivHex = account.privateKey
     const active = () => this.enabled && this.account?.publicKey === account.publicKey && generation === this._inboundGeneration
-    const filter: Filter = { kinds: [1059], '#p': [this.account.publicKey], since }
-    const sub = this.pool.subscribeMany(allSubRelays, filter, {
-      onevent: (wrap) => {
+    const onEvent = (wrap: Event) => {
         if (!active()) return
         if (this._seenWraps.has(wrap.id) || this._processingWraps.has(wrap.id)) return
         this._processingWraps.add(wrap.id)
@@ -754,11 +754,22 @@ export class NostrService {
         }).finally(() => { if (generation === this._inboundGeneration) this._processingWraps.delete(wrap.id) })
         this._inboundQueue = task.catch(() => {})
         return task
-      },
-      onauth: async eventTemplate => finalizeEvent(eventTemplate, hexToBytes(myPrivHex)),
+    }
+    this._dmSub = new DmRelayRecovery(allSubRelays, (relay, hooks) => {
+      const filter: Filter = { kinds: [1059], '#p': [account.publicKey], since: Math.floor(Date.now() / 1000) - 7 * 86400 }
+      return this.pool.subscribeMany([relay], filter, {
+        onevent: wrap => { if (hooks.current()) return onEvent(wrap) },
+        oneose: hooks.eose,
+        onclose: reasons => hooks.closed(reasons.join('; ')),
+        onauth: async eventTemplate => finalizeEvent(eventTemplate, hexToBytes(myPrivHex)),
+      })
+    }, (relay, stage, detail) => {
+      // Do not log credentials/query parameters from user-configured relay URLs.
+      let label = 'relay'
+      try { const url = new URL(relay); label = url.origin + url.pathname } catch { /* invalid URL */ }
+      debugLogger.info('NOSTR', `dm_subscription_${stage}`, `relay=${label} ${detail}`)
     })
-    this._dmSub = sub
-    return sub
+    return this._dmSub
   }
 
   async discoverNearbyUsers(lat: number, lng: number, rangeKm: number, onFound: (profile: PeerProfile) => void) {

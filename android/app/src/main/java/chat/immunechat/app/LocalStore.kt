@@ -16,13 +16,40 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /** Accepted receipts never expire before UI import. Capacity exhaustion rejects new input. */
-class LocalStore(private val context: Context) : SQLiteOpenHelper(context, "local_delivery_v4.db", null, 1) {
+class LocalStore(private val context: Context) : SQLiteOpenHelper(context, "local_delivery_v4.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE events(id TEXT PRIMARY KEY, body TEXT NOT NULL)")
         db.execSQL("CREATE TABLE offers(id TEXT PRIMARY KEY, body TEXT NOT NULL)")
         db.execSQL("CREATE TABLE seen(id TEXT PRIMARY KEY, at INTEGER NOT NULL)")
+        createRejections(db)
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    private fun createRejections(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS rejected_offers(id TEXT PRIMARY KEY, expires INTEGER NOT NULL)")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if(oldVersion<2)createRejections(db)
+    }
+    @Synchronized fun isRejected(peer: String, gid: String): Boolean =
+        readableDatabase.rawQuery("SELECT 1 FROM rejected_offers WHERE id=? AND expires>?",
+            arrayOf("$peer:$gid", System.currentTimeMillis().toString())).use { it.moveToFirst() }
+
+    @Synchronized fun rejectOffer(peer: String, gid: String) {
+        val db=writableDatabase
+        val now=System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            db.delete("rejected_offers","expires<=?",arrayOf(now.toString()))
+            db.rawQuery("SELECT count(*) FROM rejected_offers",null).use {
+                check(it.moveToFirst() && (it.getInt(0)<1024 || isRejected(peer,gid))) { "rejection history full" }
+            }
+            // Longer than the 90s offer lifetime and 120s control validity window.
+            db.insertWithOnConflict("rejected_offers",null,ContentValues().apply {
+                put("id","$peer:$gid");put("expires",now+600_000L)
+            },SQLiteDatabase.CONFLICT_REPLACE).also { check(it != -1L) }
+            db.delete("offers","id=?",arrayOf("$peer:$gid"))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey("immunechat-local-v4", null) as? SecretKey)?.let { return it }
@@ -79,5 +106,6 @@ class LocalStore(private val context: Context) : SQLiteOpenHelper(context, "loca
         readableDatabase.rawQuery("SELECT body FROM offers",null).use { c->while(c.moveToNext())result.add(JSONObject(decrypt(c.getString(0)))) }
         return result
     }
-    @Synchronized fun clear() { writableDatabase.execSQL("DELETE FROM events"); writableDatabase.execSQL("DELETE FROM seen");writableDatabase.execSQL("DELETE FROM offers") }
+    @Synchronized fun clear() { writableDatabase.execSQL("DELETE FROM events"); writableDatabase.execSQL("DELETE FROM seen");writableDatabase.execSQL("DELETE FROM offers");writableDatabase.execSQL("DELETE FROM rejected_offers") }
 }
+
