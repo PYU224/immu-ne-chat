@@ -56,7 +56,8 @@ export { state } from '@capacitor/preferences';`, resolveDir: root, loader: 'ts'
   assert.equal((await loadSettings()).transportMode, 'local-only', 'transport policy is preserved')
   state.settings = JSON.stringify({ language: 'unsupported', darkMode: true, transportMode: 'ble-only' })
   assert.equal((await loadSettings()).language, 'ja')
-  assert.equal((await loadSettings()).darkMode, true)
+  assert.equal((await loadSettings()).theme, 'dark')
+  assert.equal((await loadSettings()).darkMode, undefined)
   assert.equal((await loadSettings()).transportMode, 'ble-only')
   state.settings = null; state.device = 'ro-MD'
   assert.equal((await loadSettings()).language, 'en')
@@ -89,3 +90,4 @@ export { state } from '@capacitor/preferences';`, resolveDir: root, loader: 'ts'
   i18n.global.locale.value = 'ja'; assert.match(i18n.global.t('about.purpose'), /PYU.*モルドバ/)
   console.log(`PASS: initial language, saved overrides, persistence, device fallback, and ${Object.keys(en).length} bilingual messages`)
 } finally { await rm(bundle, { force: true }) }
+

@@ -4,6 +4,7 @@ import { Buffer } from 'buffer'
 // ────────────────────────
 
 import { createApp } from 'vue'
+import { watchTheme } from './services/theme'
 import { IonicVue } from '@ionic/vue'
 import { createPinia } from 'pinia'
 import { i18n, applyLanguage } from './i18n'
@@ -39,7 +40,9 @@ async function bootstrap() {
   const settingsStore = useSettingsStore(pinia)
   await settingsStore.init()
   await applyLanguage(settingsStore.settings.language)
+  watchTheme(() => settingsStore.settings.theme)
   await router.isReady()
   app.mount('#app')
 }
 void bootstrap()
+

@@ -5,7 +5,7 @@ type Clock = {
   later: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
   cancel: (timer: ReturnType<typeof setTimeout>) => void
 }
-const clock: Clock = { now: () => Date.now(), later: (fn, ms) => setTimeout(fn, ms), cancel: clearTimeout }
+const clock: Clock = { now: () => Date.now(), later: (fn, ms) => setTimeout(fn, ms), cancel: timer => clearTimeout(timer) }
 
 /** Owns exactly one subscription/retry per relay. Reopen with the original history
  * window: advancing since to lastEmitted would lose NIP-17's backdated gift wraps. */
@@ -13,7 +13,7 @@ export class DmRelayRecovery {
   private stopped = false
   private entries = new Map<string, {
     epoch: number; failures: number; openedAt: number; sub?: Closer
-    timer?: ReturnType<typeof setTimeout>
+    timer?: ReturnType<typeof setTimeout>; retryAt?: number
   }>()
   constructor(
     relays: string[],
@@ -29,12 +29,14 @@ export class DmRelayRecovery {
   private connect(relay: string) {
     const entry = this.entries.get(relay)!
     if (this.stopped) return
-    if (entry.timer !== undefined) this.time.cancel(entry.timer)
+    const timer = entry.timer
     entry.timer = undefined
+    entry.retryAt = undefined
+    if (timer !== undefined) this.time.cancel(timer)
     const epoch = ++entry.epoch
     const old = entry.sub
     entry.sub = undefined
-    old?.close()
+    try { old?.close() } catch (error) { this.report(relay, 'close_error', String(error)) }
     entry.openedAt = this.time.now()
     const current = () => !this.stopped && entry.epoch === epoch
     const failed = (reason: string) => {
@@ -43,13 +45,21 @@ export class DmRelayRecovery {
       entry.epoch++
       const old = entry.sub
       entry.sub = undefined
-      old?.close()
+      try { old?.close() } catch (error) { this.report(relay, 'close_error', String(error)) }
       if (this.time.now() - entry.openedAt >= 30_000) entry.failures = 0
       entry.failures = Math.min(entry.failures + 1, 6)
       const delay = Math.min(2_000 * 2 ** (entry.failures - 1), 60_000)
       this.report(relay, 'closed', reason.slice(0, 200))
       this.report(relay, 'retry_scheduled', `attempt=${entry.failures} delayMs=${delay}`)
-      entry.timer = this.time.later(() => this.connect(relay), delay)
+      entry.retryAt = this.time.now() + delay
+      entry.timer = this.time.later(() => {
+        if (this.stopped || entry.epoch !== epoch + 1) return
+        // The timer has already fired. Clear its ownership before reopening.
+        entry.timer = undefined
+        entry.retryAt = undefined
+        this.report(relay, 'retry_fired', '')
+        this.connect(relay)
+      }, delay)
     }
     this.report(relay, 'subscribe_requested', `attempt=${entry.failures + 1}`)
     try {
@@ -67,7 +77,11 @@ export class DmRelayRecovery {
     if (this.stopped) return
     for (const [relay, entry] of this.entries) {
       // Resume/online can arrive together. Never bypass a failed relay's backoff.
-      if (entry.timer !== undefined || this.time.now() - entry.openedAt < 15_000) continue
+      if (entry.timer !== undefined) {
+        // A suspended WebView may resume after the timer was due. Recover without
+        // letting a late callback create a second subscription.
+        if (this.time.now() < (entry.retryAt ?? Infinity)) continue
+      } else if (this.time.now() - entry.openedAt < 15_000) continue
       this.report(relay, 'refresh', reason)
       this.connect(relay)
     }
@@ -76,9 +90,11 @@ export class DmRelayRecovery {
     this.stopped = true
     for (const entry of this.entries.values()) {
       entry.epoch++
-      if (entry.timer !== undefined) this.time.cancel(entry.timer)
+      const timer = entry.timer
       entry.timer = undefined
-      entry.sub?.close()
+      entry.retryAt = undefined
+      if (timer !== undefined) this.time.cancel(timer)
+      try { entry.sub?.close() } catch { /* continue closing other relays */ }
       entry.sub = undefined
     }
   }

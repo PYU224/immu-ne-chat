@@ -6,3 +6,5 @@ export { Preferences, __reset, __store } from '../social/stubs/preferences.js'
 export { connectionLedger } from '../../src/services/connectionLedger'
 
 export { DmRelayRecovery } from '../../src/services/dmRelayRecovery'
+
+export { openDmSubscription } from '../../src/services/dmSubscription'

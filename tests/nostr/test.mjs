@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { generateSecretKey, getPublicKey, getEventHash, finalizeEvent, nip19 } from 'nostr-tools'
-import { connectionLedger, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
+import { connectionLedger, openDmSubscription, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
 const key = () => { const sk = generateSecretKey(); return { privateKey: Buffer.from(sk).toString('hex'), publicKey: getPublicKey(sk), handle: 'test', displayName: 'Test', createdAt: Date.now() } }
 const a = key(), b = key(), c = key()
 const bytes = account => Buffer.from(account.privateKey, 'hex')
@@ -87,6 +87,48 @@ function wrap(sender, receiver, text, mutate = () => {}) {
   assert.equal(timers.size,1)
   sync.close();advance(60000);assert.equal(syncCalls,1)
   console.log('PASS DM recovery: partial failures, exponential backoff/cap, stale callbacks, resume coalescing, close and synchronous errors')
+}
+
+
+// Both standard and ERROR-prefixed AUTH challenges must reopen an owned subscription.
+for (const reason of ['auth-required: authenticate', 'ERROR: auth-required: requested filter requires authentication']) {
+  const subs=[], stages=[], closed=[]
+  let auths=0, deliveries=0, finishAuth
+  const pool={
+    subscribeMany(_relays,_filter,handlers) { const s={handlers,closed:false,close(){this.closed=true}};subs.push(s);return s },
+    async ensureRelay() { return {async auth(sign) {auths++;await sign({kind:22242,created_at:1,tags:[],content:''})}} },
+  }
+  const open=()=>openDmSubscription(pool,'wss://auth.example',{kinds:[1059]},e=>finalizeEvent(e,bytes(b)),
+    {current:()=>true,closed:r=>closed.push(r),eose(){}},async()=>{deliveries++},s=>stages.push(s))
+  const owned=open()
+  subs[0].handlers.onclose([reason])
+  await new Promise(setImmediate)
+  assert.equal(auths,1);assert.equal(subs.length,2)
+  assert.equal(subs[0].handlers.onauth,undefined,'library auto-auth must remain disabled')
+  await subs[0].handlers.onevent({});await subs[1].handlers.onevent({})
+  assert.equal(deliveries,1,'only current authenticated subscription delivers')
+  owned.close();assert(subs[1].closed,'closer owns the post-AUTH subscription')
+  pool.ensureRelay=async()=>({auth:()=>new Promise(resolve=>{finishAuth=resolve})})
+  const abandoned=open();subs.at(-1).handlers.onclose([reason]);await new Promise(setImmediate)
+  const count=subs.length;abandoned.close();finishAuth();await new Promise(setImmediate)
+  assert.equal(subs.length,count,'late AUTH completion cannot resurrect disabled session')
+  pool.ensureRelay=async()=>({auth:async()=>{throw Error('denied')}})
+  const denied=open();subs.at(-1).handlers.onclose([reason]);await new Promise(setImmediate)
+  assert.match(closed.at(-1),/auth failed/);denied.close()
+  assert(stages.includes('auth_completed'))
+}
+console.log('PASS DM AUTH: both reason formats, post-auth ownership, late completion and auth failure')
+
+// Timers throttled while asleep must not block resume or create a duplicate later.
+{
+  let now=0, callback, cancellations=0
+  const opens=[]
+  const recovery=new DmRelayRecovery(['a'],(_r,h)=>{opens.push(h);return{close(){}}},()=>{},
+    {now:()=>now,later:fn=>{callback=fn;return 1},cancel:()=>{cancellations++}})
+  opens[0].closed('offline');now=30000
+  recovery.refresh('app_resume');assert.equal(opens.length,2);assert.equal(cancellations,1)
+  callback();assert.equal(opens.length,2,'late browser timer cannot duplicate resume recovery')
+  recovery.close()
 }
 
 try {
@@ -207,6 +249,22 @@ try {
   recovered.service.recoverDMs('app_resume')
   assert.equal(deliveries,1,'local-only mode drops old Nostr callbacks')
   console.log('PASS DM recovery integration: per-relay history, duplicates and disabled mode')
+
+  const edited=setup(b)
+  edited.service.subscribeDMs(0,async()=>{})
+  await new Promise(setImmediate)
+  const oldSubs=edited.subscriptions.filter(s=>s.filter.kinds[0]===1059)
+  edited.service.setRelays(['wss://new-inbox.example'])
+  await new Promise(setImmediate)
+  assert(oldSubs.every(s=>s.closed),'changing relays closes previous receiver subscriptions')
+  assert(edited.subscriptions.some(s=>s.filter.kinds[0]===1059 && s.relays.includes('wss://new-inbox.example') && !s.closed))
+  assert(edited.published.some(p=>p.event.kind===10050 && p.event.tags.some(t=>t[1]==='wss://new-inbox.example')))
+  const subCount=edited.subscriptions.length
+  edited.service.setRelays(['wss://new-inbox.example'])
+  await new Promise(setImmediate)
+  assert.equal(edited.subscriptions.length,subCount,'duplicate watchers do not reopen subscriptions')
+  console.log('PASS relay settings: live receiver replacement, inbox-list publication, no-op repeated update')
+
 
 } finally {
   for (const service of services) { service.destroy(); clearTimeout(service._seenWrapSaveTimer) }

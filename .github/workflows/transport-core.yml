@@ -40,6 +40,12 @@ jobs:
       - name: Run JavaScript regression tests
         run: npm test
 
+      - name: Run Chromium timer and settings regression tests
+        run: |
+          npm install --prefix "$RUNNER_TEMP/immunechat-browser" --no-package-lock --ignore-scripts playwright@1.51.1
+          node "$RUNNER_TEMP/immunechat-browser/node_modules/playwright/cli.js" install --with-deps chromium
+          PLAYWRIGHT_MODULE_PATH="$RUNNER_TEMP/immunechat-browser/node_modules/playwright" npm run test:browser
+
       - name: Cache Kotlin test compiler
         uses: actions/cache@v6
         with:
@@ -67,3 +73,4 @@ jobs:
           name: immunechat-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+

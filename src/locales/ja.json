@@ -83,7 +83,13 @@
     "log_retention": "ログ保持期間 ({days}日)",
     "about": "このアプリについて",
     "version": "バージョン {version}",
-    "license": "ライセンス"
+    "license": "ライセンス",
+    "theme": "配色",
+    "theme_system": "端末の設定に従う",
+    "theme_light": "ライト",
+    "theme_dark": "ダーク",
+    "save_failed": "設定を保存できませんでした。もう一度お試しください。",
+    "log_retention_scope": "診断ログが対象で、会話は削除しません。期限なしでもアプリは直近10セッション、ネイティブ診断は直近1,000件までです。"
   },
   "onboarding": {
     "title": "Immu(ne)Chatへようこそ",
@@ -307,7 +313,7 @@
     "nostr_relays_carry_internet_messages_changes_take": "メッセージの送受信に使うNostrリレーです。変更はすぐ反映されます(アプリの再起動は不要)。 空にするとデフォルトのリレーが自動的に使われます。",
     "using_default_relays_because_none_are_configured": "未設定のためデフォルトの{p0}個のリレーを使用中",
     "restore_default_relays": "デフォルトのリレーに戻す",
-    "enter_a_url_starting_with_wss_or": "wss:// または ws:// で始まるURLを入力してください",
+    "enter_a_url_starting_with_wss_or": "認証情報や # を含まない、有効な wss:// リレーURLを入力してください。",
     "default_relays_restored": "デフォルトのリレーに戻しました",
     "display": "表示",
     "transports": "通信経路",
@@ -363,7 +369,7 @@
     "tor_host": "Torホスト",
     "tor_port": "Torポート",
     "data": "データ",
-    "log_retention_days": "ログ保持期間 ({p0}日)",
+    "log_retention_days": "診断ログの保存期限 ({p0}日)",
     "30_days": "30日",
     "90_days": "90日",
     "180_days": "180日",

@@ -1,13 +1,13 @@
 {
   "name": "immunechat",
-  "version": "0.1.0-alpha.20",
+  "version": "0.1.0-alpha.21",
   "private": true,
   "scripts": {
     "dev": "vite",
     "build": "node node_modules/vue-tsc/bin/vue-tsc.js --noEmit && node node_modules/vite/bin/vite.js build",
     "preview": "vite preview",
     "test:nostr": "node tests/nostr/build.mjs && node tests/nostr/test.mjs",
-    "test": "npm run test:nostr && npm run test:social && npm run test:transport-policy && npm run test:ble && npm run test:aware && npm run test:aware-lifecycle && npm run test:attachment-crypto && npm run test:attachment-cancellation && npm run test:localization && npm run test:connections",
+    "test": "npm run test:nostr && npm run test:social && npm run test:transport-policy && npm run test:ble && npm run test:aware && npm run test:aware-lifecycle && npm run test:attachment-crypto && npm run test:attachment-cancellation && npm run test:localization && npm run test:connections && npm run test:settings",
     "test:social": "node tests/social/build.mjs && node tests/social/social.test.mjs",
     "test:transport-policy": "node tests/transport-policy/build.mjs && node tests/transport-policy/transportPolicy.test.mjs && node tests/transport-policy/ble-send.test.mjs",
     "lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix --ignore-path .gitignore",
@@ -20,7 +20,9 @@
     "test:attachment-crypto": "node tests/attachment-crypto/build.mjs && node tests/attachment-crypto/attachmentCrypto.test.mjs",
     "test:attachment-cancellation": "node tests/attachment-cancellation/test.mjs",
     "test:localization": "node tests/localization/test.mjs",
-    "test:connections": "node tests/connections/test.mjs"
+    "test:connections": "node tests/connections/test.mjs",
+    "test:settings": "node tests/settings/test.mjs && node tests/settings/log-retention.mjs",
+    "test:browser": "node tests/settings/browser.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^8.0.0",

@@ -6,6 +6,7 @@
 import { Device } from '@capacitor/device'
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem'
 import { BleMesh } from '../../ble-mesh-plugin/src/index'
+import { expiredLogFile, logCutoff } from './logRetention'
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | 'SUCCESS'
 export type LogTag = 'BLE' | 'GATT' | 'NOSTR' | 'WIFI' | 'WIFI_AWARE' | 'WIFI_DIRECT' | 'TRANSPORT' | 'POLICY' | 'DB' | 'APP' | 'PERM' | 'E2EE' | 'DIAG'
@@ -80,6 +81,15 @@ class DebugLogger {
   private persistInFlight: Promise<void> | null = null
   private sessionFileInitialized = false
   private persistentRestoreCompleted = false
+  private retentionDays = 30
+
+  setRetentionDays(days: number): void {
+    this.retentionDays = days
+    const cutoff = logCutoff(days)
+    this.entries = this.entries.filter(entry => entry.ts >= cutoff)
+    this.listeners.forEach(fn => fn())
+    void this.prunePersistentLogs()
+  }
 
   /** 環境情報（ログ先頭に付与） */
   private envInfo: DeviceEnvInfo | null = null
@@ -277,7 +287,10 @@ class DebugLogger {
         const raw = typeof read.data === 'string' ? read.data : ''
         for (const line of raw.split('\n')) {
           if (!line.trim()) continue
-          try { restored.push(JSON.parse(line) as LogEntry) } catch { /* 壊れた末尾行 */ }
+          try {
+            const entry = JSON.parse(line) as LogEntry
+            if (entry.ts >= logCutoff(this.retentionDays)) restored.push(entry)
+          } catch { /* 壊れた末尾行 */ }
         }
       }
       if (restored.length > 0) {
@@ -318,10 +331,26 @@ class DebugLogger {
   private async prunePersistentLogs(): Promise<void> {
     try {
       const dir = await Filesystem.readdir({ path: '', directory: Directory.Cache })
-      const old = dir.files.map(f => f.name)
+      const files = dir.files.map(f => f.name)
         .filter(name => name.startsWith(SESSION_FILE_PREFIX) && name.endsWith('.ndjson'))
-        .sort().slice(0, -PERSISTENT_SESSION_LIMIT)
-      await Promise.all(old.map(path => Filesystem.deleteFile({ path, directory: Directory.Cache })))
+        .sort()
+      const countExpired = new Set(files.slice(0, -PERSISTENT_SESSION_LIMIT))
+      const cutoff = logCutoff(this.retentionDays)
+      for (const path of files) {
+        if (path === this.sessionFile) continue
+        if (countExpired.has(path)) {
+          await Filesystem.deleteFile({ path, directory: Directory.Cache })
+        } else if (expiredLogFile(path, cutoff)) {
+          // A long-running session can contain recent entries despite its old name.
+          const read = await Filesystem.readFile({ path, directory: Directory.Cache, encoding: Encoding.UTF8 })
+          const raw = typeof read.data === 'string' ? read.data : ''
+          const kept = raw.split('\n').filter(line => {
+            try { return JSON.parse(line).ts >= cutoff } catch { return false }
+          })
+          if (kept.length === 0) await Filesystem.deleteFile({ path, directory: Directory.Cache })
+          else await Filesystem.writeFile({ path, data: kept.join('\n') + '\n', directory: Directory.Cache, encoding: Encoding.UTF8 })
+        }
+      }
     } catch { /* Cache未作成などは次回に再試行 */ }
   }
 
@@ -350,13 +379,14 @@ class DebugLogger {
     return JSON.stringify(output, null, 2)
   }
 
-  /** 再起動前を含む直近3セッションと診断スナップショットをまとめる。 */
+  /** 再起動前を含む直近10セッションと診断スナップショットをまとめる。 */
   async exportFullJSON(diagnostics: Record<string, unknown> = {}): Promise<string> {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer)
       this.persistTimer = null
     }
     await this.flushPersistent()
+    await this.prunePersistentLogs()
     try {
       diagnostics.nativeBackground = await BleMesh.getBackgroundDiagnostics()
     } catch (e) {
@@ -376,12 +406,15 @@ class DebugLogger {
         const raw = typeof read.data === 'string' ? read.data : ''
         for (const line of raw.split('\n')) {
           if (!line.trim()) continue
-          try { collected.push(JSON.parse(line) as LogEntry) } catch { /* 壊れた末尾行だけ無視 */ }
+          try {
+            const entry = JSON.parse(line) as LogEntry
+            if (entry.ts >= logCutoff(this.retentionDays)) collected.push(entry)
+          } catch { /* 壊れた末尾行だけ無視 */ }
         }
       }
     } catch (e) {
       diagnostics.persistentLogReadError = String(e)
-      collected.push(...this.entries)
+      collected.push(...this.entries.filter(entry => entry.ts >= logCutoff(this.retentionDays)))
     }
     return JSON.stringify({
       _env: this.envInfo ?? { note: 'collectEnvInfo() was not called' },
@@ -406,3 +439,4 @@ class DebugLogger {
 }
 
 export const debugLogger = new DebugLogger()
+

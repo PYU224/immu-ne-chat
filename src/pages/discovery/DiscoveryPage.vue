@@ -218,7 +218,10 @@ const conversationsStore = useConversationsStore()
 const enabledRoutes = computed(() => transportPolicy.snapshot().enabled)
 
 const peers = ref<Map<string, NearbyPeer>>(new Map())
-const discoveryRange = ref<number>(settingsStore.settings.discoveryRangeKm ?? 10)
+const discoveryRange = computed({
+  get: () => settingsStore.settings.discoveryRangeKm ?? 10,
+  set: value => { settingsStore.settings.discoveryRangeKm = value },
+})
 const showRequestModal = ref(false)
 const selectedPeer = ref<NearbyPeer | null>(null)
 const requestSending = ref(false)
@@ -627,7 +630,11 @@ async function refresh(event: { target: { complete: () => void } }) {
 }
 
 async function onRangeChange() {
-  await settingsStore.update({ discoveryRangeKm: discoveryRange.value })
+  try { await settingsStore.save() }
+  catch (error) {
+    debugLogger.error('APP', 'settings_save_failed', String(error))
+    ;(await toastController.create({ message: t('settings.save_failed'), duration: 4000, color: 'danger' })).present()
+  }
 }
 
 // ── 自動更新 ──

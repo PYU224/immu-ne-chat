@@ -723,7 +723,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       content: existing?.content ?? msg.content,
       attachments: existing?.attachments ?? msg.attachments ?? [],
       sentAt: existing?.sentAt ?? now,
-      expiresAt: Math.max(existing?.expiresAt ?? 0, now + _pendingRetentionMs),
+      expiresAt: Math.max(existing?.expiresAt ?? 0, Math.min(Number.MAX_SAFE_INTEGER, now + _pendingRetentionMs)),
     })
     await _saveAckWaiting()
     debugLogger.warn('APP', `markSendFailed: kept ${messageId.slice(0,16)} in outbox`, `retentionMs=${_pendingRetentionMs}`)

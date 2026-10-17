@@ -18,8 +18,12 @@
           </ion-select>
         </ion-item>
         <ion-item>
-          <ion-label>{{ t('settings.dark_mode') }}</ion-label>
-          <ion-toggle v-model="settings.darkMode" @ionChange="onDarkModeChange" slot="end" />
+          <ion-label>{{ t('settings.theme') }}</ion-label>
+          <ion-select v-model="settings.theme" @ionChange="save" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
+            <ion-select-option value="system">{{ t('settings.theme_system') }}</ion-select-option>
+            <ion-select-option value="light">{{ t('settings.theme_light') }}</ion-select-option>
+            <ion-select-option value="dark">{{ t('settings.theme_dark') }}</ion-select-option>
+          </ion-select>
         </ion-item>
       </ion-list>
 
@@ -185,7 +189,7 @@
       <ion-list-header><ion-label> {{ t('ui.data') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label> {{ t('ui.log_retention_days', { p0: settings.logRetentionDays ?? 30 }) }} </ion-label>
+          <ion-label> {{ t('ui.log_retention_days', { p0: settings.logRetentionDays ?? 30 }) }}<p>{{ t('settings.log_retention_scope') }}</p> </ion-label>
           <ion-select v-model="settings.logRetentionDays" @ionChange="save" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
             <ion-select-option :value="30"> {{ t('ui.30_days') }} </ion-select-option>
             <ion-select-option :value="90"> {{ t('ui.90_days') }} </ion-select-option>
@@ -236,7 +240,7 @@
 
 <script setup lang="ts">
 import {
-  IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
+  toastController, IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
   IonList, IonListHeader, IonItem, IonLabel, IonInput,
   IonToggle, IonSelect, IonSelectOption, IonRange,
   IonIcon, IonNote, IonBadge, IonButton,
@@ -265,13 +269,14 @@ const accountStore = useAccountStore()
 const conversationsStore = useConversationsStore()
 const { settings } = storeToRefs(settingsStore)
 
-// 接続通知トグル（undefined → true をデフォルトとして扱う）
-const connectionNotificationsEnabled = ref<boolean>(
-  settings.value.connectionNotificationsEnabled !== false
-)
-const messageNotificationsEnabled = ref<boolean>(
-  settings.value.messageNotificationsEnabled !== false
-)
+const connectionNotificationsEnabled = computed({
+  get: () => settings.value.connectionNotificationsEnabled !== false,
+  set: value => { settings.value.connectionNotificationsEnabled = value },
+})
+const messageNotificationsEnabled = computed({
+  get: () => settings.value.messageNotificationsEnabled !== false,
+  set: value => { settings.value.messageNotificationsEnabled = value },
+})
 const isSyncing = ref(false)
 const isPublishing = ref(false)
 const enabledRoutes = computed(() => routesForMode(settings.value.transportMode))
@@ -284,17 +289,19 @@ const transportModeDescription = computed(() => ({
   'nostr-only': t('ui.start_send_and_receive_using_nostr_only'),
 }[settings.value.transportMode ?? 'auto']))
 
-onMounted(() => {
-  connectionNotificationsEnabled.value = settings.value.connectionNotificationsEnabled !== false
-  messageNotificationsEnabled.value = settings.value.messageNotificationsEnabled !== false
-})
-
-async function save() {
-  await settingsStore.save()
+async function save(): Promise<boolean> {
+  try {
+    await settingsStore.save()
+    return true
+  } catch (error) {
+    debugLogger.error('APP', 'settings_save_failed', String(error))
+    ;(await toastController.create({ message: t('settings.save_failed'), duration: 4000, color: 'danger' })).present()
+    return false
+  }
 }
 
 async function onTransportModeChange() {
-  await save()
+  if (!await save()) return
   const snapshot = transportPolicy.configure(settings.value.transportMode, 'settings')
   debugLogger.info('POLICY', '通信モード変更を適用', JSON.stringify(snapshot))
 
@@ -311,22 +318,17 @@ async function onTransportModeChange() {
   window.location.reload()
 }
 
-function onDarkModeChange() {
-  document.documentElement.classList.toggle('ion-palette-dark', !!settings.value.darkMode)
-  save()
-}
-
 async function onLanguageChange() {
-  await save()
+  if (!await save()) return
   await applyLanguage(settings.value.language)
 }
 
 async function onConnectionNotifChange() {
-  await settingsStore.update({ connectionNotificationsEnabled: connectionNotificationsEnabled.value })
+  await save()
 }
 
 async function onMessageNotifChange() {
-  await settingsStore.update({ messageNotificationsEnabled: messageNotificationsEnabled.value })
+  await save()
 }
 
 function editRelays() {
@@ -408,3 +410,4 @@ function openDebugLog() {
   opacity: 1;
 }
 </style>
+
