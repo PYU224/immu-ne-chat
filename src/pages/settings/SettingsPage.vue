@@ -189,7 +189,7 @@
       <ion-list-header><ion-label> {{ t('ui.data') }} </ion-label></ion-list-header>
       <ion-list>
         <ion-item>
-          <ion-label> {{ t('ui.log_retention_days', { p0: settings.logRetentionDays ?? 30 }) }}<p>{{ t('settings.log_retention_scope') }}</p> </ion-label>
+          <ion-label class="ion-text-wrap"> {{ t('ui.log_retention_days', { p0: settings.logRetentionDays ?? 30 }) }}<p>{{ t('settings.log_retention_scope') }}</p> </ion-label>
           <ion-select v-model="settings.logRetentionDays" @ionChange="save" slot="end" :cancel-text="t('common.cancel')" :ok-text="t('common.ok')">
             <ion-select-option :value="30"> {{ t('ui.30_days') }} </ion-select-option>
             <ion-select-option :value="90"> {{ t('ui.90_days') }} </ion-select-option>
@@ -246,7 +246,7 @@ import {
   IonIcon, IonNote, IonBadge, IonButton,
 } from '@ionic/vue'
 import { chevronForwardOutline, terminalOutline, syncOutline, cloudUploadOutline, hourglassOutline } from 'ionicons/icons'
-import { ref, onMounted } from 'vue'
+import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useSettingsStore } from '@/stores/settings'
 import { useRouter } from 'vue-router'

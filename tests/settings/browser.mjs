@@ -15,23 +15,31 @@ const result = await build({stdin:{contents:`
     watchTheme(()=>store.settings.theme);
     Object.assign(window,{testStore:store,DmRelayRecovery,ready:true});
   })();`,resolveDir:process.cwd(),loader:'ts'},bundle:true,format:'iife',platform:'browser',write:false,plugins:[boundaries(true)]})
-const css = await readFile('src/assets/theme/variables.css','utf8')
+let css = await readFile('src/assets/theme/variables.css','utf8')
+for (const file of ['src/pages/chat/ChatPage.vue','src/pages/TabsPage.vue']) {
+  const source=await readFile(file,'utf8')
+  css += [...source.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map(m=>m[1]).join('\n')
+}
 const browser = await chromium.launch({headless:true})
 try {
   const page = await browser.newPage({colorScheme:'dark'})
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
-  await page.route('https://settings.test/**', route=>route.fulfill({contentType:'text/html',body:`<!doctype html><style>${css}</style><script>${result.outputFiles[0].text}</script>`}))
+  await page.route('https://settings.test/**', route=>route.fulfill({contentType:'text/html',body:`<!doctype html><style>${css}</style><div class="message-bubble me">message</div><div class="input-row">input</div><script>${result.outputFiles[0].text}</script>`}))
   await page.goto('https://settings.test/');await page.waitForFunction(()=>window.ready)
   assert.equal(await page.evaluate(()=>document.documentElement.classList.contains('ion-palette-dark')),true)
   await page.evaluate(()=>window.testStore.update({theme:'light'}))
   await page.reload();await page.waitForFunction(()=>window.ready)
   assert.equal(await page.evaluate(()=>document.documentElement.classList.contains('ion-palette-dark')),false,'saved light overrides a dark OS after reload')
   assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--ion-background-color').trim()),'#f5f5f5')
+  assert.equal(await page.locator('.message-bubble').evaluate(el=>getComputedStyle(el).color),'rgb(33, 33, 33)')
+  assert.equal(await page.locator('.input-row').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(255, 255, 255)')
   await page.emulateMedia({colorScheme:'light'})
   await page.evaluate(()=>window.testStore.update({theme:'dark'}))
   await page.reload();await page.waitForFunction(()=>window.ready)
   assert.equal(await page.evaluate(()=>document.documentElement.classList.contains('ion-palette-dark')),true,'saved dark overrides a light OS after reload')
   assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--ion-background-color').trim()),'#121212')
+  assert.equal(await page.locator('.message-bubble').evaluate(el=>getComputedStyle(el).color),'rgb(224, 224, 224)')
+  assert.equal(await page.locator('.input-row').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(30, 30, 30)')
   await page.evaluate(()=>window.testStore.update({theme:'system'}))
   await page.waitForFunction(()=>!document.documentElement.classList.contains('ion-palette-dark'))
   await page.emulateMedia({colorScheme:'dark'})
