@@ -55,13 +55,10 @@ const totalUnread = computed<number>(() =>
 <style>
 /* Androidナビゲーションバーの背景色をタブバーに合わせる */
 ion-tab-bar {
-  --background: #1c1c1e;
-  --color: rgba(255,255,255,0.55);
-  --color-selected: #ffffff;
+  --background: var(--ion-toolbar-background);
+  --color: rgba(var(--ion-text-color-rgb),0.65);
+  --color-selected: var(--ion-text-color);
   --border: 1px solid var(--ion-color-light-shade);
 }
-/* ライトモードでのシステムナビゲーションバー対応 */
-:root {
-  color-scheme: light dark;
-}
 </style>
+

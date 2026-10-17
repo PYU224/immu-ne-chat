@@ -66,6 +66,7 @@ import type { PluginListenerHandle } from '@capacitor/core'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useSettingsStore } from '@/stores/settings'
+import { pendingRetentionMs } from '@/services/settingsRules'
 import { useConversationsStore } from '@/stores/conversations'
 import { nostrService, type ConnectRequestPayload } from '@/services/nostrService'
 import { LocalNotifications } from '@capacitor/local-notifications'
@@ -788,6 +789,15 @@ onMounted(async () => {
   })
 })
 
+// Apply saved settings at mount and after edits; no transport reinitialization
+// is needed for notification policy, retention, or a relay-list change.
+watch(() => settingsStore.settings.messagePendingHours,
+  hours => conversationsStore.setPendingRetention(pendingRetentionMs(hours)), { immediate: true })
+watch(() => settingsStore.settings.nostrRelays,
+  relays => nostrService.setRelays(relays ?? []), { deep: true, immediate: true })
+watch(() => settingsStore.settings.logRetentionDays,
+  days => debugLogger.setRetentionDays(days ?? 30), { immediate: true })
+
 // ── アカウント取得後の初期化処理（onMountedと遅延両方から呼ばれる） ──
 async function initializeWithAccount(acc: any) {
     if (initializedAccountPubkey === acc.publicKey) return
@@ -947,18 +957,6 @@ async function initializeWithAccount(acc: any) {
 
     // ── WiFi Aware 初期化（対応機種のみ） ──
     const myPeerId = acc.publicKey
-
-    // 保留メッセージの保持時間を設定値から適用する。
-    // 以前はWiFi Aware初期化ブロックの中にあり、WiFi Aware非対応機や
-    // 初期化に失敗した場合に設定が一切反映されないバグがあったため、ここに移動して
-    // トランスポートの対応状況に関わらず必ず適用されるようにする。
-    // また、messagePendingHours === null (「無期限」) は仕様上「ずっと保持する」の意味だが、
-    // 以前のコードは誤って 0ms (「保留しない」) に変換してしまっていたため修正した。
-    // Infinityを使うとPreferencesへの保存時にJSON.stringifyでnullになり期限切れ扱いされて
-    // しまうため、JSONに安全な大きな有限値(Number.MAX_SAFE_INTEGER)を「実質無期限」として使う。
-    const pendingH = settingsStore.settings.messagePendingHours
-    const pendingMs = pendingH === null ? Number.MAX_SAFE_INTEGER : (pendingH ?? 24) * 3600000
-    conversationsStore.setPendingRetention(pendingMs)
 
     if (transportPolicy.isAllowed('aware')) try {
       const myPeerId = acc.publicKey

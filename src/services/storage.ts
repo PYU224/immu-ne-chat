@@ -4,6 +4,7 @@
  * メッセージ・コンタクト・設定・アカウントを管理
  */
 import { initialLanguage } from './language'
+import { normalizeSettings } from './settingsRules'
 import { Preferences } from '@capacitor/preferences'
 import { SecureKey } from '@/plugins/SecureKey'
 import {
@@ -125,9 +126,9 @@ export async function deleteAccount(): Promise<void> {
 export const DEFAULT_SETTINGS: AppSettings = {
   language: 'en',
   theme: 'system',
-  darkMode: false,
+  deviceSyncInterval: 'off',
   nostrDiscoveryRadius: 10,
-  discoveryRangeKm: 0.15,
+  discoveryRangeKm: 10,
   nostrRelays: [
     'wss://relay.damus.io',
     'wss://nos.lol',
@@ -157,22 +158,21 @@ const LEGACY_DEFAULT_RELAYS = new Set([
 export async function loadSettings(): Promise<AppSettings> {
   const saved = await getJson<Partial<AppSettings>>(KEYS.SETTINGS)
   const language = await initialLanguage(saved?.language)
-  const merged = { ...DEFAULT_SETTINGS, ...saved, language }
-  if (saved?.language !== language) await setJson(KEYS.SETTINGS, merged)
+  const merged = normalizeSettings({ ...DEFAULT_SETTINGS, ...saved, language })
   // 2026-07-19: 保存済みリレーリストが「旧デフォルトそのまま」なら
   // 新デフォルトへ差し替える(手動編集済みリストには触らない)
   const savedRelays = saved?.nostrRelays
   if (savedRelays && savedRelays.length === LEGACY_DEFAULT_RELAYS.size &&
       savedRelays.every(r => LEGACY_DEFAULT_RELAYS.has(r))) {
     merged.nostrRelays = [...(DEFAULT_SETTINGS.nostrRelays ?? [])]
-    await setJson(KEYS.SETTINGS, merged)
     console.info('loadSettings: legacy default relay list upgraded')
   }
+  if (JSON.stringify(saved) !== JSON.stringify(merged)) await setJson(KEYS.SETTINGS, merged)
   return merged
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
-  return setJson(KEYS.SETTINGS, settings)
+  return setJson(KEYS.SETTINGS, normalizeSettings(settings))
 }
 
 // ============================================================
@@ -275,3 +275,4 @@ export async function exportConversationAsMarkdown(
   }
   return lines.join('\n')
 }
+

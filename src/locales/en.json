@@ -83,7 +83,13 @@
     "log_retention": "Log retention ({days} days)",
     "about": "About",
     "version": "Version {version}",
-    "license": "License"
+    "license": "License",
+    "theme": "Theme",
+    "theme_system": "Follow system",
+    "theme_light": "Light",
+    "theme_dark": "Dark",
+    "save_failed": "Settings could not be saved. Please try again.",
+    "log_retention_scope": "Diagnostic logs only; conversations are not deleted. Limits of 10 app sessions and 1,000 native events also apply, even with no expiry."
   },
   "onboarding": {
     "title": "Welcome to Immu(ne)Chat",
@@ -307,7 +313,7 @@
     "nostr_relays_carry_internet_messages_changes_take": "Nostr relays carry internet messages. Changes take effect immediately, without restarting the app. An empty list uses the default relays.",
     "using_default_relays_because_none_are_configured": "Using {p0} default relays because none are configured",
     "restore_default_relays": "Restore default relays",
-    "enter_a_url_starting_with_wss_or": "Enter a URL starting with wss:// or ws://",
+    "enter_a_url_starting_with_wss_or": "Enter a valid wss:// relay URL without credentials or a fragment.",
     "default_relays_restored": "Default relays restored",
     "display": "Display",
     "transports": "Transports",
@@ -363,7 +369,7 @@
     "tor_host": "Tor host",
     "tor_port": "Tor port",
     "data": "Data",
-    "log_retention_days": "Log retention ({p0} days)",
+    "log_retention_days": "Diagnostic log expiry ({p0} days)",
     "30_days": "30 days",
     "90_days": "90 days",
     "180_days": "180 days",

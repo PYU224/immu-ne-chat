@@ -23,6 +23,7 @@ object BackgroundDiagnostics {
     private val processSession = UUID.randomUUID().toString()
     private var helper: SQLiteOpenHelper? = null
     private var writeFailures = 0
+    private var lastPrunedAt = 0L
 
     private fun db(context: Context): SQLiteDatabase {
         if (helper == null) helper = object : SQLiteOpenHelper(
@@ -34,6 +35,30 @@ object BackgroundDiagnostics {
             override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
         }
         return helper!!.writableDatabase
+    }
+
+    /** Bounded metadata table only; never touch the inbox or conversation database. */
+    private fun pruneExpired(context: Context, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now >= lastPrunedAt && now - lastPrunedAt < 3_600_000L) return
+        val raw = context.getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE)
+            .getString("settings", null)
+        val days = try { JSONObject(raw ?: "{}").optInt("logRetentionDays", 30) }
+            catch (_: Exception) { 30 }
+        val safeDays = if (days in listOf(0, 30, 90, 180, 365)) days else 30
+        if (safeDays > 0) {
+            val database = db(context)
+            val cutoff = now - safeDays * 86_400_000L
+            val expired = mutableListOf<Long>()
+            database.rawQuery("SELECT id, data FROM events ORDER BY id", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val ts = JSONObject(cursor.getString(1)).optLong("ts", now)
+                    if (ts < cutoff) expired.add(cursor.getLong(0))
+                }
+            }
+            for (id in expired) database.delete("events", "id = ?", arrayOf(id.toString()))
+        }
+        lastPrunedAt = now
     }
 
     // IDs arriving from the radio are untrusted; do not accidentally log arbitrary text.
@@ -52,6 +77,7 @@ object BackgroundDiagnostics {
     fun record(context: Context, stage: String, transport: String = "native",
                messageId: String? = null, detail: String = "") {
         try {
+            pruneExpired(context)
             val event = JSONObject()
                 .put("ts", System.currentTimeMillis())
                 .put("elapsedRealtimeMs", SystemClock.elapsedRealtime())
@@ -121,6 +147,7 @@ object BackgroundDiagnostics {
         catch (e: Exception) { result.put("pendingBleInboxErrorType", e.javaClass.simpleName) }
         val events = JSONArray()
         try {
+            pruneExpired(context, force = true)
             db(context).rawQuery("SELECT id, data FROM events ORDER BY id", null).use { cursor ->
                 while (cursor.moveToNext()) events.put(JSONObject(cursor.getString(1)).put("sequence", cursor.getLong(0)))
             }
@@ -134,4 +161,5 @@ object BackgroundDiagnostics {
         writeFailures = 0
     }
 }
+
 

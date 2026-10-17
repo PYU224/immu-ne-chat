@@ -51,28 +51,32 @@ import {
   toastController,
 } from '@ionic/vue'
 import { trashOutline, addOutline } from 'ionicons/icons'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
+import { normalizeRelayHints } from '@/services/nostrContact'
 import { useSettingsStore } from '@/stores/settings'
-import { nostrService, DEFAULT_RELAYS } from '@/services/nostrService'
+import { DEFAULT_RELAYS } from '@/services/nostrService'
 
 const settingsStore = useSettingsStore()
-const relays = ref<string[]>([...(settingsStore.settings.nostrRelays ?? [])])
+const relays = computed({
+  get: () => settingsStore.settings.nostrRelays ?? [],
+  set: value => { settingsStore.settings.nostrRelays = value },
+})
 const newRelayUrl = ref('')
 
-function isValidRelayUrl(url: string): boolean {
-  return /^wss?:\/\/.+/i.test(url.trim())
-}
-
-/** 設定を保存し、再起動なしで即座に反映されるよう実行中のNostrServiceにも渡す */
-async function persist() {
-  await settingsStore.update({ nostrRelays: [...relays.value] })
-  nostrService.setRelays(relays.value)
+/** Persist a snapshot; App.vue updates subscriptions from this same reactive value. */
+async function persist(): Promise<boolean> {
+  try { await settingsStore.save(); return true }
+  catch {
+    ;(await toastController.create({message:t('settings.save_failed'),duration:4000,color:'danger'})).present()
+    return false
+  }
 }
 
 async function addRelay() {
-  const url = newRelayUrl.value.trim().replace(/\/+$/, '')
-  if (!url) return
-  if (!isValidRelayUrl(url)) {
+  const input = newRelayUrl.value.trim()
+  if (!input) return
+  const url = normalizeRelayHints([input], 1)[0]
+  if (!url) {
     ;(await toastController.create({
       message: t('ui.enter_a_url_starting_with_wss_or'),
       duration: 2500, color: 'warning', position: 'top',
@@ -95,7 +99,7 @@ async function removeRelay(idx: number) {
 
 async function resetToDefault() {
   relays.value = [...DEFAULT_RELAYS]
-  await persist()
+  if (!await persist()) return
   ;(await toastController.create({
     message: t('ui.default_relays_restored'), duration: 1500, color: 'success', position: 'top',
   })).present()
@@ -110,3 +114,4 @@ async function resetToDefault() {
 .relay-url { font-family: monospace; font-size: 0.85rem; word-break: break-all; }
 .add-row { margin-top: 12px; }
 </style>
+

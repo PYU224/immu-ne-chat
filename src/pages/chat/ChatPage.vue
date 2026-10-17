@@ -1010,14 +1010,14 @@ onIonViewWillEnter(() => { void refreshPeerProfile() })
   overflow-wrap: anywhere;
 }
 .message-bubble.me {
-  background: #cce8ff;
+  background: var(--immu-bubble-me);
   border-bottom-right-radius: 3px;
-  color: #1a1a1a;
+  color: var(--ion-text-color);
 }
 .message-bubble.peer {
-  background: #f0f0f0;
+  background: var(--immu-bubble-peer);
   border-bottom-left-radius: 3px;
-  color: #1a1a1a;
+  color: var(--ion-text-color);
   box-shadow: 0 1px 2px rgba(0,0,0,0.08);
 }
 .message-content {
@@ -1050,9 +1050,9 @@ onIonViewWillEnter(() => { void refreshPeerProfile() })
   /* 長文のときはバブル幅に合わせて折り返さないよう */
   flex-shrink: 0;
 }
-.message-time { font-size: 10px; color: rgba(0,0,0,0.38); }
-.message-bubble.me .message-time { color: rgba(0,0,0,0.45); }
-.message-status { font-size: 10px; color: rgba(0,0,0,0.38); }
+.message-time { font-size: 10px; color: rgba(var(--ion-text-color-rgb),0.6); }
+.message-bubble.me .message-time { color: rgba(var(--ion-text-color-rgb),0.65); }
+.message-status { font-size: 10px; color: rgba(var(--ion-text-color-rgb),0.6); }
 .message-status.sending { color: #94a3b8; }
 .message-status.sent    { color: #64748b; }
 .message-status.pending { color: #f59e0b; }
@@ -1094,22 +1094,22 @@ onIonViewWillEnter(() => { void refreshPeerProfile() })
   padding-bottom: env(keyboard-inset-height, 0px);
   --padding-start: 0;
   --padding-end: 0;
-  --background: #1c1c1e;
-  --border-color: #3a3a3c;
+  --background: var(--ion-toolbar-background);
+  --border-color: var(--immu-border-color);
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
-ion-footer { background: #1c1c1e; }
+ion-footer { background: var(--ion-toolbar-background); }
 .input-row {
   display: flex;
   align-items: center;
   gap: 4px;
   padding: 6px 8px;
-  background: #1c1c1e;
+  background: var(--ion-toolbar-background);
 }
 .message-input {
   flex: 1;
-  --background: #2c2c2e;
-  --color: #ffffff;
+  --background: var(--ion-background-color);
+  --color: var(--ion-text-color);
   --placeholder-color: #8e8e93;
   --border-radius: 20px;
   --padding-start: 14px;
@@ -1117,7 +1117,7 @@ ion-footer { background: #1c1c1e; }
   --padding-top: 8px;
   --padding-bottom: 8px;
   min-width: 0;
-  border: 1px solid #3a3a3c;
+  border: 1px solid var(--immu-border-color);
   border-radius: 20px;
   font-size: 0.95rem;
 }

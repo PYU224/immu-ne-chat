@@ -1,3 +1,4 @@
+import { openDmSubscription } from './dmSubscription'
 import { DmRelayRecovery } from './dmRelayRecovery'
 /**
  * nostrService.ts
@@ -167,6 +168,7 @@ export class NostrService {
   setAccount(account: Account) {
     if (this.account?.publicKey !== account.publicKey) {
       this._inboundGeneration++
+      this._dmHandler = undefined
       this._dmStartGeneration++
       this._dmSub?.close()
       this._dmSub = null
@@ -180,8 +182,15 @@ export class NostrService {
   }
   setRelays(relays: string[]) {
     const clean = normalizeRelayHints(relays, 16)
-    this.relays = clean.length > 0 ? clean : DEFAULT_RELAYS
+    const next = clean.length > 0 ? clean : DEFAULT_RELAYS
+    if (JSON.stringify(next) === JSON.stringify(this.relays)) return
+    this.relays = next
     this._dmRelayCache.clear()
+    this.closeDiscovery()
+    if (this.enabled && this._dmHandler) {
+      this.subscribeDMs(0, this._dmHandler)
+      void this.publishDmRelayList().catch(error => debugLogger.warn('NOSTR', 'inbox_republish_failed', String(error)))
+    }
   }
 
   setContactRelayHints(publicKey: string, hints: string[] = []) {
@@ -209,6 +218,7 @@ export class NostrService {
       this._processingWraps.clear()
       try { this._dmSub?.close() } catch { /* ignore */ }
       this._dmSub = null
+      this._dmHandler = undefined
       this._dmStartGeneration++
       this.closeDiscovery()
       if (this._dmResubTimer) clearInterval(this._dmResubTimer)
@@ -540,6 +550,7 @@ export class NostrService {
    * wrap(使い捨て鍵で復号) → seal(署名検証 必須) → rumor(実送信者・実時刻)
    */
   private _dmSub: DmRelayRecovery | null = null
+  private _dmHandler?: (event: Event, plaintext: string) => void | Promise<void>
   private _dmStartGeneration = 0
   /** discoverNearbyUsers の購読。scan()が30秒ごとに呼ぶため、保持して
    *  次回呼び出し時に必ず閉じる。放置すると購読が単調増加し、
@@ -551,6 +562,7 @@ export class NostrService {
   /** Per-relay recovery plus a low-frequency refresh for silently stale sockets. */
   subscribeDMs(_since: number, onMessage: (event: Event, plaintext: string) => void | Promise<void>) {
     if (!this.enabled || !this.account) return
+    this._dmHandler = onMessage
     const generation = ++this._dmStartGeneration
     if (this._dmResubTimer) clearInterval(this._dmResubTimer)
     this._dmSub?.close()
@@ -757,12 +769,9 @@ export class NostrService {
     }
     this._dmSub = new DmRelayRecovery(allSubRelays, (relay, hooks) => {
       const filter: Filter = { kinds: [1059], '#p': [account.publicKey], since: Math.floor(Date.now() / 1000) - 7 * 86400 }
-      return this.pool.subscribeMany([relay], filter, {
-        onevent: wrap => { if (hooks.current()) return onEvent(wrap) },
-        oneose: hooks.eose,
-        onclose: reasons => hooks.closed(reasons.join('; ')),
-        onauth: async eventTemplate => finalizeEvent(eventTemplate, hexToBytes(myPrivHex)),
-      })
+      return openDmSubscription(this.pool, relay, filter,
+        template => finalizeEvent(template, hexToBytes(myPrivHex)), hooks, onEvent,
+        stage => debugLogger.info('NOSTR', `dm_subscription_${stage}`))
     }, (relay, stage, detail) => {
       // Do not log credentials/query parameters from user-configured relay URLs.
       let label = 'relay'

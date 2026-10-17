@@ -64,8 +64,17 @@ object MessageNotifier {
     fun cancelFileOffer(context:Context,peer:String,gid:String) {
         try { NotificationManagerCompat.from(context).cancel(offerTag(peer,gid),0) } catch(_:Exception) {}
     }
+    /** Read the same durable setting as the WebView, even after a swipe-away.
+     * Capacitor Preferences uses CapacitorStorage unless configured otherwise. */
+    private fun messageNotificationsAllowed(context: Context): Boolean {
+        val raw = context.getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE)
+            .getString("settings", null) ?: return true
+        return try { org.json.JSONObject(raw).optBoolean("messageNotificationsEnabled", true) }
+        catch (_: Exception) { false }
+    }
+
     fun notifyFileOffer(context:Context,peer:String,gid:String) {
-        if(isAppInForeground(context))return
+        if(!messageNotificationsAllowed(context) || isAppInForeground(context))return
         try {
             val nm=context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if(Build.VERSION.SDK_INT>=26&&nm.getNotificationChannel(MESSAGE_CHANNEL_ID)==null)
@@ -118,6 +127,10 @@ object MessageNotifier {
     fun notifyNewMessage(context: Context, srcPubkey: String, transport: String, messageId: String? = null): Boolean {
         try {
             if (srcPubkey.isBlank()) return false
+            if (!messageNotificationsAllowed(context)) {
+                BackgroundDiagnostics.record(context, "notification_disabled_by_setting", transport, messageId)
+                return false
+            }
 
             // 前面ならJSに任せる(チャット画面を開いている場合の抑制はJSしか判断できない)
             if (isAppInForeground(context)) {
@@ -183,4 +196,5 @@ object MessageNotifier {
         }
     }
 }
+
 
