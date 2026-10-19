@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { generateSecretKey, getPublicKey, getEventHash, finalizeEvent, nip19 } from 'nostr-tools'
-import { connectionLedger, openDmSubscription, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
+import { NetworkRecoveryGate, relayFailureCategory, connectionLedger, openDmSubscription, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
 const key = () => { const sk = generateSecretKey(); return { privateKey: Buffer.from(sk).toString('hex'), publicKey: getPublicKey(sk), handle: 'test', displayName: 'Test', createdAt: Date.now() } }
 const a = key(), b = key(), c = key()
 const bytes = account => Buffer.from(account.privateKey, 'hex')
@@ -89,6 +89,69 @@ function wrap(sender, receiver, text, mutate = () => {}) {
   console.log('PASS DM recovery: partial failures, exponential backoff/cap, stale callbacks, resume coalescing, close and synchronous errors')
 }
 
+
+// A genuine offline/online edge bypasses a 60s retry; repeated connected events do not.
+{
+  let now=0, serial=0
+  const timers=new Map(), opens=[]
+  const recovery=new DmRelayRecovery(['relay'],(_r,h)=>{opens.push(h);return{close(){}}},()=>{},
+    {now:()=>now,later:(fn,ms)=>{const id=++serial;timers.set(id,{fn,ms});return id},cancel:id=>timers.delete(id)})
+  for (let i=0;i<5;i++) {
+    opens.at(-1).closed('offline')
+    const [id,t]=[...timers][0];timers.delete(id);now+=t.ms;t.fn()
+  }
+  opens.at(-1).closed('offline')
+  const late=[...timers.values()][0];assert.equal(late.ms,60000)
+  const gate=new NetworkRecoveryGate()
+  const observe=c=>{if(gate.observe(c))recovery.refresh('network_online')}
+  observe(true);observe(false);now+=100
+  recovery.refresh('app_resume');const before=opens.length
+  observe(true);assert.equal(opens.length,before+1,'real restoration bypasses backoff immediately')
+  assert.equal(timers.size,0)
+  late.fn();observe(true);observe(true);recovery.refresh('app_resume')
+  assert.equal(opens.length,before+1,'late timer and duplicate callbacks cannot reopen')
+  opens.at(-1).closed('auth failed')
+  observe(true);assert.equal(timers.size,1,'duplicate online cannot bypass auth backoff')
+  const revision=gate.revision;observe(false)
+  assert.notEqual(revision,gate.revision,'stale getStatus result must be discarded')
+  recovery.close()
+}
+console.log('PASS network restoration: immediate retry, duplicate online suppression and stale timers')
+
+// Diagnostic categories must never echo private/relay-controlled text.
+{
+  const secret='nsec1secret-token-message-body'
+  for (const [value,want] of [
+    ["can't perform auth, no challenge was received",'no_challenge'],
+    ['auth timed out','timeout'],['restricted: '+secret,'restricted'],
+    ['rate-limited: '+secret,'rate_limited'],['ERROR: auth-required: '+secret,'auth_required'],
+    [secret,'unknown'],['websocket offline '+secret,'connection_failed'],
+  ]) assert.equal(relayFailureCategory(new Error(value)),want)
+  for (const [signFails,ensureFails,authError,phase,category] of [
+    [false,true,null,'ensure_relay','connection_failed'],
+    [true,false,null,'sign','unknown'],
+    [false,false,"can't perform auth, no challenge was received",'relay_auth','no_challenge'],
+    [false,false,'restricted: '+secret,'relay_ack','restricted'],
+  ]) {
+    const subs=[],logs=[],closed=[]
+    const pool={subscribeMany(_r,_f,h){subs.push(h);return{close(){}}},async ensureRelay(){
+      if(ensureFails)throw Error('network '+secret)
+      return{async auth(sign){
+        if(category==='no_challenge')throw Error(authError)
+        await sign({kind:22242,created_at:1,tags:[],content:''})
+        if(authError)throw Error(authError)
+      }}
+    }}
+    const sub=openDmSubscription(pool,'wss://relay.example',{kinds:[1059]},e=>{
+      if(signFails)throw Error(secret);return finalizeEvent(e,bytes(b))
+    },{current:()=>true,closed:r=>closed.push(r),eose(){}},()=>{},(...parts)=>logs.push(parts.join(' ')))
+    subs[0].onclose(['auth-required: '+secret]);await new Promise(setImmediate)
+    assert(logs.some(x=>x.includes(`phase=${phase} category=${category}`)),logs.join('\n'))
+    assert(!logs.join(' ').includes(secret));assert(!closed.join(' ').includes(secret))
+    sub.close()
+  }
+}
+console.log('PASS AUTH diagnostics: connection/sign/challenge/ACK phases and private data exclusion')
 
 // Both standard and ERROR-prefixed AUTH challenges must reopen an owned subscription.
 for (const reason of ['auth-required: authenticate', 'ERROR: auth-required: requested filter requires authentication']) {

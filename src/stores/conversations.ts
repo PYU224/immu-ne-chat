@@ -13,6 +13,7 @@ import { Preferences } from '@capacitor/preferences'
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import { marked } from 'marked'
 import type { Attachment, Conversation, Message, PeerProfile, ExportFormat } from '@/types'
+import { transportPolicy } from '@/services/transportPolicy'
 import { nostrService } from '@/services/nostrService'
 import { connectionLedger } from '@/services/connectionLedger'
 import { mergePeerProfile } from '@/services/peerProfile'
@@ -59,7 +60,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   // ACK_WAITING_KEYを唯一の正本として扱う。
   const ackWaitingMap = ref<Map<string, {
     peerPublicKey: string; content: string; attachments: any[];
-    sentAt: number; expiresAt: number;
+    sentAt: number; expiresAt: number; pendingRetry?: boolean;
   }>>(new Map())
 
   const pendingQueue = ref<Array<{
@@ -156,6 +157,22 @@ export const useConversationsStore = defineStore('conversations', () => {
       const msgs = await storageLoadMessages(conv.id)
       if (msgs.length > 0) messages.value.set(conv.id, msgs)
     }
+    // A persisted 'sending' entry has no live sender after process restart.
+    // Legacy alpha.21 entries gain pendingRetry from the durable message state.
+    for (const [id, entry] of ackWaitingMap.value) {
+      const conv = getConversationByPeer(entry.peerPublicKey)
+      const msg = conv && messages.value.get(conv.id)?.find(m => m.id === id)
+      if (msg?.status === 'pending' || msg?.status === 'sending') {
+        entry.pendingRetry = true
+        if (msg.status === 'sending') {
+          msg.status = 'pending'
+          await _saveMessages(conv!.id, messages.value.get(conv!.id)!)
+        }
+      } else if (msg?.status === 'delivered' || msg?.status === 'retracted') {
+        ackWaitingMap.value.delete(id)
+      }
+    }
+    await _saveAckWaiting()
   }
 
   /** 店独自の旧Preferencesキー(immunechat_conversations / msgs_<id>)を
@@ -355,16 +372,8 @@ export const useConversationsStore = defineStore('conversations', () => {
     await addMessage(conv.id, message)
     await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
 
-    // ACK待ちキューに追加
+    // Preserve every unexpired entry: a sixth offline message must not evict the first.
     const now = Date.now()
-    const ACK_QUEUE_MAX = 5
-    const peerEntries = [...ackWaitingMap.value.entries()]
-      .filter(([, v]) => v.peerPublicKey === peerPublicKey)
-      .sort(([, a], [, b]) => a.sentAt - b.sentAt)
-    if (peerEntries.length >= ACK_QUEUE_MAX) {
-      const [oldestId] = peerEntries[0]
-      ackWaitingMap.value.delete(oldestId)
-    }
     ackWaitingMap.value.set(messageId, {
       peerPublicKey, content, attachments,
       sentAt: now, expiresAt: now + ACK_TTL_MS,
@@ -437,10 +446,14 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
 
+  let ackSaveTail: Promise<void> = Promise.resolve()
   async function _saveAckWaiting() {
     const obj: Record<string, any> = {}
     ackWaitingMap.value.forEach((v, k) => { obj[k] = v })
-    await Preferences.set({ key: ACK_WAITING_KEY, value: JSON.stringify(obj) })
+    const value = JSON.stringify(obj)
+    const saving = ackSaveTail.catch(() => {}).then(() => Preferences.set({ key: ACK_WAITING_KEY, value }))
+    ackSaveTail = saving
+    await saving
   }
 
   async function _loadAckWaiting() {
@@ -475,20 +488,7 @@ export const useConversationsStore = defineStore('conversations', () => {
           }
         }).catch(() => {})
       }
-      // 起動時にも上限チェック: ピアごとに最新5件のみ残す
-      const ACK_QUEUE_MAX = 5
-      const byPeer = new Map<string, Array<[string, any]>>()
-      for (const [k, v] of map.entries()) {
-        const pk = v.peerPublicKey
-        if (!byPeer.has(pk)) byPeer.set(pk, [])
-        byPeer.get(pk)!.push([k, v])
-      }
-      const trimmed = new Map<string, any>()
-      for (const entries of byPeer.values()) {
-        entries.sort(([, a], [, b]) => b.sentAt - a.sentAt) // 新しい順
-        entries.slice(0, ACK_QUEUE_MAX).forEach(([k, v]) => trimmed.set(k, v))
-      }
-      ackWaitingMap.value = trimmed
+      ackWaitingMap.value = map
     } catch { /* 無視 */ }
   }
 
@@ -534,15 +534,19 @@ export const useConversationsStore = defineStore('conversations', () => {
   // 多重実行防止フラグ（同一ピアへの並行実行をブロック）
   const retryInFlight = new Set<string>()
 
-  async function retryAckWaiting(targetPubkey: string) {
+  async function retryAckWaiting(targetPubkey: string, options: {
+    nostrPendingOnly?: boolean; force?: boolean; canContinue?: () => boolean
+  } = {}) {
+    if (blockList.value.has(targetPubkey)) return
     const now = Date.now()
     const toRetry = [...ackWaitingMap.value.entries()]
       .filter(([, v]) => {
         if (v.peerPublicKey !== targetPubkey) return false
-        if (isAttachmentContent(v.content)) return false
+        if (isAttachmentContent(v.content) || v.attachments?.length) return false
+        if (options.nostrPendingOnly && !v.pendingRetry) return false
         if (v.expiresAt <= now) return false
         // クールダウン: 最後の送信から2分未満は再送しない
-        if (now - v.sentAt < RETRY_COOLDOWN_MS) return false
+        if (!(options.nostrPendingOnly && options.force) && now - v.sentAt < RETRY_COOLDOWN_MS) return false
         return true
       })
     if (toRetry.length === 0) return
@@ -550,11 +554,21 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (retryInFlight.has(targetPubkey)) return
     retryInFlight.add(targetPubkey)
     // 1回のpeerFoundで送る上限（GATT輻輳防止）
-    const limited = toRetry.slice(0, RETRY_MAX_PER_PEER)
+    const limited = toRetry.slice(0, options.nostrPendingOnly ? 20 : RETRY_MAX_PER_PEER)
     debugLogger.info('DIAG', 'ack_retry_selected', JSON.stringify({ messageIds: limited.map(([id]) => debugLogger.diagnosticId(id)) }))
     debugLogger.info('APP', `retryAckWaiting: ${limited.length}/${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
     try {
-      for (const [msgId, entry] of limited) {
+      for (const [msgId] of limited) {
+        if (blockList.value.has(targetPubkey)) break
+        if (options.canContinue && !options.canContinue()) break
+        if (options.nostrPendingOnly && (!transportPolicy.isAllowed('nostr') || !nostrService.isEnabled())) break
+        // ACK/retraction may have removed an entry while the previous send awaited.
+        const entry = ackWaitingMap.value.get(msgId)
+        if (!entry || entry.expiresAt <= Date.now()) continue
+        const conv = getConversationByPeer(targetPubkey)
+        const message = conv && messages.value.get(conv.id)?.find(m => m.id === msgId)
+        if (message?.status === 'delivered' || message?.status === 'retracted') continue
+        if (options.nostrPendingOnly && !entry.pendingRetry) continue
         try {
         // 成否にかかわらず試行時刻を先に保存する。失敗時にsentAtが古いままだと、
         // peerFoundのたびに同じ画像を即再投入して新規メッセージを塞いでしまう。
@@ -565,14 +579,18 @@ export const useConversationsStore = defineStore('conversations', () => {
         // WiFi Aware経路も使われなかった。
         const via = await transportSend(targetPubkey, entry.content, msgId, {
           allowNostr: true,
-          preferNostr: false,
+          preferNostr: !!options.nostrPendingOnly,
+          nostrOnlyOnPreferredFailure: !!options.nostrPendingOnly,
         })
         if (via) {
           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
           await markSent(msgId, targetPubkey, via)
+        } else if (options.nostrPendingOnly) {
+          debugLogger.info('NOSTR', 'outbox_retry_deferred', `messageId=${debugLogger.diagnosticId(msgId)}`)
+          break // Keep durable entry and cooldown; no busy loop on unavailable relays.
         }
         // 書き込みキューが詰まらないよう500msインターバル
-        await new Promise(r => setTimeout(r, 500))
+        if (!options.nostrPendingOnly) await new Promise(r => setTimeout(r, 500))
         } catch (e) {
           debugLogger.warn('APP', `ACK-retry failed: ${msgId.slice(0,16)} ${e}`)
           break
@@ -584,6 +602,21 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
   }
 
+
+  async function retryPendingNostr(reason: string, force = false, canContinue: () => boolean = () => true) {
+    if (!transportPolicy.isAllowed('nostr') || !nostrService.isEnabled() || !canContinue()) return
+    const now = Date.now()
+    const peers = new Set([...ackWaitingMap.value.values()]
+      .filter(v => v.pendingRetry && v.expiresAt > now && !v.attachments?.length && !isAttachmentContent(v.content)
+        && !blockList.value.has(v.peerPublicKey) && (force || now - v.sentAt >= RETRY_COOLDOWN_MS))
+      .map(v => v.peerPublicKey))
+    if (!peers.size) return
+    debugLogger.info('NOSTR', 'outbox_recovery_requested', `reason=${reason} peers=${peers.size}`)
+    for (const peer of peers) {
+      if (!canContinue()) break
+      await retryAckWaiting(peer, { nostrPendingOnly: true, force, canContinue })
+    }
+  }
 
   // ── ソーシャルデータのエクスポート（BLE同期・QR移行用） ──
   function exportSocialData(): object {
@@ -693,6 +726,9 @@ export const useConversationsStore = defineStore('conversations', () => {
     const msg = msgs.find(m => m.id === messageId)
     if (!msg || (msg.status !== 'sending' && msg.status !== 'pending')) return
     msg.status = 'sent'
+    const entry = ackWaitingMap.value.get(messageId)
+    if (entry) entry.pendingRetry = false
+    await _saveAckWaiting()
     if (via) msg.transport = via === 'aware' ? 'wifiaware' : via
     await _saveMessages(conv.id, msgs)
   }
@@ -701,7 +737,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     const conv = getOrCreateConversation(peerPublicKey)
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === messageId)
-    if (!msg || msg.status === 'delivered') return
+    if (!msg || msg.status === 'delivered' || msg.status === 'retracted') return
 
     if (_pendingRetentionMs <= 0) {
       // 「なし（保留しない)」設定: 保留せず失敗のまま
@@ -720,6 +756,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     const existing = ackWaitingMap.value.get(messageId)
     ackWaitingMap.value.set(messageId, {
       peerPublicKey,
+      pendingRetry: true,
       content: existing?.content ?? msg.content,
       attachments: existing?.attachments ?? msg.attachments ?? [],
       sentAt: existing?.sentAt ?? now,
@@ -759,7 +796,9 @@ export const useConversationsStore = defineStore('conversations', () => {
     const conv2 = conversations.value.get(conversationId)
     const peerPubkey = conv2?.peerPublicKey ?? ''
     msgs.splice(idx, 1, { ...msg, content: '(このメッセージは取り消されました)', status: 'retracted' as any })
+    ackWaitingMap.value.delete(messageId)
     await _saveMessages(conversationId, msgs)
+    await _saveAckWaiting()
     // 相手への取り消し通知を送信
     if (peerPubkey) {
       const retractPayload = JSON.stringify({ type: 'immunechat_retract', msgId: messageId })
@@ -995,6 +1034,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     setPendingRetention,
     handleAck,
     retryAckWaiting,
+    retryPendingNostr,
     ackWaitingMap,
     exportSocialData,
     importSocialData,

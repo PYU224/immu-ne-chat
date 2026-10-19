@@ -30,6 +30,7 @@ await esbuild.build({
     '@capacitor/filesystem': stub,
     'marked': stub,
     '@/services/nostrService': stub,
+    '@/services/transportPolicy': stub,
     '@/services/bleService': stub,
     '@/services/storage': stub,
     '@/services/debugLogger': stub,

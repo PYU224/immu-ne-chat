@@ -8,3 +8,6 @@ export { connectionLedger } from '../../src/services/connectionLedger'
 export { DmRelayRecovery } from '../../src/services/dmRelayRecovery'
 
 export { openDmSubscription } from '../../src/services/dmSubscription'
+
+export { NetworkRecoveryGate } from '../../src/services/networkRecoveryGate'
+export { relayFailureCategory } from '../../src/services/nostrDiagnostics'

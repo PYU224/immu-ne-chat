@@ -372,6 +372,7 @@ export async function transportSend(
   }
   const traceId = `msg:${mid}`
   const allowNostr = opts.allowNostr !== false && transportPolicy.isAllowed('nostr')
+  if (opts.preferNostr && opts.nostrOnlyOnPreferredFailure && !allowNostr) return null
   const cap = _peerCapabilities.get(dstPubkey)
 
   // ── 経路判定の入力値を必ず残す (2026-08-06 追加) ─────────────

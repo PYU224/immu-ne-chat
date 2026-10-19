@@ -5,3 +5,5 @@ export { Preferences, __reset } from './stubs/preferences.js'
 
 
 export { __messageWrites } from './stubs/empty.js'
+
+export { __outboxHarness } from './stubs/empty.js'

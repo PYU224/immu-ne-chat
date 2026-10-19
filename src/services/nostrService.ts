@@ -771,7 +771,11 @@ export class NostrService {
       const filter: Filter = { kinds: [1059], '#p': [account.publicKey], since: Math.floor(Date.now() / 1000) - 7 * 86400 }
       return openDmSubscription(this.pool, relay, filter,
         template => finalizeEvent(template, hexToBytes(myPrivHex)), hooks, onEvent,
-        stage => debugLogger.info('NOSTR', `dm_subscription_${stage}`))
+        (stage, detail = '') => {
+          let label = 'relay'
+          try { label = new URL(relay).origin } catch { /* invalid URL */ }
+          debugLogger.info('NOSTR', `dm_subscription_${stage}`, `relay=${label} ${detail}`)
+        })
     }, (relay, stage, detail) => {
       // Do not log credentials/query parameters from user-configured relay URLs.
       let label = 'relay'
