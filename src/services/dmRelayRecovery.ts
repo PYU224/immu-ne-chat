@@ -76,11 +76,12 @@ export class DmRelayRecovery {
   refresh(reason: string) {
     if (this.stopped) return
     for (const [relay, entry] of this.entries) {
-      // Resume/online can arrive together. Never bypass a failed relay's backoff.
+      // Only a real offline -> online edge may bypass backoff. The caller
+      // filters duplicate connected notifications; resume keeps normal backoff.
       if (entry.timer !== undefined) {
         // A suspended WebView may resume after the timer was due. Recover without
         // letting a late callback create a second subscription.
-        if (this.time.now() < (entry.retryAt ?? Infinity)) continue
+        if (reason !== 'network_online' && this.time.now() < (entry.retryAt ?? Infinity)) continue
       } else if (this.time.now() - entry.openedAt < 15_000) continue
       this.report(relay, 'refresh', reason)
       this.connect(relay)

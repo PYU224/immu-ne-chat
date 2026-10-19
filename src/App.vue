@@ -80,6 +80,7 @@ import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, g
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwareFileKey, getAwarePsk } from '@/services/transportCrypto'
 import { transportPolicy } from '@/services/transportPolicy'
+import { NetworkRecoveryGate } from '@/services/networkRecoveryGate'
 import { BUILD_INFO } from '@/services/buildInfo'
 import { WifiAwareLifecycleController } from '@/services/wifiAwareLifecycle'
 
@@ -707,6 +708,31 @@ async function sendMessageNotification(fromPubkey: string, content: string) {
   }
 }
 
+const networkRecovery = new NetworkRecoveryGate()
+let nostrRecoveryReady = false
+let outboxRecoveryTimer: ReturnType<typeof setInterval> | undefined
+function recoverNostrOutbox(reason: string, force = false) {
+  const account = accountStore.account?.publicKey
+  const canContinue = () => !recoveryDisposed && nostrRecoveryReady && networkRecovery.connected === true
+    && !!account && account === accountStore.account?.publicKey && transportPolicy.isAllowed('nostr')
+  if (!canContinue()) return
+  void conversationsStore.retryPendingNostr(reason, force, canContinue)
+    .catch(() => debugLogger.warn('NOSTR', 'outbox_recovery_failed'))
+}
+function observeNetwork(connected: boolean) {
+  const restored = networkRecovery.observe(connected)
+  if (!restored) return
+  debugLogger.info('NOSTR', 'network_restored')
+  nostrService.recoverDMs('network_online')
+  recoverNostrOutbox('network_online', true)
+}
+async function readNetworkStatus() {
+  const revision = networkRecovery.revision
+  try {
+    const status = await Network.getStatus()
+    if (!recoveryDisposed && revision === networkRecovery.revision) observeNetwork(status.connected)
+  } catch { debugLogger.warn('NOSTR', 'network_status_unavailable') }
+}
 const recoveryListeners: PluginListenerHandle[] = []
 let recoveryDisposed = false
 function keepRecoveryListener(pending: Promise<PluginListenerHandle>) {
@@ -717,16 +743,22 @@ function keepRecoveryListener(pending: Promise<PluginListenerHandle>) {
 }
 onUnmounted(() => {
   recoveryDisposed = true
+  if (outboxRecoveryTimer !== undefined) clearInterval(outboxRecoveryTimer)
   recoveryListeners.splice(0).forEach(handle => void handle.remove())
 })
 
 onMounted(async () => {
   keepRecoveryListener(CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-    if (isActive) nostrService.recoverDMs('app_resume')
+    if (isActive) {
+      nostrService.recoverDMs('app_resume')
+      void readNetworkStatus().then(() => recoverNostrOutbox('app_resume'))
+    }
   }))
   keepRecoveryListener(Network.addListener('networkStatusChange', ({ connected }) => {
-    if (connected) nostrService.recoverDMs('network_online')
+    observeNetwork(connected)
   }))
+  void readNetworkStatus()
+  outboxRecoveryTimer = setInterval(() => recoverNostrOutbox('periodic_30s'), 30_000)
   debugLogger.info('DIAG', 'app_mounted', JSON.stringify({ visibility: document.visibilityState }))
   // WiFi Awareのチャンク外装に載る送信者ヒント(先頭8hex)から
   // 完全なpubkeyを引けるようにする。既知ピアを知っているのはここだけ。
@@ -1548,6 +1580,10 @@ async function initializeWithAccount(acc: any) {
         })
       },
     )
+
+    nostrRecoveryReady = true
+    await readNetworkStatus()
+    recoverNostrOutbox('startup', true)
 
     // プロフィールとNIP-17 Inboxリレーを再公開（失敗しても続行）
     if (transportPolicy.isAllowed('nostr')) {

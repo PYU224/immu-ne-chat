@@ -1,3 +1,4 @@
+import { relayFailureCategory } from './nostrDiagnostics'
 import type { Event, EventTemplate, Filter, SimplePool, VerifiedEvent } from 'nostr-tools'
 
 /** Own the post-AUTH subscription too; nostr-tools 2.23.5 only recognizes an
@@ -8,7 +9,7 @@ export function openDmSubscription(
   sign: (event: EventTemplate) => VerifiedEvent,
   hooks: { current: () => boolean; closed: (reason: string) => void; eose: () => void },
   onEvent: (event: Event) => unknown,
-  report: (stage: string) => void,
+  report: (stage: string, detail?: string) => void,
 ): { close: () => void } {
   let stopped = false
   let epoch = 0
@@ -30,19 +31,36 @@ export function openDmSubscription(
         const authGeneration = epoch
         if (!authenticated && reasons.some(reason => /^(?:ERROR:\s*)?auth-required:/i.test(reason.trim()))) {
           authenticated = true // At most one AUTH attempt per recovery cycle.
-          report('auth_requested')
+          let phase = 'ensure_relay'
+          report('auth_requested', `phase=${phase}`)
           authTimer = setTimeout(() => {
             authTimer = undefined
             if (active() && epoch === authGeneration) {
               epoch++
+              report('auth_failed', `phase=${phase} category=timeout`)
               hooks.closed('auth timeout')
             }
           }, 15_000)
           void Promise.resolve().then(() => pool.ensureRelay(relay)).then(connection => {
             if (!active() || epoch !== authGeneration) return
+            phase = 'relay_auth'
+            report('auth_relay_ready')
             return connection.auth(async template => {
               if (!active() || epoch !== authGeneration) throw new Error('subscription replaced')
-              return sign(template)
+              phase = 'sign'
+              try {
+                const signed = sign(template)
+                phase = 'relay_ack'
+                report('auth_signed')
+                return signed
+              } catch (error) {
+                // nostr-tools can swallow a signer failure; finish our cycle explicitly.
+                clearAuthTimer()
+                report('auth_failed', `phase=sign category=${relayFailureCategory(error)}`)
+                epoch++
+                hooks.closed('auth failed: sign')
+                throw new Error('auth signing failed')
+              }
             })
           }).then(() => {
             if (!active() || epoch !== authGeneration) return
@@ -52,10 +70,12 @@ export function openDmSubscription(
           }).catch(error => {
             if (active() && epoch === authGeneration) {
               clearAuthTimer()
-              hooks.closed(`auth failed: ${error instanceof Error ? error.name : 'unknown'}`)
+              const category = relayFailureCategory(error)
+              report('auth_failed', `phase=${phase} category=${category}`)
+              hooks.closed(`auth failed: ${category}`)
             }
           })
-        } else hooks.closed(reasons.join('; '))
+        } else hooks.closed(reasons.map(relayFailureCategory).join('; '))
       },
     })
     sub = opened
