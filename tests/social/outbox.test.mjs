@@ -98,3 +98,22 @@ const blockedId=await store.sendMessage(peer,'block me');await store.markSendFai
 await store.block(peer);io.calls=[];await store.retryPendingNostr('network_online',true)
 assert.equal(io.calls.length,0)
 console.log('PASS retracted/blocked messages never re-enter automatic delivery')
+
+// Cancellation during the durable-attempt write must stop transport submission.
+__reset();io.messages.clear();io.conversations=[];store=fresh();io.calls=[]
+const duringSave=await store.sendMessage(peer,'cancel during write');await store.markSendFailed(duringSave,peer)
+const originalSet=Preferences.set
+let resumeWrite,writing=false
+Preferences.set=async input=>{
+  if(input.key==='immunechat_ack_waiting' && !writing){writing=true;await new Promise(r=>{resumeWrite=r})}
+  return originalSet(input)
+}
+try {
+  const pending=store.retryPendingNostr('network_online',true)
+  await new Promise(setImmediate)
+  const ack=store.handleAck(duringSave,peer)
+  await new Promise(setImmediate)
+  resumeWrite();await Promise.all([pending,ack])
+  assert.equal(io.calls.length,0,'ACK received during persistence cancels physical resend')
+} finally {Preferences.set=originalSet}
+console.log('PASS receipt during asynchronous persistence prevents stale transport submission')

@@ -574,6 +574,11 @@ export const useConversationsStore = defineStore('conversations', () => {
         // peerFoundのたびに同じ画像を即再投入して新規メッセージを塞いでしまう。
         ackWaitingMap.value.set(msgId, { ...entry, sentAt: Date.now() })
         await _saveAckWaiting()
+        // Persistence yields: cancellation, ACK or a network/account change may
+        // have happened meanwhile. Recheck before handing plaintext to transport.
+        const live = ackWaitingMap.value.get(msgId)
+        if (!live || live.expiresAt <= Date.now() || (options.nostrPendingOnly && !live.pendingRetry)) continue
+        if (blockList.value.has(targetPubkey) || (options.canContinue && !options.canContinue())) break
         // 2026-07-18: 統一送信経路(transportSend)に一本化。
         // 以前はbleMessaging直呼びでBLEアドレス未登録だと即break、
         // WiFi Aware経路も使われなかった。
