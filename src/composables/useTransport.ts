@@ -1,3 +1,4 @@
+import { packNostrMessage } from '@/services/messageOrder'
 import { Capacitor } from '@capacitor/core'
 import { sendNativeText } from '@/services/nativeLocal'
 /**
@@ -303,7 +304,7 @@ async function _sendViaNostr(dstPubkey: string, content: string, mid: string): P
     peerPubkey: dstPubkey, messageId: mid,
   })
   try {
-    await nostrService.sendEncryptedDM(dstPubkey, JSON.stringify({ _mid: mid, c: content }))
+    await nostrService.sendEncryptedDM(dstPubkey, packNostrMessage(mid, content))
     debugLogger.trace('SUCCESS', {
       traceId, operation: 'send_message', stage: 'TRANSPORT_ACCEPTED', transport: 'nostr',
       peerPubkey: dstPubkey, messageId: mid, elapsedMs: Date.now() - startedAt, outcome: 'success',

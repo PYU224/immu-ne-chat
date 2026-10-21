@@ -48,6 +48,7 @@
 </template>
 
 <script setup lang="ts">
+import { unpackNostrMessage } from '@/services/messageOrder'
 import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
 import { AttachmentOffers, verifyAttachmentCancel } from '@/services/attachmentCancellation'
@@ -1555,17 +1556,9 @@ async function initializeWithAccount(acc: any) {
       async (event, plaintext) => {
         if (!transportPolicy.isAllowed('nostr')) return
         // _mid が埋め込まれている場合は展開（BLE同時送信との重複排除）
-        let finalContent = plaintext
-        let canonicalId = event.id
-        if (plaintext.startsWith('{"_mid":')) {
-          try {
-            const wrapped = JSON.parse(plaintext)
-            if (typeof wrapped._mid === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(wrapped._mid) && typeof wrapped.c === 'string') {
-              canonicalId = wrapped._mid  // BLE受信と同じIDを使用
-              finalContent = wrapped.c
-            }
-          } catch { /* パース失敗時はそのまま */ }
-        }
+        const logical = unpackNostrMessage(event, plaintext)
+        const finalContent = logical.content
+        const canonicalId = logical.id
         const isMedia = finalContent.startsWith('__IMG__') || finalContent.startsWith('__FILE__')
         debugLogger.success('NOSTR', `DM received from ${event.pubkey.slice(0,16)}`,
           `size=${finalContent.length}B media=${isMedia}`)
@@ -1575,7 +1568,7 @@ async function initializeWithAccount(acc: any) {
           fromPubkey: event.pubkey,
           content: finalContent,
           mid: canonicalId,
-          ts: event.created_at * 1000,
+          ts: logical.createdAt,
           transport: 'nostr',
         })
       },

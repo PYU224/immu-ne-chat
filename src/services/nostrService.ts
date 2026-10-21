@@ -1,3 +1,4 @@
+import { unpackNostrMessage } from './messageOrder'
 import { openDmSubscription } from './dmSubscription'
 import { DmRelayRecovery } from './dmRelayRecovery'
 /**
@@ -197,6 +198,7 @@ export class NostrService {
     if (!/^[0-9a-f]{64}$/.test(publicKey)) return
     const clean = normalizeRelayHints(hints)
     if (!clean.length) return
+    if (JSON.stringify(this._contactRelayHints.get(publicKey)) === JSON.stringify(clean)) return
     this._contactRelayHints.delete(publicKey)
     this._contactRelayHints.set(publicKey, clean)
     if (this._contactRelayHints.size > 256) this._contactRelayHints.delete(this._contactRelayHints.keys().next().value!)
@@ -433,7 +435,7 @@ export class NostrService {
     // 1. rumor: 実際のメッセージ本体。平文のまま・署名なし（seal/wrapの暗号化で保護される）
     const rumorTemplate: UnsignedEvent = {
       kind: 14,
-      created_at: Math.floor(Date.now() / 1000), // 表示順のため実時刻を保持
+      created_at: Math.floor(unpackNostrMessage({ id: '', created_at: Math.floor(Date.now() / 1000) }, plaintext).createdAt / 1000),
       tags: [['p', recipientPublicKey]],
       content: plaintext,
       pubkey: senderPubkey,
@@ -469,8 +471,8 @@ export class NostrService {
     this.requireEnabled('sendEncryptedDM:publish')
     if (this.account?.publicKey !== senderPubkey || sendGeneration !== this._inboundGeneration) throw new Error('NOSTR_ACCOUNT_CHANGED')
     if (allSendRelays.length === 0) {
-      debugLogger.warn('NOSTR', `recipient has no NIP-17 inbox relay: ${recipientPublicKey.slice(0,16)}`)
-      throw new Error('Recipient has not published a NIP-17 inbox relay list (kind 10050)')
+      debugLogger.warn('NOSTR', 'recipient_inbox_unavailable', `peer=${recipientPublicKey.slice(0,16)}`)
+      throw new Error('Recipient inbox relay information is unavailable; reconnect and retry')
     }
     const pubResults = this.pool.publish(allSendRelays, wrap, {
       onauth: async template => finalizeEvent(template, this.privateKeyBytes),

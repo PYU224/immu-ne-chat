@@ -13,7 +13,7 @@ export class DmRelayRecovery {
   private stopped = false
   private entries = new Map<string, {
     epoch: number; failures: number; openedAt: number; sub?: Closer
-    timer?: ReturnType<typeof setTimeout>; retryAt?: number
+    timer?: ReturnType<typeof setTimeout>; retryAt?: number; authFailures: number; authCooldown: boolean
   }>()
   constructor(
     relays: string[],
@@ -22,7 +22,7 @@ export class DmRelayRecovery {
     private time: Clock = clock,
   ) {
     for (const relay of new Set(relays)) {
-      this.entries.set(relay, { epoch: 0, failures: 0, openedAt: -Infinity })
+      this.entries.set(relay, { epoch: 0, failures: 0, authFailures: 0, authCooldown: false, openedAt: -Infinity })
       this.connect(relay)
     }
   }
@@ -48,7 +48,13 @@ export class DmRelayRecovery {
       try { old?.close() } catch (error) { this.report(relay, 'close_error', String(error)) }
       if (this.time.now() - entry.openedAt >= 30_000) entry.failures = 0
       entry.failures = Math.min(entry.failures + 1, 6)
-      const delay = Math.min(2_000 * 2 ** (entry.failures - 1), 60_000)
+      // Repeated AUTH rejection is not a connectivity outage. Avoid signing the
+      // same rejected session every minute; never penalize other healthy relays.
+      entry.authCooldown = /^auth failed:/.test(reason)
+      if (entry.authCooldown) entry.authFailures = Math.min(entry.authFailures + 1, 6)
+      const delay = entry.authCooldown
+        ? Math.min(30_000 * 2 ** (entry.authFailures - 1), 15 * 60_000)
+        : Math.min(2_000 * 2 ** (entry.failures - 1), 60_000)
       this.report(relay, 'closed', reason.slice(0, 200))
       this.report(relay, 'retry_scheduled', `attempt=${entry.failures} delayMs=${delay}`)
       entry.retryAt = this.time.now() + delay
@@ -81,7 +87,7 @@ export class DmRelayRecovery {
       if (entry.timer !== undefined) {
         // A suspended WebView may resume after the timer was due. Recover without
         // letting a late callback create a second subscription.
-        if (reason !== 'network_online' && this.time.now() < (entry.retryAt ?? Infinity)) continue
+        if ((entry.authCooldown || reason !== 'network_online') && this.time.now() < (entry.retryAt ?? Infinity)) continue
       } else if (this.time.now() - entry.openedAt < 15_000) continue
       this.report(relay, 'refresh', reason)
       this.connect(relay)

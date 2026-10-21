@@ -1,6 +1,6 @@
 {
   "name": "immunechat",
-  "version": "0.1.0-alpha.22",
+  "version": "0.1.0-alpha.23",
   "private": true,
   "scripts": {
     "dev": "vite",
@@ -8,7 +8,7 @@
     "preview": "vite preview",
     "test:nostr": "node tests/nostr/build.mjs && node tests/nostr/test.mjs",
     "test": "npm run test:nostr && npm run test:social && npm run test:transport-policy && npm run test:ble && npm run test:aware && npm run test:aware-lifecycle && npm run test:attachment-crypto && npm run test:attachment-cancellation && npm run test:localization && npm run test:connections && npm run test:settings",
-    "test:social": "node tests/social/build.mjs && node tests/social/social.test.mjs && node tests/social/outbox.test.mjs",
+    "test:social": "node tests/social/build.mjs && node tests/social/social.test.mjs && node tests/social/outbox.test.mjs && node tests/social/order.test.mjs",
     "test:transport-policy": "node tests/transport-policy/build.mjs && node tests/transport-policy/transportPolicy.test.mjs && node tests/transport-policy/ble-send.test.mjs",
     "lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix --ignore-path .gitignore",
     "cap:sync": "npx cap sync android",

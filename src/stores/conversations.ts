@@ -1,3 +1,4 @@
+import { compareMessages, messageTime, orderedMessages } from '@/services/messageOrder'
 import { acceptsAttachmentUpdate } from '@/services/attachmentCancellation'
 /**
  * stores/conversations.ts
@@ -54,6 +55,7 @@ const ACK_TTL_MS = 3 * 60 * 60 * 1000  // 3時間（BLE配達確認待ち）
 const LEGACY_SOCIAL_TS = 1
 
 export const useConversationsStore = defineStore('conversations', () => {
+  let lastCreatedAt = 0
   const conversations = ref<Map<string, Conversation>>(new Map())
   // 配送Outbox（msgId → 送信内容・最終試行時刻・期限）。
   // 旧pendingQueueとACK待ちを別々に持つと同じmidが二重送信されるため、
@@ -155,7 +157,14 @@ export const useConversationsStore = defineStore('conversations', () => {
     // 各会話のメッセージを復元(SQLite)
     for (const conv of conversations.value.values()) {
       const msgs = await storageLoadMessages(conv.id)
-      if (msgs.length > 0) messages.value.set(conv.id, msgs)
+      if (msgs.length > 0) {
+        const ordered = orderedMessages(msgs)
+        messages.value.set(conv.id, ordered)
+        conv.lastMessage = ordered[ordered.length - 1]
+        conv.updatedAt = conv.lastMessage.createdAt
+        // Repair existing out-of-order history without changing receipts/read state.
+        if (JSON.stringify(ordered) !== JSON.stringify(msgs)) await _saveMessages(conv.id, ordered)
+      }
     }
     // A persisted 'sending' entry has no live sender after process restart.
     // Legacy alpha.21 entries gain pendingRetry from the durable message state.
@@ -173,6 +182,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       }
     }
     await _saveAckWaiting()
+    await _saveConversations()
   }
 
   /** 店独自の旧Preferencesキー(immunechat_conversations / msgs_<id>)を
@@ -269,14 +279,15 @@ export const useConversationsStore = defineStore('conversations', () => {
     // 実装や環境によっては変更検知が遅延・欠落する余地がある。
     // 新規配列への差し替えにしておけば、これに依存するcomputed/watch
     // （チャット画面の新着メッセージ自動スクロールなど）が確実に再評価される。
-    const nextList = [...list, message]
+    message = { ...message, createdAt: messageTime(message.id, message.createdAt, 0) }
+    const nextList = [...list, message].sort(compareMessages)
     messages.value.set(conversationId, nextList)
 
     // 会話のlastMessageとupdatedAtを更新
     const conv = conversations.value.get(conversationId)
     if (conv) {
-      conv.lastMessage = message
-      conv.updatedAt = message.createdAt
+      conv.lastMessage = nextList[nextList.length - 1]
+      conv.updatedAt = conv.lastMessage.createdAt
       if (!message.read && message.senderPublicKey !== conv.peerPublicKey) {
         // 自分が送ったメッセージは既読扱い
       } else if (!message.read) {
@@ -347,7 +358,9 @@ export const useConversationsStore = defineStore('conversations', () => {
       return ''
     }
     const conv = getOrCreateConversation(peerPublicKey)
-    const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2)}`
+    const createdAt = Math.max(Date.now(), lastCreatedAt + 1)
+    lastCreatedAt = createdAt
+    const messageId = `msg_${createdAt}_${Math.random().toString(36).slice(2)}`
 
     // ── 保存のみ（実際の送信は useTransport.sendMessage が担当） ──
     // transport: 初期値は 'ble' だが、送信完了後に呼び出し元が更新する
@@ -366,7 +379,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       read: true,
       status: 'sending',
       transport: initialTransport,
-      createdAt: Date.now(),
+      createdAt,
     }
 
     await addMessage(conv.id, message)
@@ -554,6 +567,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (retryInFlight.has(targetPubkey)) return
     retryInFlight.add(targetPubkey)
     // 1回のpeerFoundで送る上限（GATT輻輳防止）
+    toRetry.sort(([a], [b]) => compareMessages({ id: a, createdAt: 0 }, { id: b, createdAt: 0 }))
     const limited = toRetry.slice(0, options.nostrPendingOnly ? 20 : RETRY_MAX_PER_PEER)
     debugLogger.info('DIAG', 'ack_retry_selected', JSON.stringify({ messageIds: limited.map(([id]) => debugLogger.diagnosticId(id)) }))
     debugLogger.info('APP', `retryAckWaiting: ${limited.length}/${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)

@@ -11,3 +11,5 @@ export { openDmSubscription } from '../../src/services/dmSubscription'
 
 export { NetworkRecoveryGate } from '../../src/services/networkRecoveryGate'
 export { relayFailureCategory } from '../../src/services/nostrDiagnostics'
+
+export { packNostrMessage, unpackNostrMessage, messageTime } from '../../src/services/messageOrder'
