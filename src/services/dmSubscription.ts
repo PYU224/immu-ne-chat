@@ -18,6 +18,17 @@ export function openDmSubscription(
   const clearAuthTimer = () => { if (authTimer !== undefined) clearTimeout(authTimer); authTimer = undefined }
   let sub: { close: () => void } | undefined
   const active = () => !stopped && hooks.current()
+  const failAuth = (phase: string, category: string) => {
+    if (!active()) return
+    epoch++
+    clearAuthTimer()
+    report('auth_failed', `phase=${phase} category=${category}`)
+    // nostr-tools caches a rejected authPromise until the socket reconnects.
+    // Close only this relay, using its public API, before the delayed retry.
+    // Other operations on this same socket may fail and retain their outbox.
+    try { pool.close([relay]); report('auth_connection_reset') } catch { /* already closed */ }
+    hooks.closed(`auth failed: ${category}`)
+  }
   const open = () => {
     if (!active()) return
     const generation = ++epoch
@@ -36,9 +47,7 @@ export function openDmSubscription(
           authTimer = setTimeout(() => {
             authTimer = undefined
             if (active() && epoch === authGeneration) {
-              epoch++
-              report('auth_failed', `phase=${phase} category=timeout`)
-              hooks.closed('auth timeout')
+              failAuth(phase, 'timeout')
             }
           }, 15_000)
           void Promise.resolve().then(() => pool.ensureRelay(relay)).then(connection => {
@@ -55,10 +64,7 @@ export function openDmSubscription(
                 return signed
               } catch (error) {
                 // nostr-tools can swallow a signer failure; finish our cycle explicitly.
-                clearAuthTimer()
-                report('auth_failed', `phase=sign category=${relayFailureCategory(error)}`)
-                epoch++
-                hooks.closed('auth failed: sign')
+                failAuth('sign', relayFailureCategory(error))
                 throw new Error('auth signing failed')
               }
             })
@@ -69,10 +75,7 @@ export function openDmSubscription(
             open()
           }).catch(error => {
             if (active() && epoch === authGeneration) {
-              clearAuthTimer()
-              const category = relayFailureCategory(error)
-              report('auth_failed', `phase=${phase} category=${category}`)
-              hooks.closed(`auth failed: ${category}`)
+              failAuth(phase, relayFailureCategory(error))
             }
           })
         } else hooks.closed(reasons.map(relayFailureCategory).join('; '))

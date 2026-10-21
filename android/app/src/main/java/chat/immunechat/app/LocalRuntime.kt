@@ -53,8 +53,7 @@ class LocalRuntime private constructor(private val context: Context) {
     private val sending=mutableMapOf<String,Sending>()
     private val readyGate=LocalReadyGate()
     private var cancellations=LocalCancellation { SystemClock.elapsedRealtime() }
-    private data class WakeReply(val peer:String,val expires:Long,var next:Long=0)
-    private val wakeReplies=mutableMapOf<String,WakeReply>()
+    private val wakeReplies=LocalWakeReplies()
     private var notificationTarget:Pair<String,String>?=null
     private val negotiations=mutableMapOf<String,Pair<String,Long>>()
     private val recentControl=mutableMapOf<String,Long>()
@@ -93,6 +92,7 @@ class LocalRuntime private constructor(private val context: Context) {
             if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();failureReplies.clear();declineReplies.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
             if (self != next.optString("pubkey") || allowed("ble") != (next.optJSONObject("enabled")?.optBoolean("ble") == true)) radioGeneration++
             if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) textRoutes.clear()
+            if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) { wakeReplies.clear(); negotiations.clear() }
             store.configure(next);config=JSONObject(next.toString())
             if(!allowed("aware")){stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("NAN disabled") };sending.clear()}
             if(!allowed("ble")) BleMeshService.getOrCreate(context).stop()
@@ -143,11 +143,10 @@ class LocalRuntime private constructor(private val context: Context) {
                     diag("file_ready_retry",gid,"queued=$queued")
                 }else diag("file_waiting_peer",gid,"approved=true")
             }
-            wakeReplies.entries.removeAll { now>it.value.expires }
-            wakeReplies.forEach { (id,w) -> if(now>=w.next&&engine?.hasPeer(w.peer)==true) {
-                w.next=now+3_000
-                sendControl(w.peer,JSONObject().put("t","wake_ready").put("mid",id))
-            } }
+            wakeReplies.due(now) { engine?.hasPeer(it)==true }.forEach { w ->
+                sendControl(w.peer,JSONObject().put("t","wake_ready").put("mid",w.request),
+                    current = { wakeReplies.current(w.peer,w.request,SystemClock.elapsedRealtime()) })
+            }
             negotiations.entries.removeAll { now>it.value.second }
             recentControl.entries.removeAll { now-it.value>120_000 }
             sending.toMap().forEach { (gid,s)->
@@ -219,14 +218,15 @@ class LocalRuntime private constructor(private val context: Context) {
         } catch (_: Exception) { false }
     }
     /** true means queued, never peer delivery. NAN fallback runs on main after radio IO. */
-    private fun sendControl(peer:String,body:JSONObject):Boolean = try {
+    private fun sendControl(peer:String,body:JSONObject,current:()->Boolean={true}):Boolean = try {
         val sealed=controlCipher(peer,body)
         val account=self; val generation=radioGeneration
         val expires=SystemClock.elapsedRealtime()+15_000
         val id="${body.optString("t")}:${body.optString("gid",body.optString("mid"))}"
-        if(!allowed("ble"))sendAwareControl(peer,sealed)
-        else queueBle(peer,sealed,id) { ok ->
-            if(!ok && self==account && radioGeneration==generation && peerKey(peer)!=null && SystemClock.elapsedRealtime()<expires) {
+        if(!current())false
+        else if(!allowed("ble"))sendAwareControl(peer,sealed)
+        else queueBle(peer,sealed,id,current) { ok ->
+            if(!ok && current() && self==account && radioGeneration==generation && peerKey(peer)!=null && SystemClock.elapsedRealtime()<expires) {
                 val scheduled=try { sendAwareControl(peer,sealed) }catch(_:Exception){false}
                 diag("control_fallback",id,"awareQueued=$scheduled")
             }
@@ -299,6 +299,14 @@ class LocalRuntime private constructor(private val context: Context) {
             require(text.toByteArray().size<=LocalCipher.MAX_TEXT_BYTES&&!text.startsWith("__IMG__")&&!text.startsWith("__FILE__"))
             val id="text:$peer:$mid"
             val fresh=store.put(id,JSONObject().put("name","localText").put("data",JSONObject().put("fromPubkey",peer).put("content",text).put("mid",mid).put("ts",System.currentTimeMillis()).put("transport",if(route=="aware")"wifiaware" else "ble").put("nativeReceipt",true)))
+            // The request ID is inside the authenticated text envelope. Remove
+            // only this attempt; another pending message from the peer survives.
+            val request=body.optString("requestId")
+            if(request.matches(Regex("[A-Za-z0-9_.:-]{1,80}"))) {
+                wakeReplies.complete(peer,request,SystemClock.elapsedRealtime())
+                negotiations.remove("wake:$peer:$request")
+                diag("text_wake_reply_completed",mid,"request=$request")
+            }
             // A receipt is only sent after durable storage; duplicates can retry a lost receipt.
             queueReceipt(peer,mid,address)
             if(fresh){MessageNotifier.notifyNewMessage(context,peer,route,mid);sink?.invoke("localEventsAvailable",JSObject())}
@@ -318,12 +326,20 @@ class LocalRuntime private constructor(private val context: Context) {
         recentControl[nonce]=SystemClock.elapsedRealtime()
         if(!allowed("aware"))return
         when(t) {
-            "wake" -> { if(negotiations.size<8){
-                negotiations[peer]=Pair(peer,SystemClock.elapsedRealtime()+30_000)
-                val mid=body.optString("mid")
-                if(mid.matches(Regex("[A-Za-z0-9_.:-]{1,80}"))&&wakeReplies.size<8)wakeReplies[mid]=WakeReply(peer,SystemClock.elapsedRealtime()+20_000)
-                wakeLock.acquire(120_000);startAware()
-            } }
+            "wake" -> {
+                val request=body.optString("mid")
+                val now=SystemClock.elapsedRealtime()
+                if(request.matches(Regex("[A-Za-z0-9_.:-]{1,80}"))) {
+                    if(wakeReplies.begin(peer,request,now)) {
+                        negotiations.putIfAbsent("wake:$peer:$request",Pair(peer,now+20_000))
+                        wakeLock.acquire(120_000);startAware()
+                    }
+                } else if(negotiations.size<8) {
+                    // Legacy discovery-only wake, without a pending text attempt.
+                    negotiations[peer]=Pair(peer,now+30_000)
+                    wakeLock.acquire(120_000);startAware()
+                }
+            }
             "wake_ready" -> { val mid=body.optString("mid");if(readyGate.acknowledge(mid,peer,SystemClock.elapsedRealtime()))diag("text_peer_ready",mid) }
             "file" -> {
                 val gid=body.getString("gid")
@@ -436,7 +452,7 @@ class LocalRuntime private constructor(private val context: Context) {
             val requestId=UUID.randomUUID().toString()
             val gid=UUID.randomUUID().toString()
             require(text.toByteArray().size<=LocalCipher.MAX_TEXT_BYTES&&!text.startsWith("__IMG__")&&!text.startsWith("__FILE__"))
-            val sealed=controlCipher(peer,JSONObject().put("t","text").put("mid",mid).put("text",text))
+            val sealed=controlCipher(peer,JSONObject().put("t","text").put("mid",mid).put("text",text).put("requestId",requestId))
             val budget=TextSendBudget({SystemClock.elapsedRealtime()},allowed("ble")&&sealed.toByteArray().size<=4096)
             var expiry:Runnable?=null
             var transferEngine:WifiAwareEngine?=null

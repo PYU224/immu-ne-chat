@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { generateSecretKey, getPublicKey, getEventHash, finalizeEvent, nip19 } from 'nostr-tools'
-import { NetworkRecoveryGate, relayFailureCategory, connectionLedger, openDmSubscription, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
+import { generateSecretKey, getPublicKey, getEventHash, finalizeEvent, nip19, nip44 } from 'nostr-tools'
+import { packNostrMessage, unpackNostrMessage, messageTime, NetworkRecoveryGate, relayFailureCategory, connectionLedger, openDmSubscription, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
 const key = () => { const sk = generateSecretKey(); return { privateKey: Buffer.from(sk).toString('hex'), publicKey: getPublicKey(sk), handle: 'test', displayName: 'Test', createdAt: Date.now() } }
 const a = key(), b = key(), c = key()
 const bytes = account => Buffer.from(account.privateKey, 'hex')
@@ -194,6 +194,38 @@ console.log('PASS DM AUTH: both reason formats, post-auth ownership, late comple
   recovery.close()
 }
 
+// AUTH rejection backs off independently of network failure and cannot be bypassed by resume/online.
+{
+ let now=0, serial=0
+ const timers=new Map(),opened=[]
+ const recovery=new DmRelayRecovery(['bad','good'],(relay,h)=>{opened.push({relay,h});return{close(){}}},()=>{},
+  {now:()=>now,later:(fn,ms)=>{const id=++serial;timers.set(id,{fn,ms});return id},cancel:id=>timers.delete(id)})
+ for(const delay of [30000,60000,120000,240000,480000,900000,900000]) {
+  opened.filter(x=>x.relay==='bad').at(-1).h.closed('auth failed: unknown')
+  assert.equal([...timers.values()][0].ms,delay)
+  const before=opened.length
+  recovery.refresh('app_resume');recovery.refresh('network_online')
+  assert.equal(opened.filter(x=>x.relay==='bad').length,opened.slice(0,before).filter(x=>x.relay==='bad').length)
+  const [id,t]=[...timers][0];timers.delete(id);now+=t.ms;t.fn()
+ }
+ recovery.close();assert.equal(timers.size,0)
+}
+// Failed auth cache must be discarded through the public close API before another cycle.
+{
+ const subs=[],resets=[],logs=[];let cached,attempts=0,fail=true
+ const connection={auth:sign=>cached??=(async()=>{attempts++;await sign({kind:22242,created_at:1,tags:[],content:''});if(fail)throw Error('restricted: private reason')})()}
+ const pool={subscribeMany(_r,_f,h){subs.push(h);return{close(){}}},ensureRelay:async()=>connection,
+  close(relays){resets.push(relays);cached=undefined}}
+ const open=()=>openDmSubscription(pool,'wss://bad.example',{kinds:[1059]},e=>finalizeEvent(e,bytes(b)),
+  {current:()=>true,closed(){},eose(){}},()=>{},(...s)=>logs.push(s.join(' ')))
+ const old=open();subs.at(-1).onclose(['auth-required: needed']);await new Promise(setImmediate)
+ assert.deepEqual(resets,[['wss://bad.example']]);old.close();fail=false
+ const next=open();subs.at(-1).onclose(['auth-required: needed']);await new Promise(setImmediate)
+ assert.equal(attempts,2);assert(logs.some(s=>s.includes('auth_completed')));next.close()
+ assert(!logs.join(' ').includes('private reason'))
+}
+console.log('PASS auth cache reset, per-relay rejection cooldown and online/resume guards')
+
 try {
   __reset()
   const shared = encodeNostrContact(a.publicKey, ['wss://inbox.example/', 'https://bad.example', 'wss://inbox.example'])
@@ -223,6 +255,25 @@ try {
   await sender.service.sendEncryptedDM(b.publicKey, 'remote text')
   assert(sender.subscriptions.find(s => s.filter.kinds[0] === 10050).relays.includes('wss://hint.example'))
   assert.deepEqual(sender.published[0].relays, ['wss://actual-inbox.example'], 'hint is not a DM destination without signed inbox list')
+  const originalTime=1792489072842
+  const logicalId=`msg_${originalTime}_original`
+  const sendText=packNostrMessage(logicalId,'queued')
+  const wrapping=await sender.service.sendEncryptedDM(b.publicKey,sendText)
+  const seal=JSON.parse(nip44.v2.decrypt(wrapping.content,nip44.v2.utils.getConversationKey(bytes(b),wrapping.pubkey)))
+  const rumor=JSON.parse(nip44.v2.decrypt(seal.content,nip44.v2.utils.getConversationKey(bytes(b),seal.pubkey)))
+  assert.equal(rumor.created_at,Math.floor(originalTime/1000))
+  assert.equal(unpackNostrMessage(rumor,rumor.content).createdAt,originalTime)
+  assert.equal(unpackNostrMessage({id:'foreign',created_at:123},'hello').createdAt,123000)
+  assert.equal(unpackNostrMessage({id:'foreign',created_at:123},'{"_mid":"custom","c":"x","_ts":"bad"}').createdAt,123000)
+  assert.equal(messageTime(logicalId,Date.now()),originalTime,'old queued ID recovers original time')
+  const lookups=sender.subscriptions.filter(s=>s.filter.kinds[0]===10050).length
+  sender.service.setContactRelayHints(b.publicKey,['wss://hint.example'])
+  await sender.service.sendEncryptedDM(b.publicKey,'cache retained')
+  assert.equal(sender.subscriptions.filter(s=>s.filter.kinds[0]===10050).length,lookups,'unchanged profile refresh must not evict signed inbox cache')
+  const missing=setup(c)
+  await assert.rejects(missing.service.sendEncryptedDM(a.publicKey,'offline'),/information is unavailable/)
+  assert.equal(missing.published.length,0,'no unsafe publish to unverified QR relay hints')
+  console.log('PASS encrypted creation-time preservation, legacy IDs, malformed time and inbox lookup diagnostics/cache')
   sender.service.setEnabled(false)
   const beforeOff = sender.subscriptions.length
   const local = []
