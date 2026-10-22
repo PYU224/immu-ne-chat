@@ -257,6 +257,7 @@ export class NostrService {
     return relays.map(relay => this.publishGate.run(relay,
       () => this.enabled && generation === this._inboundGeneration && account === this.account?.publicKey,
       async () => {
+        const subscription = this._dmSub
         const result = await this.pool.publish([relay], event, {
           onauth: async template => {
             if (!this.enabled || generation !== this._inboundGeneration || account !== this.account?.publicKey) throw new Error('NOSTR_SESSION_CHANGED')
@@ -264,6 +265,10 @@ export class NostrService {
           },
         })[0]
         if (result.startsWith('connection failure:')) throw new Error(result)
+        if (this.enabled && generation === this._inboundGeneration && account === this.account?.publicKey
+          && subscription === this._dmSub) {
+          subscription?.publishAccepted(relay)
+        }
         return result
       }))
   }

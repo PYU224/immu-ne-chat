@@ -6,6 +6,9 @@ type Clock = {
   cancel: (timer: ReturnType<typeof setTimeout>) => void
 }
 const clock: Clock = { now: () => Date.now(), later: (fn, ms) => setTimeout(fn, ms), cancel: timer => clearTimeout(timer) }
+const relayKey = (relay: string): string => {
+  try { return new URL(relay).href } catch { return relay }
+}
 
 /** Owns exactly one subscription/retry per relay. Reopen with the original history
  * window: advancing since to lastEmitted would lose NIP-17's backdated gift wraps. */
@@ -14,6 +17,7 @@ export class DmRelayRecovery {
   private entries = new Map<string, {
     epoch: number; failures: number; openedAt: number; sub?: Closer
     timer?: ReturnType<typeof setTimeout>; retryAt?: number; authFailures: number; authCooldown: boolean
+    networkFailure: boolean; lastPublishRecoveryAt: number
   }>()
   constructor(
     relays: string[],
@@ -22,7 +26,9 @@ export class DmRelayRecovery {
     private time: Clock = clock,
   ) {
     for (const relay of new Set(relays)) {
-      this.entries.set(relay, { epoch: 0, failures: 0, authFailures: 0, authCooldown: false, openedAt: -Infinity })
+      if ([...this.entries.keys()].some(key => relayKey(key) === relayKey(relay))) continue
+      this.entries.set(relay, { epoch: 0, failures: 0, authFailures: 0, authCooldown: false, openedAt: -Infinity,
+        networkFailure: false, lastPublishRecoveryAt: -Infinity })
       this.connect(relay)
     }
   }
@@ -51,6 +57,10 @@ export class DmRelayRecovery {
       // Repeated AUTH rejection is not a connectivity outage. Avoid signing the
       // same rejected session every minute; never penalize other healthy relays.
       entry.authCooldown = /^auth failed:/.test(reason)
+      // A publish ACK proves connectivity, not permission to read. Only allow
+      // that evidence to bypass an explicitly classified network failure.
+      entry.networkFailure = reason.split(';').every(category =>
+        ['connection_failed', 'timeout'].includes(category.trim()))
       if (entry.authCooldown) entry.authFailures = Math.min(entry.authFailures + 1, 6)
       const delay = entry.authCooldown
         ? Math.min(30_000 * 2 ** (entry.authFailures - 1), 15 * 60_000)
@@ -79,11 +89,27 @@ export class DmRelayRecovery {
       else sub.close()
     } catch (error) { failed(String(error)) }
   }
+  /** A successful publish can precede the receive retry by up to 60 seconds.
+   * Recover only this relay's failed subscription; leave live subscriptions,
+   * AUTH/policy refusals and the existing retry counters alone. */
+  publishAccepted(relay: string): void {
+    const key = [...this.entries.keys()].find(key => relayKey(key) === relayKey(relay))
+    if (key === undefined) return
+    const entry = this.entries.get(key)
+    if (this.stopped || !entry || entry.timer === undefined || !entry.networkFailure || entry.authCooldown) return
+    const now = this.time.now()
+    // Several text/receipt/profile ACKs may arrive together. A persistently
+    // failing reader must not turn that burst into an unbounded reconnect loop.
+    if (now - entry.lastPublishRecoveryAt < 15_000) return
+    entry.lastPublishRecoveryAt = now
+    this.report(key, 'publish_recovered', `remainingBackoffMs=${Math.max(0, (entry.retryAt ?? now) - now)}`)
+    this.connect(key)
+  }
   refresh(reason: string) {
     if (this.stopped) return
     for (const [relay, entry] of this.entries) {
-      // Only a real offline -> online edge may bypass backoff. The caller
-      // filters duplicate connected notifications; resume keeps normal backoff.
+      // This generic refresh bypasses network backoff only on a real online
+      // edge. publishAccepted separately uses evidence from one specific relay.
       if (entry.timer !== undefined) {
         // A suspended WebView may resume after the timer was due. Recover without
         // letting a late callback create a second subscription.
