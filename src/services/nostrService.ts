@@ -1,3 +1,4 @@
+import { RelayPublishGate } from './relayPublishGate'
 import { unpackNostrMessage } from './messageOrder'
 import { openDmSubscription } from './dmSubscription'
 import { DmRelayRecovery } from './dmRelayRecovery'
@@ -145,6 +146,13 @@ function jitteredTimestamp(): number {
 export class NostrService {
   private pool: SimplePool
   private relays: string[]
+  private readonly publishGate = new RelayPublishGate({
+    load: async () => (await Preferences.get({ key: 'immunechat_relay_publish_cooldown_v1' })).value,
+    save: value => Preferences.set({ key: 'immunechat_relay_publish_cooldown_v1', value }),
+  }, (relay, stage, detail) => {
+    const label = relay ? new URL(relay).origin : ''
+    debugLogger.info('NOSTR', `publish_${stage}`, `relay=${label} ${detail}`)
+  })
   private enabled = true
   account: Account | null = null  // conversations.ts から参照するためpublic
   private _lastProfilePublishKey = ''
@@ -244,13 +252,27 @@ export class NostrService {
     return [...new Set(this.relays)].slice(0, 3)
   }
 
+  private publishControlled(relays: string[], event: Event): Promise<string>[] {
+    const generation = this._inboundGeneration, account = this.account?.publicKey
+    return relays.map(relay => this.publishGate.run(relay,
+      () => this.enabled && generation === this._inboundGeneration && account === this.account?.publicKey,
+      async () => {
+        const result = await this.pool.publish([relay], event, {
+          onauth: async template => {
+            if (!this.enabled || generation !== this._inboundGeneration || account !== this.account?.publicKey) throw new Error('NOSTR_SESSION_CHANGED')
+            return finalizeEvent(template, this.privateKeyBytes)
+          },
+        })[0]
+        if (result.startsWith('connection failure:')) throw new Error(result)
+        return result
+      }))
+  }
+
   /** pool.publish()が返すPromise配列のうち、少なくとも1リレーのOKを待つ。 */
   private async publishAtLeastOne(relays: string[], event: Event, label: string): Promise<string> {
     this.requireEnabled(label)
     if (relays.length === 0) throw new Error(`${label}: no relay configured`)
-    const attempts = this.pool.publish(relays, event, {
-      onauth: async template => finalizeEvent(template, this.privateKeyBytes),
-    }).map(p => p.then(reason => {
+    const attempts = this.publishControlled(relays, event).map(p => p.then(reason => {
       // nostr-tools 2.23.5 は初回接続失敗を reject ではなく
       // "connection failure: ..." という解決値で返すため、受理成功と区別する。
       if (reason.startsWith('connection failure:')) throw new Error(reason)
@@ -474,9 +496,7 @@ export class NostrService {
       debugLogger.warn('NOSTR', 'recipient_inbox_unavailable', `peer=${recipientPublicKey.slice(0,16)}`)
       throw new Error('Recipient inbox relay information is unavailable; reconnect and retry')
     }
-    const pubResults = this.pool.publish(allSendRelays, wrap, {
-      onauth: async template => finalizeEvent(template, this.privateKeyBytes),
-    })
+    const pubResults = this.publishControlled(allSendRelays, wrap)
     let ackOk = false
     const ackPromise = Promise.any(
       pubResults.map((p: Promise<string>, i: number) =>
@@ -945,4 +965,5 @@ export class NostrService {
 }
 
 export const nostrService = new NostrService()
+
 

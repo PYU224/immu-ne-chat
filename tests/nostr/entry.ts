@@ -13,3 +13,6 @@ export { NetworkRecoveryGate } from '../../src/services/networkRecoveryGate'
 export { relayFailureCategory } from '../../src/services/nostrDiagnostics'
 
 export { packNostrMessage, unpackNostrMessage, messageTime } from '../../src/services/messageOrder'
+
+
+export { RelayPublishGate } from '../../src/services/relayPublishGate'

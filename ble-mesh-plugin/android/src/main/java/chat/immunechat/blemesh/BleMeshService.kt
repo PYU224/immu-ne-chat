@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.bluetooth.*
 import android.bluetooth.le.*
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -210,8 +212,34 @@ class BleMeshService(private val context: Context) {
     private val bluetoothManager: BluetoothManager =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter = bluetoothManager.adapter
-    private val bleScanner: BluetoothLeScanner get() = bluetoothAdapter.bluetoothLeScanner
-    private val bleAdvertiser: BluetoothLeAdvertiser get() = bluetoothAdapter.bluetoothLeAdvertiser
+    private var radioReceiverRegistered = false
+    private val radioReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            mainHandler.post {
+                if (!radioReceiverRegistered || !isRuntimeEnabled(context)) return@post
+                if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                    if (ownsBleEngine()) stopInternal("bluetooth_off")
+                    BackgroundDiagnostics.record(context, "ble_radio_waiting", "ble", detail = "state=$state")
+                } else if (state == BluetoothAdapter.STATE_ON && (activeOwner == null || activeOwner === this@BleMeshService)) {
+                    val restored = start(persistEnabled = false)
+                    BackgroundDiagnostics.record(context, "ble_radio_restored", "ble", detail = "started=$restored")
+                }
+            }
+        }
+    }
+    private fun registerRadioReceiver() {
+        if (radioReceiverRegistered) return
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        // Bluetooth system broadcasts may originate outside the system UID.
+        if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(radioReceiver, filter, Context.RECEIVER_EXPORTED)
+        else context.registerReceiver(radioReceiver, filter)
+        radioReceiverRegistered = true
+    }
+
+    private val bleScanner: BluetoothLeScanner? get() = bluetoothAdapter.bluetoothLeScanner
+    private val bleAdvertiser: BluetoothLeAdvertiser? get() = bluetoothAdapter.bluetoothLeAdvertiser
 
     private var gattServer: BluetoothGattServer? = null
     private val connectedClients = ConcurrentHashMap<String, BluetoothGatt>()
@@ -540,12 +568,13 @@ class BleMeshService(private val context: Context) {
     @Synchronized
     private fun start(persistEnabled: Boolean): Boolean {
         BackgroundDiagnostics.record(context, "ble_start_requested", "ble", detail = "engine=$engineId enabled=${bluetoothAdapter.isEnabled}")
-        if (!bluetoothAdapter.isEnabled) return false
         if (persistEnabled) {
             context.getSharedPreferences(BLE_IDENTITY_PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(BLE_RUNTIME_ENABLED_KEY, true)
                 .apply()
         }
+        registerRadioReceiver()
+        if (!bluetoothAdapter.isEnabled) return false
         val displacedOwner = synchronized(ownerLock) {
             if (activeOwner === this && started) {
                 if (!wakeScanMode) BleWakeReceiver.unregisterBackgroundScan(context)
@@ -602,6 +631,10 @@ class BleMeshService(private val context: Context) {
     @Synchronized
     private fun stopInternal(reason: String) {
         BackgroundDiagnostics.record(context, "ble_stop", "ble", detail = "engine=$engineId reason=$reason started=$started")
+        if (reason != "bluetooth_off" && reason != "start_failed" && radioReceiverRegistered) {
+            try { context.unregisterReceiver(radioReceiver) } catch (_: Exception) {}
+            radioReceiverRegistered = false
+        }
         wakeScanMode = false
         val wasStarted = started
         started = false
@@ -627,7 +660,7 @@ class BleMeshService(private val context: Context) {
         lastLinkLossBurstAt = 0L
         stopScanning("service_stop")
         BleWakeReceiver.unregisterBackgroundScan(context)
-        try { bleAdvertiser.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
+        try { bleAdvertiser?.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
         advertisingState = "stopped"
         connectedClients.values.forEach {
             try { it.disconnect() } catch (_: Exception) {}
@@ -1561,7 +1594,7 @@ class BleMeshService(private val context: Context) {
                     advertiseRetryScheduled = false
                     if (ownsBleEngine()) {
                         Log.w(TAG, "retrying advertising after failure ($reason)")
-                        try { bleAdvertiser.stopAdvertising(cb) } catch (_: Exception) {}
+                        try { bleAdvertiser?.stopAdvertising(cb) } catch (_: Exception) {}
                         startAdvertising()
                     }
                 }, 15_000L)
@@ -1583,8 +1616,18 @@ class BleMeshService(private val context: Context) {
             .setIncludeDeviceName(false)
             .build()
 
-        traceSection("IC_BLE_START_ADVERTISING") {
-            bleAdvertiser.startAdvertising(settings, data, advertiseCallback)
+        val ok = BleRadioGate.run({ bluetoothAdapter.isEnabled }, { bleAdvertiser }, { advertiser ->
+            traceSection("IC_BLE_START_ADVERTISING") { advertiser.startAdvertising(settings, data, advertiseCallback) }
+        }, { e -> onBleDebug?.invoke("advertiseStartFail", e.javaClass.simpleName) })
+        if (!ok) {
+            advertisingState = "waiting_radio"
+            if (bluetoothAdapter.isEnabled && ownsBleEngine() && !advertiseRetryScheduled) {
+                advertiseRetryScheduled = true
+                mainHandler.postDelayed({
+                    advertiseRetryScheduled = false
+                    if (ownsBleEngine() && bluetoothAdapter.isEnabled) startAdvertising()
+                }, 15_000L)
+            }
         }
     }
 
@@ -1714,7 +1757,8 @@ class BleMeshService(private val context: Context) {
     }
 
     private fun startScanning(phase: ScanPhase, reason: String) {
-        if (wakeScanMode) return
+        if (wakeScanMode || !ownsBleEngine()) return
+        if (!bluetoothAdapter.isEnabled) { stopScanning("radio_off"); return }
         // サービスUUIDフィルタは維持し、起動直後だけLOW_LATENCY、その後は
         // Androidに無線のデューティ比を委ねるLOW_POWERへ切り替える。
         val filters = listOf(
@@ -1752,11 +1796,18 @@ class BleMeshService(private val context: Context) {
         scanWindowId++
         scanPhase = phase
         try {
-            traceSection("IC_BLE_START_SCAN") {
-                BleScanOwnership.startNormal(
-                    { BleWakeReceiver.unregisterBackgroundScan(context, strict = true) },
-                    { bleScanner.startScan(filters, settings, scanCallback) }
-                )
+            val ok = BleRadioGate.run({ bluetoothAdapter.isEnabled && ownsBleEngine() }, { bleScanner }, { scanner ->
+                traceSection("IC_BLE_START_SCAN") {
+                    BleScanOwnership.startNormal(
+                        { BleWakeReceiver.unregisterBackgroundScan(context, strict = true) },
+                        { scanner.startScan(filters, settings, scanCallback) }
+                    )
+                }
+            }, { e -> onBleDebug?.invoke("scanStartFail", "reason=$reason error=${e.javaClass.simpleName}") })
+            if (!ok) {
+                scanActive = false; scanPhase = ScanPhase.STOPPED
+                scheduleScanRecovery(5_000L, "radio_unavailable")
+                return
             }
             scanActive = true
             traceCounter("IC_BLE_SCAN_ACTIVE", 1)
@@ -1773,7 +1824,8 @@ class BleMeshService(private val context: Context) {
                 "scanStartFail",
                 "reason=$reason error=${e.javaClass.simpleName}:${e.message ?: ""}"
             )
-            throw e
+            scheduleScanRecovery(5_000L, "scan_exception")
+            return
         }
         BackgroundDiagnostics.record(context, "ble_scan_started", "ble",
             detail = "engine=$engineId window=$scanWindowId phase=$phase reason=$reason reportDelayMs=$reportDelay")
@@ -1798,7 +1850,7 @@ class BleMeshService(private val context: Context) {
     private fun stopScanning(reason: String, strict: Boolean = false) {
         if (!scanActive && scanPhase == ScanPhase.STOPPED) return
         if (scanActive) {
-            try { bleScanner.stopScan(scanCallback) } catch (e: Exception) {
+            try { bleScanner?.stopScan(scanCallback) } catch (e: Exception) {
                 if (strict) throw e
                 Log.d(TAG, "stopScanning: stopScan threw (ignoring): ${e.message}")
             }
@@ -1820,9 +1872,17 @@ class BleMeshService(private val context: Context) {
 
     private fun scheduleScanRecovery(delayMs: Long, reason: String) {
         scanRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanRecoveryRunnable = null
+        if (!ownsBleEngine() || !bluetoothAdapter.isEnabled) return
         val recovery = Runnable {
             scanRecoveryRunnable = null
-            if (ownsBleEngine()) restartScanning(reason)
+            if (ownsBleEngine() && bluetoothAdapter.isEnabled) {
+                try { restartScanning(reason) }
+                catch (e: Exception) {
+                    onBleDebug?.invoke("scanRecoveryFailed", e.javaClass.simpleName)
+                    scheduleScanRecovery(30_000L, "recovery_exception")
+                }
+            }
         }
         scanRecoveryRunnable = recovery
         onBleDebug?.invoke("scanRecoveryScheduled", "reason=$reason delay=${delayMs}ms")
