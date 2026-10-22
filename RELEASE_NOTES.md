@@ -1,3 +1,10 @@
+## 0.1.0-alpha.24
+
+- 機内モード/Bluetoothオフ時に再スキャンがnullのスキャナーへアクセスしてクラッシュする問題を修正。無線オフ中は再試行を止め、オン復帰時に有効なローカル設定に従ってBLEを再開します。
+- Nostrの未送信Outboxを作成順に処理し、失敗した先頭を後続が追い越さないよう修正。未送信の再試行待ちは5〜30秒とし、既存の30秒周期の確認で処理します。リレー受付後の受信確認待ちとは区別します。
+- 投稿・受信確認・プロフィール・受信リレー一覧でリレー別の投稿制御を共有。投稿開始を同一リレーで1秒以上空け、rate-limitedは1分、bannedは15分を起点に最大1時間待機。拒否が続く場合は延長し、待機状態を再起動後も保持します。別の有効な受信リレーでは送信を継続します。
+- versionCode 25。実機手順: [TRANSPORT_RETRY_ALPHA24_JA.md](docs/TRANSPORT_RETRY_ALPHA24_JA.md)。Nostrのネイティブ常駐受信・本文付き通知と省電力モードは次の段階です。
+
 ## 0.1.0-alpha.23
 
 - Nostrの再送時も元の作成時刻を保持し、受信順に依存せず会話を表示。既存履歴もメッセージIDから時刻を復元して並べ直し、遅れて届いた古いメッセージで会話一覧のプレビューが巻き戻らないよう修正。
@@ -268,4 +275,5 @@ Manual runs publish a dry-run artifact only. A matching `v<versionName>` tag cre
 Delivery, persistence, and reconnection are not guaranteed. Long text, BLE chunking, attachments, Wi-Fi Aware, Nostr, dense environments, congestion, and battery use require more testing. The app has not received an independent security audit and must not be used for emergency, life-safety, disaster-response, or otherwise essential communication.
 
 See [ROADMAP.md](ROADMAP.md) and [GitHub Issues](https://github.com/PYU224/immu-ne-chat/issues) for current work.
+
 

@@ -37,6 +37,7 @@ await store.retryPendingNostr('periodic')
 assert.equal(io.calls.length,1);assert.equal(store.ackWaitingMap.get(failed).expiresAt,expires)
 assert.equal(store.ackWaitingMap.get(failed).pendingRetry,true)
 store.ackWaitingMap.get(failed).sentAt-=120001
+store.ackWaitingMap.get(failed).nostrRetryAt=0
 io.send=async()=> 'nostr'
 await store.retryPendingNostr('periodic')
 assert.equal(io.calls.at(-1)[2],failed);assert.equal(store.ackWaitingMap.get(failed).pendingRetry,false)
@@ -117,3 +118,38 @@ try {
   assert.equal(io.calls.length,0,'ACK received during persistence cancels physical resend')
 } finally {Preferences.set=originalSet}
 console.log('PASS receipt during asynchronous persistence prevents stale transport submission')
+
+// Oct 22: recovery failed for head #1; it must not be skipped while #2..#8
+// become eligible. Persist the short network retry separately from local ACK wait.
+__reset();io.messages.clear();io.conversations=[];io.calls=[];store=fresh()
+const realNow=Date.now;let now=1792617900000
+try {
+ Date.now=()=>now
+ const batch=[]
+ for(let n=1;n<=8;n++) {const id=await store.sendMessage(peer,String(n));batch.push(id);await store.markSendFailed(id,peer);now+=1000}
+ const expiry=store.ackWaitingMap.get(batch[0]).expiresAt
+ io.send=async()=>null
+ await store.retryPendingNostr('network_online',true)
+ assert.deepEqual(io.calls.map(c=>c[2]),[batch[0]])
+ assert.equal(store.ackWaitingMap.get(batch[0]).nostrRetryAt,now+5000)
+ store=fresh();await store.load();io.calls=[];io.send=async()=> 'nostr'
+ now+=4999;await store.retryPendingNostr('periodic')
+ assert.equal(io.calls.length,0,'later eligible items cannot bypass the cooling head')
+ now+=1;await store.retryPendingNostr('periodic')
+ assert.deepEqual(io.calls.map(c=>c[2]),batch)
+ assert.equal(store.ackWaitingMap.get(batch[0]).expiresAt,expiry)
+ for(const id of batch)await store.handleAck(id,peer)
+ // Repeated network failures remain bounded; other peers remain independent.
+ const bad=await store.sendMessage(peer,'unreachable');await store.markSendFailed(bad,peer)
+ io.send=async()=>null
+ for(const delay of [5000,10000,20000,30000,30000]) {
+  await store.retryPendingNostr('network_online',true)
+  assert.equal(store.ackWaitingMap.get(bad).nostrRetryAt,now+delay)
+  now+=delay
+ }
+ const second='b'.repeat(64),good=await store.sendMessage(second,'independent');await store.markSendFailed(good,second)
+ io.calls=[];io.send=async dst=>dst===second?'nostr':null
+ await store.retryPendingNostr('network_online',true)
+ assert(io.calls.some(c=>c[2]===good))
+} finally {Date.now=realNow}
+console.log('PASS Oct22 FIFO retry: short recovery, cooling head, persistence, bounded backoff, independent peers')

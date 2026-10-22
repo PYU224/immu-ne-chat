@@ -6,6 +6,7 @@ export function relayFailureCategory(error: unknown): string {
   if (text.includes('no challenge')) return 'no_challenge'
   if (/timed?\s*out|timeout/.test(text)) return 'timeout'
   if (text.includes('auth-required:')) return 'auth_required'
+  if (text.includes('banned:')) return 'banned'
   if (text.includes('rate-limited:')) return 'rate_limited'
   if (text.includes('restricted:')) return 'restricted'
   if (text.includes('invalid:')) return 'invalid'

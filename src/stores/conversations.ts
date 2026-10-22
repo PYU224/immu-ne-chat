@@ -62,7 +62,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   // ACK_WAITING_KEYを唯一の正本として扱う。
   const ackWaitingMap = ref<Map<string, {
     peerPublicKey: string; content: string; attachments: any[];
-    sentAt: number; expiresAt: number; pendingRetry?: boolean;
+    sentAt: number; expiresAt: number; pendingRetry?: boolean; nostrRetryAt?: number; nostrFailures?: number;
   }>>(new Map())
 
   const pendingQueue = ref<Array<{
@@ -559,7 +559,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         if (options.nostrPendingOnly && !v.pendingRetry) return false
         if (v.expiresAt <= now) return false
         // クールダウン: 最後の送信から2分未満は再送しない
-        if (!(options.nostrPendingOnly && options.force) && now - v.sentAt < RETRY_COOLDOWN_MS) return false
+        if (!options.nostrPendingOnly && now - v.sentAt < RETRY_COOLDOWN_MS) return false
         return true
       })
     if (toRetry.length === 0) return
@@ -568,6 +568,13 @@ export const useConversationsStore = defineStore('conversations', () => {
     retryInFlight.add(targetPubkey)
     // 1回のpeerFoundで送る上限（GATT輻輳防止）
     toRetry.sort(([a], [b]) => compareMessages({ id: a, createdAt: 0 }, { id: b, createdAt: 0 }))
+    // Pending Nostr uses the oldest item as a gate. Never filter out a cooling
+    // head and accidentally let its younger siblings overtake it.
+    if (options.nostrPendingOnly && !options.force && toRetry.length &&
+        now < (toRetry[0][1].nostrRetryAt ?? toRetry[0][1].sentAt + 5_000)) {
+      retryInFlight.delete(targetPubkey)
+      return
+    }
     const limited = toRetry.slice(0, options.nostrPendingOnly ? 20 : RETRY_MAX_PER_PEER)
     debugLogger.info('DIAG', 'ack_retry_selected', JSON.stringify({ messageIds: limited.map(([id]) => debugLogger.diagnosticId(id)) }))
     debugLogger.info('APP', `retryAckWaiting: ${limited.length}/${toRetry.length} msgs for ${targetPubkey.slice(0,16)}`)
@@ -605,12 +612,13 @@ export const useConversationsStore = defineStore('conversations', () => {
           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
           await markSent(msgId, targetPubkey, via)
         } else if (options.nostrPendingOnly) {
-          debugLogger.info('NOSTR', 'outbox_retry_deferred', `messageId=${debugLogger.diagnosticId(msgId)}`)
-          break // Keep durable entry and cooldown; no busy loop on unavailable relays.
+          deferNostrRetry(msgId)
+          break // Preserve FIFO and original expiry; retry on the next due tick.
         }
         // 書き込みキューが詰まらないよう500msインターバル
         if (!options.nostrPendingOnly) await new Promise(r => setTimeout(r, 500))
         } catch (e) {
+          if (options.nostrPendingOnly) deferNostrRetry(msgId)
           debugLogger.warn('APP', `ACK-retry failed: ${msgId.slice(0,16)} ${e}`)
           break
         }
@@ -622,12 +630,22 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
 
+  function deferNostrRetry(id: string) {
+    const entry = ackWaitingMap.value.get(id)
+    if (!entry?.pendingRetry) return // ACK/cancel may arrive during transport await.
+    const failures = Math.min((entry.nostrFailures ?? 0) + 1, 4)
+    const delay = Math.min(5_000 * 2 ** (failures - 1), 30_000)
+    entry.nostrFailures = failures
+    entry.nostrRetryAt = Date.now() + delay
+    debugLogger.info('NOSTR', 'outbox_retry_deferred', `messageId=${debugLogger.diagnosticId(id)} delayMs=${delay}`)
+  }
+
   async function retryPendingNostr(reason: string, force = false, canContinue: () => boolean = () => true) {
     if (!transportPolicy.isAllowed('nostr') || !nostrService.isEnabled() || !canContinue()) return
     const now = Date.now()
     const peers = new Set([...ackWaitingMap.value.values()]
       .filter(v => v.pendingRetry && v.expiresAt > now && !v.attachments?.length && !isAttachmentContent(v.content)
-        && !blockList.value.has(v.peerPublicKey) && (force || now - v.sentAt >= RETRY_COOLDOWN_MS))
+        && !blockList.value.has(v.peerPublicKey))
       .map(v => v.peerPublicKey))
     if (!peers.size) return
     debugLogger.info('NOSTR', 'outbox_recovery_requested', `reason=${reason} peers=${peers.size}`)
@@ -1071,4 +1089,5 @@ export const useConversationsStore = defineStore('conversations', () => {
     saveExportToFile,
   }
 })
+
 
