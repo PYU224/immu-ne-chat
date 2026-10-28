@@ -447,7 +447,8 @@ export class NostrService {
    * rumor(kind:14, 平文, 未署名) → seal(kind:13, 本鍵で署名しNIP-44暗号化)
    *   → wrap(kind:1059, 使い捨て鍵で署名しNIP-44で再暗号化)
    */
-  async sendEncryptedDM(recipientPublicKey: string, plaintext: string): Promise<Event> {
+  async sendEncryptedDM(recipientPublicKey: string, plaintext: string, canSend: () => boolean = () => true): Promise<Event> {
+    if (!canSend()) throw new Error('MESSAGE_CANCELLED')
     this.requireEnabled('sendEncryptedDM')
     if (!this.account) throw new Error('No account set')
     if (!/^[0-9a-f]{64}$/.test(recipientPublicKey))
@@ -501,6 +502,7 @@ export class NostrService {
       debugLogger.warn('NOSTR', 'recipient_inbox_unavailable', `peer=${recipientPublicKey.slice(0,16)}`)
       throw new Error('Recipient inbox relay information is unavailable; reconnect and retry')
     }
+    if (!canSend()) throw new Error('MESSAGE_CANCELLED')
     const pubResults = this.publishControlled(allSendRelays, wrap)
     let ackOk = false
     const ackPromise = Promise.any(
@@ -970,5 +972,6 @@ export class NostrService {
 }
 
 export const nostrService = new NostrService()
+
 
 

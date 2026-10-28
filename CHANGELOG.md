@@ -1,5 +1,15 @@
 ## 0.1.0-alpha.25
 
+## 0.1.0-alpha.26 (2026-10-28)
+
+- Add received-file size/count inspection and confirmed bulk deletion; preserve history and show removed attachments explicitly.
+- Add durable stop-sending controls and same-ID manual retry for failed text messages.
+- Stop pending sends when deleting a conversation; prevent late callbacks from recreating deleted chats.
+- Serialize history persistence and reconcile missing received files after restart.
+- Keep exported copies, source documents, keys, contacts and text history outside received-file cleanup.
+- See `docs/STORAGE_OUTBOX_ALPHA26_JA.md` for scope and device checks.
+
+
 - Nostrの投稿をリレーが受理した際、そのリレーのDM購読が接続失敗・タイムアウトで再試行待ちなら早期に再開。送信は復旧したのに受信確認だけが最大60秒の再接続待ちになる問題を改善します。
 - 正常な購読・別リレー・認証拒否・頻度制限・不明な拒否理由の待機は投稿成功で解除しません。同一リレーへの早期復旧は15秒以上空け、既存の再試行回数を維持。古いタイマーやアカウント／通信モード／購読変更前の投稿完了からの再接続を防ぎます。
 - `dm_subscription_publish_recovered` と残り待機時間を診断ログへ追加。
@@ -245,5 +255,6 @@ This file records user-facing changes. See [HANDOFF.md](HANDOFF.md) for engineer
 - 無線上の発見後、画面のピア一覧へ反映されるまで数秒かかる場合があります。
 - Debug APKは正式なリリース署名版ではありません。
 - 緊急通報、救命、防災、業務上必須の連絡には使用しないでください。
+
 
 

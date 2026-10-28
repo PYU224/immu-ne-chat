@@ -131,3 +131,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & java -cp $classpath 'chat.immunechat.blemesh.BleRadioGateTestKt'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'android/app/src/main/java/chat/immunechat/app/ReceivedFileStorage.kt') `
+    (Join-Path $here 'ReceivedFileStorageTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp "$testOut;$stdlib" chat.immunechat.app.ReceivedFileStorageTestKt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

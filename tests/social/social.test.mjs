@@ -200,7 +200,7 @@ async function run() {
       }]),
     })
     const s = freshStore(); await s.load()
-    check('旧pendingがOutboxへ移行', s.ackWaitingMap.has('legacy-mid'))
+    check('履歴のない旧pendingを送信しない', !s.ackWaitingMap.has('legacy-mid'))
     check('二重pendingQueueは空', s.pendingQueue.length === 0)
     check('旧Preferencesキーを削除', (await Preferences.get({ key: 'immunechat_pending_queue' })).value === null)
   }
@@ -333,4 +333,5 @@ async function run() {
 }
 
 run().catch(e => { console.error(e); process.exit(1) })
+
 

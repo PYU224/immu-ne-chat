@@ -145,6 +145,16 @@ transportSend()                          ← ここが唯一の入口
 
 ## 2. 不変条件
 
+### I-9. 受信ファイル削除と送信中止（alpha.26）
+
+- 受信ファイル削除は `ReceivedFileStorage` の専用領域・完成済みファイルだけ。受信IOとの共通ロックと確認時snapshotを必須とする。
+- 削除済み添付の表示を、遅延した完了イベントで復活させない。起動・イベント取込時に実体の不在を照合する。
+- 中止したテキストと履歴のないOutbox行を送信しない。会話削除後の遅延callbackで会話を作らない。
+- 会話の全量保存は直列化し、古い書き込みで中止状態を上書きしない。送出済みデータの回収は保証しない。
+- 検証: `tests/social/management.test.mjs`、Nostr lookup中止テスト、`ReceivedFileStorageTest.kt`。
+- 詳細: `docs/STORAGE_OUTBOX_ALPHA26_JA.md`。
+
+
 破れたら壊れる約束です。可能なものはテストで守っています。
 
 ### I-1. BLEの1パケット予算 ✅テストあり
@@ -957,3 +967,4 @@ artifact保存を行う。2026-08-31にmanual dry-run成功。対応する`v<ver
 - 実機では双方向に、通常スリープ、スワイプ終了＋スリープ、通知後に1分待って復帰、
   復帰途中での再終了、同じ本文の再送を確認する。`pendingBleInbox` が最終的に0となり、
   `message_save_completed` より前に配達ACKを要求していないことを確認する。
+

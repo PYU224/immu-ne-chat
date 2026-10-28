@@ -89,7 +89,7 @@ class LocalRuntime private constructor(private val context: Context) {
         try {
             val next=call.data
             require(next.optString("pubkey").matches(Regex("[0-9a-f]{64}")) || (next.optString("pubkey").isEmpty() && next.optJSONObject("enabled")?.optBoolean("ble")!=true && next.optJSONObject("enabled")?.optBoolean("aware")!=true))
-            if(self.isNotBlank()&&self!=next.optString("pubkey")) { stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();failureReplies.clear();declineReplies.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
+            if(self.isNotBlank()&&self!=next.optString("pubkey")) { activeTextSends.values.toList().forEach { it() };activeTextSends.clear();stoppedTextSends.clear();stopAware();cancellations=LocalCancellation { SystemClock.elapsedRealtime() };offers.clear();failureReplies.clear();declineReplies.clear();sending.values.toList().forEach { it.call.reject("account changed") };sending.clear();store.clear() }
             if (self != next.optString("pubkey") || allowed("ble") != (next.optJSONObject("enabled")?.optBoolean("ble") == true)) radioGeneration++
             if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) textRoutes.clear()
             if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) { wakeReplies.clear(); negotiations.clear() }
@@ -442,12 +442,39 @@ class LocalRuntime private constructor(private val context: Context) {
         diag("file_decline_reply",gid,"queued=$queued")
     }
     private fun psk(peer:String)=LocalCipher.derive(peerKey(peer)?:error("missing peer key"),"immunechat-aware-psk-v1").joinToString(""){"%02x".format(it)}.take(32)
-    fun sendText(call:NativeCall) { handler.post {
-        var abort: (() -> Unit)? = null
+    private val activeTextSends = mutableMapOf<String, () -> Unit>()
+    private val stoppedTextSends = mutableMapOf<String, Long>()
+    fun cancelText(call: NativeCall) { handler.post {
         try {
-            val peer=call.getString("peerId")?:error("peer required")
-            val mid=call.getString("mid")?:error("mid required")
-            val text=call.getString("content")?:error("content required")
+            val peer = call.getString("peerId") ?: error("peer required")
+            val mid = call.getString("mid") ?: error("mid required")
+            require(peer.matches(Regex("[0-9a-f]{64}")) && mid.matches(Regex("[A-Za-z0-9_.:-]{1,128}")))
+            val key = "$peer:$mid"
+            val now = SystemClock.elapsedRealtime()
+            stoppedTextSends.entries.removeAll { it.value <= now }
+            stoppedTextSends[key] = now + 120_000
+            activeTextSends.remove(key)?.invoke()
+            call.resolve()
+        } catch (e: Exception) { call.reject(e.message ?: "text cancellation failed") }
+    } }
+    fun sendText(input:NativeCall) { handler.post {
+        var abort: (() -> Unit)? = null
+        var reject: (String) -> Unit = { input.reject(it) }
+        try {
+            val peer=input.getString("peerId")?:error("peer required")
+            val mid=input.getString("mid")?:error("mid required")
+            val text=input.getString("content")?:error("content required")
+            val sendKey = "$peer:$mid"
+            stoppedTextSends.entries.removeAll { it.value <= SystemClock.elapsedRealtime() }
+            check((stoppedTextSends[sendKey] ?: 0) <= SystemClock.elapsedRealtime()) { "MESSAGE_CANCELLED" }
+            check(!activeTextSends.containsKey(sendKey)) { "text send already active" }
+            val active = java.util.concurrent.atomic.AtomicBoolean(true)
+            val call = NativeCall(input.data, { value ->
+                if (active.getAndSet(false)) { activeTextSends.remove(sendKey); input.resolve(value) }
+            }, { error ->
+                if (active.getAndSet(false)) { activeTextSends.remove(sendKey); input.reject(error) }
+            })
+            reject = { call.reject(it) }
             val account=self
             val requestId=UUID.randomUUID().toString()
             val gid=UUID.randomUUID().toString()
@@ -458,7 +485,7 @@ class LocalRuntime private constructor(private val context: Context) {
             var transferEngine:WifiAwareEngine?=null
             fun clear() { expiry?.let{handler.removeCallbacks(it)};negotiations.remove(mid);readyGate.remove(requestId) }
             fun fallback() {
-                if(!budget.finish())return
+                if(!active.get() || !budget.finish())return
                 val attemptedAware = negotiations.containsKey(mid)
                 clear()
                 transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
@@ -466,13 +493,20 @@ class LocalRuntime private constructor(private val context: Context) {
                 if(attemptedAware)textRoutes.failed(peer)
                 diag("text_ble_fallback",mid,"budgetExpired=${budget.expired()}")
                 // Queue the text before cancellation so cleanup cannot hold delivery hostage.
-                val queued=allowed("ble") && sealed.toByteArray().size<=4096 && queueBle(peer,sealed,"text:$mid") { sent ->
+                val queued=allowed("ble") && sealed.toByteArray().size<=4096 && queueBle(peer,sealed,"text:$mid", current = { active.get() }) { sent ->
                     if(sent)call.resolve(JSObject().put("route","ble")) else call.reject("local message pending")
                 }
                 if(!queued)call.reject("local message pending")
                 if(transferEngine!=null)sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
             }
             abort = { if(budget.finish()){clear();transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false))) } }
+            activeTextSends[sendKey] = {
+                budget.finish()
+                clear()
+                transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
+                call.reject("MESSAGE_CANCELLED")
+                diag("text_send_cancelled", mid)
+            }
             if(!allowed("aware")){fallback();return@post}
             if(budget.bleEligible && textRoutes.preferBle(peer)) {
                 diag("text_route_cooldown",mid,"route=ble reason=recent_nan_failure")
@@ -493,7 +527,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 handler.postDelayed(expiry!!,(budget.deadline-SystemClock.elapsedRealtime()).coerceAtLeast(0))
             }
             fun attempt() {
-                if(budget.finished)return
+                if(!active.get() || budget.finished)return
                 if(account!=self || !allowed("aware") || budget.expired()){fallback();return}
                 if(engine?.hasPeer(peer)==true&&readyGate.ready(requestId,peer,SystemClock.elapsedRealtime())){
                     readyGate.remove(requestId)
@@ -513,7 +547,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 }else handler.postDelayed({attempt()},300)
             }
             attempt()
-        }catch(e:Exception){abort?.invoke();call.reject(e.message?:"local send failed")}
+        }catch(e:Exception){abort?.invoke();reject(e.message?:"local send failed")}
     } }
     private fun fileRequest(args:JSONObject)=JSONObject().put("t","file").put("gid",args.getString("gid"))
         .put("size",args.getInt("size")).put("fileName",args.getString("fileName").take(120))
@@ -666,6 +700,7 @@ class LocalRuntime private constructor(private val context: Context) {
         catch(e:Exception){call.reject("native inbox acknowledgement failed")}
     } }
 }
+
 
 
 

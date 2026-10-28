@@ -2487,6 +2487,7 @@ class WifiAwareEngine(val context: Context) {
             }
         }
         var receivedEventQueued = false
+        val storageLease = if (inc.protocolVersion == 2) ReceivedFileStorage.beginReceive() else null
         try {
             Log.i(TAG, "receiveFileOverTcp: connecting to [$addr]:$port gid=${inc.gid}")
             stage("tcp_connecting", "[$addr]:$port")
@@ -2658,7 +2659,7 @@ class WifiAwareEngine(val context: Context) {
                     .put("peerId", inc.peerId).put("gid", inc.gid)
                     .put("error", e.message ?: "receive failed"))
             }
-        }
+        } finally { storageLease?.close() }
     }
 
     private data class ReceivedAttachment(
@@ -3193,5 +3194,6 @@ class WifiAwareEngine(val context: Context) {
         ioExecutor.shutdownNow()
     }
 }
+
 
 

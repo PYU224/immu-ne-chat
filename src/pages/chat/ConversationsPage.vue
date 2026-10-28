@@ -62,7 +62,7 @@
 
 <script setup lang="ts">
 import {
-  IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonList,
+  alertController, toastController, IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonList,
   IonItem, IonItemSliding, IonItemOptions, IonItemOption,
   IonLabel, IonAvatar, IonBadge, IonSearchbar, IonIcon,
 } from '@ionic/vue'
@@ -109,8 +109,22 @@ function previewMessage(content: string | undefined): string {
     : (content ?? '')
 }
 
+const deletingChats = new Set<string>()
 async function deleteConversation(id: string) {
-  await conversationsStore.deleteConversation(id)
+  if (deletingChats.has(id)) return
+  deletingChats.add(id)
+  try {
+    const alert = await alertController.create({
+      header: t('outbox.delete_chat'), message: t('outbox.delete_chat_confirm'),
+      buttons: [{ text: t('common.cancel'), role: 'cancel' }, { text: t('storage.delete'), role: 'confirm' }],
+    })
+    await alert.present()
+    if ((await alert.onDidDismiss()).role !== 'confirm') return
+    await conversationsStore.deleteConversation(id)
+  } catch (e: any) {
+    const key = String(e?.message ?? e).includes('CONVERSATION_TRANSFER_BUSY') ? 'outbox.transfer_busy' : 'outbox.action_failed'
+    ;(await toastController.create({ message: t(key), duration: 5000, color: 'warning' })).present()
+  } finally { deletingChats.delete(id) }
 }
 </script>
 
@@ -153,3 +167,4 @@ async function deleteConversation(id: string) {
 }
 .empty-icon { font-size: 4rem; opacity: 0.4; }
 </style>
+

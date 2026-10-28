@@ -1,3 +1,6 @@
+import { setOutgoingMessageGuard } from '@/services/sendLifecycle'
+import { cancelNativeText } from '@/services/nativeLocal'
+import { receivedFiles } from '@/services/receivedFiles'
 import { compareMessages, messageTime, orderedMessages } from '@/services/messageOrder'
 import { acceptsAttachmentUpdate } from '@/services/attachmentCancellation'
 /**
@@ -78,6 +81,16 @@ export const useConversationsStore = defineStore('conversations', () => {
   // 後方互換: SetビューはComputedで提供
   const followList = computed<Set<string>>(() => new Set([...followTimestamps.value.entries()].filter(([, ts]) => ts > 0).map(([k]) => k)))
   const blockList = computed(() => new Set([...blockTimestamps.value.entries()].filter(([, ts]) => ts > 0).map(([k]) => k)))
+
+  const deletingPeers = new Set<string>()
+  // Read the current store at every asynchronous transport boundary.
+  setOutgoingMessageGuard((peer, mid) => {
+    if (deletingPeers.has(peer)) return false
+    const conv = getConversationByPeer(peer)
+    const msg = conv && messages.value.get(conv.id)?.find(m => m.id === mid)
+    return !!msg && (msg.recipientPublicKey ?? msg.recipientPubkey) === peer
+      && ['pending', 'sending', 'sent'].includes(msg.status)
+  })
 
   // ---------- 初期化 ----------
 
@@ -166,6 +179,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         if (JSON.stringify(ordered) !== JSON.stringify(msgs)) await _saveMessages(conv.id, ordered)
       }
     }
+    await expirePendingMessages()
     // A persisted 'sending' entry has no live sender after process restart.
     // Legacy alpha.21 entries gain pendingRetry from the durable message state.
     for (const [id, entry] of ackWaitingMap.value) {
@@ -177,12 +191,13 @@ export const useConversationsStore = defineStore('conversations', () => {
           msg.status = 'pending'
           await _saveMessages(conv!.id, messages.value.get(conv!.id)!)
         }
-      } else if (msg?.status === 'delivered' || msg?.status === 'retracted') {
+      } else if (!msg || ['delivered', 'retracted', 'cancelled', 'failed'].includes(msg.status)) {
         ackWaitingMap.value.delete(id)
       }
     }
     await _saveAckWaiting()
     await _saveConversations()
+    await reconcileReceivedFiles().catch(e => debugLogger.warn('APP', 'received_files_reconcile_failed', String(e)))
   }
 
   /** 店独自の旧Preferencesキー(immunechat_conversations / msgs_<id>)を
@@ -253,6 +268,8 @@ export const useConversationsStore = defineStore('conversations', () => {
   // ---------- メッセージ ----------
 
   const messageWrites = new Map<string, Promise<unknown>>()
+  const messageSaveTails = new Map<string, Promise<void>>()
+  let conversationSaveTail: Promise<void> = Promise.resolve()
   const uncommittedMessages = new Set<string>()
   async function addMessage(conversationId: string, message: Message): Promise<boolean> {
     const previous = messageWrites.get(conversationId) ?? Promise.resolve()
@@ -263,6 +280,11 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function addMessageCommitted(conversationId: string, message: Message): Promise<boolean> {
+    if (!conversations.value.has(conversationId)) {
+      const peer = message.senderPublicKey || message.senderPubkey || message.recipientPublicKey || message.recipientPubkey
+      if (!peer || conversationId !== `conv_${peer}`) throw new Error('conversation no longer exists')
+      getOrCreateConversation(peer)
+    }
     const list = messages.value.get(conversationId) ?? []
     // 重複チェック（Nostr event.idまたはローカルmsg_id）
     if (list.some(m => m.id === message.id)) {
@@ -308,6 +330,28 @@ export const useConversationsStore = defineStore('conversations', () => {
       throw e
     }
     return true // 新規追加
+  }
+
+  /** Reconcile on startup and after imports/deletion, including a crash after unlink. */
+  async function reconcileReceivedFiles() {
+    const paths = [...messages.value.values()].flatMap(list => list.flatMap(m =>
+      (m.attachments ?? []).filter(a => !a.sourceUri && !a.localDeleted && a.localPath).map(a => a.localPath)))
+    const missing = new Set(await receivedFiles.missing(paths))
+    if (!missing.size) return
+    for (const [id, list] of messages.value) {
+      let changed = false
+      for (const message of list) for (const att of message.attachments ?? []) {
+        if (!att.sourceUri && missing.has(att.localPath)) {
+          att.localDeleted = true
+          att.localPath = ''
+          att.contentUri = undefined
+          att.uri = undefined
+          changed = true
+        }
+      }
+      if (changed) await _saveMessages(id, list)
+    }
+    await _saveConversations()
   }
 
   function parseFileContent(content: string): { name: string; mimeType: string; data: string } | null {
@@ -385,6 +429,8 @@ export const useConversationsStore = defineStore('conversations', () => {
     await addMessage(conv.id, message)
     await _saveMessages(conv.id, messages.value.get(conv.id) ?? [])
 
+    if (deletingPeers.has(peerPublicKey) || !conversations.value.has(conv.id) || messages.value.get(conv.id)?.find(m => m.id === messageId)?.status === 'cancelled') return messageId
+
     // Preserve every unexpired entry: a sixth offline message must not evict the first.
     const now = Date.now()
     ackWaitingMap.value.set(messageId, {
@@ -438,6 +484,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       if (index < 0) continue
       const current = list[index]
       const target = current.attachments?.find(att => att.transferId === transferId || current.id === transferId)
+      if (target?.localDeleted) return true
       if (target && !acceptsAttachmentUpdate(target.transferState, patch.transferState)) return true
       const nextAttachments = (current.attachments ?? []).map(att =>
         att.transferId === transferId || current.id === transferId ? { ...att, ...patch } : att)
@@ -470,39 +517,29 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function _loadAckWaiting() {
-    try {
-      const { value } = await Preferences.get({ key: ACK_WAITING_KEY })
-      if (!value) return
-      const now = Date.now()
-      const obj = JSON.parse(value)
-      const map = new Map<string, any>()
-      const expiredEntries: [string, any][] = []
-      for (const [k, v] of Object.entries(obj)) {
-        const entry = v as any
-        if (entry.expiresAt > now) {
-          map.set(k, entry)
-        } else {
-          // 期限切れ → メッセージステータスをfailedにマーク（起動時に1度だけ処理）
-          expiredEntries.push([k, entry])
-        }
+    const { value } = await Preferences.get({ key: ACK_WAITING_KEY })
+    if (!value) return
+    try { ackWaitingMap.value = new Map(Object.entries(JSON.parse(value))) }
+    catch { debugLogger.warn('APP', 'invalid outbox state') }
+  }
+
+  async function expirePendingMessages() {
+    const now = Date.now()
+    let changed = false
+    for (const [id, entry] of ackWaitingMap.value) {
+      if (entry.expiresAt > now) continue
+      const conv = getConversationByPeer(entry.peerPublicKey)
+      const list = conv && messages.value.get(conv.id)
+      const msg = list?.find(m => m.id === id)
+      if (conv && msg && ['pending', 'sending', 'sent'].includes(msg.status)) {
+        msg.status = 'failed'
+        await _saveMessages(conv.id, list!)
       }
-      // 期限切れACKのメッセージをfailedに更新（非同期、失敗しても無視）
-      if (expiredEntries.length > 0) {
-        Promise.resolve().then(async () => {
-          for (const [msgId, entry] of expiredEntries) {
-            const conv = getOrCreateConversation(entry.peerPublicKey)
-            const msgs = messages.value.get(conv.id) ?? []
-            const msg = msgs.find((m: any) => m.id === msgId)
-            if (msg && (msg.status === 'sent' || msg.status === 'pending')) {
-              msg.status = 'failed' as any
-              await _saveMessages(conv.id, msgs)
-              debugLogger.warn('APP', `ACK timeout: msg marked failed ${msgId.slice(0,16)}`)
-            }
-          }
-        }).catch(() => {})
-      }
-      ackWaitingMap.value = map
-    } catch { /* 無視 */ }
+      // Do not delete a new manual retry installed while persistence yielded.
+      if (ackWaitingMap.value.get(id) === entry) ackWaitingMap.value.delete(id)
+      changed = true
+    }
+    if (changed) await _saveAckWaiting()
   }
 
   /**
@@ -548,18 +585,20 @@ export const useConversationsStore = defineStore('conversations', () => {
   const retryInFlight = new Set<string>()
 
   async function retryAckWaiting(targetPubkey: string, options: {
-    nostrPendingOnly?: boolean; force?: boolean; canContinue?: () => boolean
+    nostrPendingOnly?: boolean; force?: boolean; canContinue?: () => boolean; messageId?: string
   } = {}) {
     if (blockList.value.has(targetPubkey)) return
+    await expirePendingMessages()
     const now = Date.now()
     const toRetry = [...ackWaitingMap.value.entries()]
-      .filter(([, v]) => {
+      .filter(([id, v]) => {
+        if (options.messageId && id !== options.messageId) return false
         if (v.peerPublicKey !== targetPubkey) return false
         if (isAttachmentContent(v.content) || v.attachments?.length) return false
         if (options.nostrPendingOnly && !v.pendingRetry) return false
         if (v.expiresAt <= now) return false
         // クールダウン: 最後の送信から2分未満は再送しない
-        if (!options.nostrPendingOnly && now - v.sentAt < RETRY_COOLDOWN_MS) return false
+        if (!options.force && !options.nostrPendingOnly && now - v.sentAt < RETRY_COOLDOWN_MS) return false
         return true
       })
     if (toRetry.length === 0) return
@@ -588,7 +627,10 @@ export const useConversationsStore = defineStore('conversations', () => {
         if (!entry || entry.expiresAt <= Date.now()) continue
         const conv = getConversationByPeer(targetPubkey)
         const message = conv && messages.value.get(conv.id)?.find(m => m.id === msgId)
-        if (message?.status === 'delivered' || message?.status === 'retracted') continue
+        if (!message || ['delivered', 'retracted', 'cancelled', 'failed'].includes(message.status)) {
+          ackWaitingMap.value.delete(msgId)
+          continue
+        }
         if (options.nostrPendingOnly && !entry.pendingRetry) continue
         try {
         // 成否にかかわらず試行時刻を先に保存する。失敗時にsentAtが古いままだと、
@@ -611,6 +653,8 @@ export const useConversationsStore = defineStore('conversations', () => {
         if (via) {
           debugLogger.success('APP', `ACK-retry sent via ${via}: ${msgId.slice(0,16)} to ${targetPubkey.slice(0,16)}`)
           await markSent(msgId, targetPubkey, via)
+        } else if (options.messageId) {
+          await markSendFailed(msgId, targetPubkey)
         } else if (options.nostrPendingOnly) {
           deferNostrRetry(msgId)
           break // Preserve FIFO and original expiry; retry on the next due tick.
@@ -641,6 +685,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function retryPendingNostr(reason: string, force = false, canContinue: () => boolean = () => true) {
+    await expirePendingMessages()
     if (!transportPolicy.isAllowed('nostr') || !nostrService.isEnabled() || !canContinue()) return
     const now = Date.now()
     const peers = new Set([...ackWaitingMap.value.values()]
@@ -758,7 +803,9 @@ export const useConversationsStore = defineStore('conversations', () => {
    * ACKが届けばhandleAck()がさらに「delivered(受信済み)」へ進める。
    */
   async function markSent(messageId: string, peerPublicKey: string, via?: 'aware' | 'ble' | 'nostr') {
-    const conv = getOrCreateConversation(peerPublicKey)
+    if (deletingPeers.has(peerPublicKey)) return
+    const conv = getConversationByPeer(peerPublicKey)
+    if (!conv) return
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === messageId)
     if (!msg || (msg.status !== 'sending' && msg.status !== 'pending')) return
@@ -771,10 +818,12 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function markSendFailed(messageId: string, peerPublicKey: string) {
-    const conv = getOrCreateConversation(peerPublicKey)
+    if (deletingPeers.has(peerPublicKey)) return
+    const conv = getConversationByPeer(peerPublicKey)
+    if (!conv) return
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === messageId)
-    if (!msg || msg.status === 'delivered' || msg.status === 'retracted') return
+    if (!msg || msg.status === 'delivered' || msg.status === 'retracted' || msg.status === 'cancelled') return
 
     if (_pendingRetentionMs <= 0) {
       // 「なし（保留しない)」設定: 保留せず失敗のまま
@@ -789,6 +838,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     msg.status = 'pending'
     await _saveMessages(conv.id, msgs)
 
+    if (messages.value.get(conv.id)?.find(m => m.id === messageId) !== msg || ['cancelled', 'delivered', 'retracted'].includes(msg.status)) return
     const now = Date.now()
     const existing = ackWaitingMap.value.get(messageId)
     ackWaitingMap.value.set(messageId, {
@@ -984,22 +1034,100 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   // ---------- 内部保存 ----------
 
+  async function retryPendingMessage(conversationId: string, messageId: string) {
+    const conv = conversations.value.get(conversationId)
+    const list = messages.value.get(conversationId)
+    const msg = list?.find(m => m.id === messageId)
+    if (!conv || !msg || !['pending', 'failed'].includes(msg.status) || msg.attachments?.length || isAttachmentContent(msg.content)) return
+    const peer = conv.peerPublicKey ?? conv.peerPubkey
+    if (deletingPeers.has(peer) || blockList.value.has(peer) || retryInFlight.has(peer)) return
+    msg.status = 'pending'
+    const old = ackWaitingMap.value.get(messageId)
+    ackWaitingMap.value.set(messageId, {
+      peerPublicKey: peer, content: msg.content, attachments: [], pendingRetry: true,
+      sentAt: 0, expiresAt: old && old.expiresAt > Date.now() ? old.expiresAt : Date.now() + Math.max(_pendingRetentionMs, ACK_TTL_MS),
+    })
+    await _saveMessages(conversationId, list!)
+    await _saveAckWaiting()
+    await retryAckWaiting(peer, { force: true, messageId })
+  }
+
+  /** Stop future delivery; already transmitted data cannot be recalled. */
+  async function cancelPendingMessage(conversationId: string, messageId: string) {
+    const conv = conversations.value.get(conversationId)
+    const list = messages.value.get(conversationId)
+    const msg = list?.find(m => m.id === messageId)
+    if (!conv || !msg || msg.attachments?.length || !['pending', 'sending', 'sent', 'failed', 'cancelled'].includes(msg.status)) return
+    const peer = conv.peerPublicKey ?? conv.peerPubkey
+    if ((msg.recipientPublicKey ?? msg.recipientPubkey) !== peer) return
+    msg.status = 'cancelled' // Synchronous barrier for late callbacks and lookup completion.
+    ackWaitingMap.value.delete(messageId)
+    // Start native cancellation immediately, but always commit the durable stop even if it fails.
+    const stopped = cancelNativeText(peer, messageId).then(() => null, e => e)
+    await _saveMessages(conversationId, list!)
+    await _saveAckWaiting()
+    const error = await stopped
+    if (error) throw error
+  }
+
   // 会話を削除（永続化まで行う）
   async function deleteConversation(conversationId: string) {
-    conversations.value.delete(conversationId)
-    messages.value.delete(conversationId)
-    await storageSaveMessages(conversationId, [])  // SQLite側の当該メッセージを削除
-    await Preferences.remove({ key: `msgs_${conversationId}` })  // 旧キーの掃除
-    await _saveConversations()
+    const conv = conversations.value.get(conversationId)
+    if (!conv) return
+    const list = messages.value.get(conversationId) ?? []
+    // Do not hide a live attachment transfer without stopping its native owner.
+    if (list.some(m => m.attachments?.some(a => ['offered', 'accepted', 'transferring'].includes(a.transferState ?? '')))) {
+      throw new Error('CONVERSATION_TRANSFER_BUSY')
+    }
+    const peer = conv.peerPublicKey ?? conv.peerPubkey
+    if (deletingPeers.has(peer)) return
+    deletingPeers.add(peer)
+    try {
+      const pendingIds = new Set([
+        ...list.filter(m => !m.attachments?.length && ['pending', 'sending', 'sent', 'failed', 'cancelled'].includes(m.status))
+          .filter(m => (m.recipientPublicKey ?? m.recipientPubkey) === peer).map(m => m.id),
+        ...[...ackWaitingMap.value].filter(([, e]) => e.peerPublicKey === peer).map(([id]) => id),
+      ])
+      for (const msg of list) if (pendingIds.has(msg.id)) msg.status = 'cancelled'
+      for (const id of pendingIds) ackWaitingMap.value.delete(id)
+      const nativeStops = Promise.all([...pendingIds].map(id => cancelNativeText(peer, id).then(() => null, e => e)))
+      await _saveMessages(conversationId, list)
+      await _saveAckWaiting()
+      const stopError = (await nativeStops).find(Boolean)
+      if (stopError) throw stopError
+      // Serialize deletion with inbound imports. Later incoming messages create a new chat.
+      const previous = messageWrites.get(conversationId) ?? Promise.resolve()
+      const deletion = previous.catch(() => {}).then(async () => {
+        await messageSaveTails.get(conversationId)?.catch(() => {})
+        for (const [id, entry] of ackWaitingMap.value) if (entry.peerPublicKey === peer) ackWaitingMap.value.delete(id)
+        await _saveAckWaiting()
+        conversations.value.delete(conversationId)
+        messages.value.delete(conversationId)
+        await storageSaveMessages(conversationId, [])
+        await Preferences.remove({ key: `msgs_${conversationId}` })
+        await _saveConversations()
+      })
+      messageWrites.set(conversationId, deletion)
+      try { await deletion }
+      finally { if (messageWrites.get(conversationId) === deletion) messageWrites.delete(conversationId) }
+    } finally { deletingPeers.delete(peer) }
   }
 
   async function _saveConversations() {
-    // 2026-07-19: storage.ts経由でSQLiteへ(Web/失敗時はPreferencesに自動フォールバック)
-    await storageSaveConversations(Array.from(conversations.value.values()))
+    const saving = conversationSaveTail.catch(() => {}).then(() =>
+      storageSaveConversations(Array.from(conversations.value.values())))
+    conversationSaveTail = saving
+    await saving
   }
 
-  async function _saveMessages(conversationId: string, msgs: Message[]) {
-    await storageSaveMessages(conversationId, msgs)
+  async function _saveMessages(conversationId: string, _msgs: Message[]) {
+    // Full-list replacement must not race a stop/delete with an earlier disk write.
+    const previous = messageSaveTails.get(conversationId) ?? Promise.resolve()
+    const saving = previous.catch(() => {}).then(() =>
+      storageSaveMessages(conversationId, messages.value.get(conversationId) ?? []))
+    messageSaveTails.set(conversationId, saving)
+    try { await saving }
+    finally { if (messageSaveTails.get(conversationId) === saving) messageSaveTails.delete(conversationId) }
   }
 
   /**
@@ -1058,6 +1186,10 @@ export const useConversationsStore = defineStore('conversations', () => {
     getOrCreateConversation,
     getConversationByPeer,
     deleteConversation,
+    cancelPendingMessage,
+    retryPendingMessage,
+    expirePendingMessages,
+    reconcileReceivedFiles,
     getConversationsSorted,
     addMessage,
     markAsRead,
@@ -1089,5 +1221,6 @@ export const useConversationsStore = defineStore('conversations', () => {
     saveExportToFile,
   }
 })
+
 
 
