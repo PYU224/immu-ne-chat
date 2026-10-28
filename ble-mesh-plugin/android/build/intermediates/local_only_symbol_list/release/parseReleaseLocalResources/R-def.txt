@@ -1,3 +1,13 @@
 R_DEF: Internal format may change without notice
 local
 drawable ic_stat_immunechat
+string ic_background_channel
+string ic_background_description
+string ic_background_running
+string ic_file_offer
+string ic_message_channel
+string ic_nearby_device
+string ic_new_message
+string ic_recovery_required
+string ic_request_channel
+string ic_wake_channel

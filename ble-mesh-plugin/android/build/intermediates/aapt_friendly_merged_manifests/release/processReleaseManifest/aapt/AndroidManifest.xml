@@ -77,7 +77,10 @@
         android:required="false" />
 
     <application>
-
+        <receiver
+            android:name="chat.immunechat.blemesh.BleRecoveryReceiver"
+            android:enabled="true"
+            android:exported="false" />
         <!-- BLEメッシュフォアグラウンドサービス（Android 14対応） -->
         <service
             android:name="chat.immunechat.blemesh.BleMeshForegroundService"
@@ -90,15 +93,6 @@
             android:name="chat.immunechat.blemesh.BleWakeReceiver"
             android:enabled="true"
             android:exported="false" />
-
-        <provider
-            android:authorities="dollar_openBracket_applicationId_closeBracket.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true" >
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
     </application>
 
 </manifest>
