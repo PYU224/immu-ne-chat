@@ -33,6 +33,8 @@ await esbuild.build({
     '@/services/transportPolicy': stub,
     '@/services/bleService': stub,
     '@/services/storage': stub,
+    '@/services/nativeLocal': stub,
+    '@/services/receivedFiles': stub,
     '@/services/debugLogger': stub,
     '@/composables/useTransport': stub,
     '@/stores/settings': stub,
@@ -40,3 +42,4 @@ await esbuild.build({
   loader: { '.ts': 'ts' },
 })
 console.log('built')
+

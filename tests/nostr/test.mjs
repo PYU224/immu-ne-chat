@@ -271,6 +271,20 @@ try {
   await sender.service.sendEncryptedDM(b.publicKey,'cache retained')
   assert.equal(sender.subscriptions.filter(s=>s.filter.kinds[0]===10050).length,lookups,'unchanged profile refresh must not evict signed inbox cache')
   const missing=setup(c)
+  const cancelledLookup = setup(a)
+  let lookupHandler
+  cancelledLookup.service.pool.subscribeMany = (_relays, _filter, handlers) => {
+    lookupHandler = handlers
+    return { close() {} }
+  }
+  let allowed = true
+  const stoppedSend = cancelledLookup.service.sendEncryptedDM(b.publicKey, 'cancel during lookup', () => allowed)
+  await new Promise(setImmediate)
+  allowed = false
+  lookupHandler.onevent(list)
+  lookupHandler.oneose()
+  await assert.rejects(stoppedSend, /MESSAGE_CANCELLED/)
+  assert.equal(cancelledLookup.published.length, 0, 'cancelled inbox lookup must not publish the DM')
   await assert.rejects(missing.service.sendEncryptedDM(a.publicKey,'offline'),/information is unavailable/)
   assert.equal(missing.published.length,0,'no unsafe publish to unverified QR relay hints')
   console.log('PASS encrypted creation-time preservation, legacy IDs, malformed time and inbox lookup diagnostics/cache')
@@ -383,3 +397,4 @@ try {
 } finally {
   for (const service of services) { service.destroy(); clearTimeout(service._seenWrapSaveTimer) }
 }
+

@@ -129,10 +129,14 @@
               </div>
               <!-- 保留中メッセージの再送ボタン -->
               <span
-                v-if="isMyMessage(msg) && msg.status === 'pending'"
+                v-if="isMyMessage(msg) && !msg.attachments?.length && ['pending', 'failed'].includes(msg.status)"
                 class="retry-btn"
                 @click="retryMessage(msg)"
               > {{ t('ui.retry') }} </span>
+              <ion-button v-if="isMyMessage(msg) && !msg.attachments?.length && ['pending', 'sending', 'sent'].includes(msg.status)"
+                size="small" fill="clear" color="danger" @click.stop="stopPendingMessage(msg)">
+                {{ t('outbox.stop') }}
+              </ion-button>
             </div>
           </div>
         </div>
@@ -442,7 +446,7 @@ function statusLabel(status: string, via?: string): string {
   if (status === 'sent' && via === 'nostr') return t('ui.relay_accepted')
   const map: Record<string, string> = {
     sending: t('ui.sending'), sent: t('ui.sent'), delivered: t('ui.delivered'),
-    failed: t('ui.send_failed'), pending: t('ui.pending')
+    failed: t('ui.send_failed'), pending: t('ui.pending'), cancelled: t('outbox.stopped')
   }
   return map[status] ?? status
 }
@@ -495,23 +499,28 @@ async function sendMessage() {
   scrollToBottom()
 }
 
-async function retryMessage(msg: any) {
-  if (!msg || msg.status !== 'pending') return
-  const target = msg
-  // 同じmessage idのまま、利用者操作による即時再送を1回だけ試みる。
-  // (conversationsStore.sendMessageを再度呼ぶと別IDの新規メッセージが複製されてしまうため使わない)
-  const deviceAddress = bleService.getDeviceAddressByPubkey(peerPubkey.value)
-  const usedTransport = await transport.sendMessage({
-    dstPubkey: peerPubkey.value,
-    deviceAddress: deviceAddress ?? undefined,
-    content: target.content,
-    mid: target.id,
-  }).catch(() => null)
-  if (!usedTransport) {
-    await conversationsStore.markSendFailed(target.id, peerPubkey.value)
-  } else {
-    await conversationsStore.markSent(target.id, peerPubkey.value, usedTransport)
-  }
+const outboxActions = new Set<string>()
+async function retryMessage(msg: Message) {
+  if (outboxActions.has(msg.id)) return
+  const conv = conversationsStore.getConversationByPeer(peerPubkey.value)
+  if (!conv) return
+  outboxActions.add(msg.id)
+  try { await conversationsStore.retryPendingMessage(conv.id, msg.id) }
+  catch { (await toastController.create({ message: t('outbox.action_failed'), duration: 4000, color: 'warning' })).present() }
+  finally { outboxActions.delete(msg.id) }
+}
+async function stopPendingMessage(msg: Message) {
+  const conv = conversationsStore.getConversationByPeer(peerPubkey.value)
+  if (!conv) return
+  const alert = await alertController.create({
+    header: t('outbox.stop'), message: t('outbox.stop_confirm'),
+    buttons: [{ text: t('common.cancel'), role: 'cancel' }, { text: t('outbox.stop'), role: 'confirm' }],
+  })
+  await alert.present()
+  if ((await alert.onDidDismiss()).role !== 'confirm') return
+  // Stopping remains available while a manual send is awaiting the network.
+  try { await conversationsStore.cancelPendingMessage(conv.id, msg.id) }
+  catch { (await toastController.create({ message: t('outbox.action_failed'), duration: 5000, color: 'warning' })).present() }
 }
 
 async function scrollToBottom(smooth = true) {
@@ -628,6 +637,7 @@ async function attachFile() {
 }
 
 function attachmentPreviewUrl(att: Attachment): string {
+  if (att.localDeleted) return ''
   if (att.transferState !== 'complete') return ''
   if (att.uri?.startsWith('data:image/')) return att.uri
   const path = att.localPath
@@ -641,10 +651,12 @@ function viewImage(uri: string) {
 }
 
 function isReceivedAttachment(att: Attachment): boolean {
+  if (att.localDeleted) return false
   return !!att.localPath && !att.sourceUri && !att.localPath.startsWith('content://')
 }
 
 function attachmentStateLabel(att: Attachment): string {
+  if (att.localDeleted) return t('storage.deleted_attachment')
   const failureKey = attachmentFailureKey(att.error)
   const failure = failureKey ? t(failureKey) : att.error
   if (!att.transferState) return ''
@@ -1185,4 +1197,5 @@ ion-footer { background: var(--ion-toolbar-background); }
   color: var(--ion-color-medium, #92949c);
 }
 </style>
+
 

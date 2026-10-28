@@ -421,5 +421,30 @@
     "offline": "The goal is to help nearby people communicate when internet access is unavailable. BLE and Wi-Fi Aware work locally; Nostr needs internet access.",
     "status": "Experimental: delivery after closing the app or while it sleeps is still under investigation.",
     "license_pending": "Under consideration"
+  },
+  "storage": {
+    "received_files": "Received files",
+    "usage": "{count} files · {size}",
+    "scope": "Completed files stored inside ImmuneChat. Exported copies and original files you sent are kept. Older inline attachments and incomplete transfers are not included.",
+    "unavailable": "Storage usage unavailable",
+    "refresh": "Refresh",
+    "delete_all": "Delete all received files",
+    "delete": "Delete",
+    "confirm": "Delete {count} received files ({size}) from this device? This cannot be undone. Text history, contacts and your account will be kept.",
+    "result": "Deleted {count} files ({size}). Failed: {failed}.",
+    "history_retry": "History could not be updated. Reopen the app to retry.",
+    "busy": "A file is being received. Wait for it to finish and try again.",
+    "changed": "The received files changed. Review the updated usage and confirm again.",
+    "failed": "Could not delete received files. Refresh and try again.",
+    "deleted_attachment": "File deleted from this device"
+  },
+  "outbox": {
+    "stop": "Stop sending",
+    "stopped": "Sending stopped",
+    "stop_confirm": "Stop further delivery attempts? Data already transmitted may still reach the recipient. This does not recall a delivered message.",
+    "action_failed": "The operation could not be completed. Check the message status and try again.",
+    "delete_chat": "Delete conversation",
+    "delete_chat_confirm": "Delete this conversation and stop its pending sends? Already transmitted messages may still arrive. Received files remain until you delete them in Settings.",
+    "transfer_busy": "Finish or cancel the attachment transfer before deleting this conversation."
   }
 }

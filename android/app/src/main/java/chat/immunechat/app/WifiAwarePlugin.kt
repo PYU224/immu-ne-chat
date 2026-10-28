@@ -75,6 +75,34 @@ class WifiAwarePlugin : Plugin() {
         ioExecutor.shutdown()
         super.handleOnDestroy()
     }
+    private fun receivedStorage() = ReceivedFileStorage(File(context.filesDir, "received"))
+    @PluginMethod
+    fun getReceivedFileStorage(call: PluginCall) { ioExecutor.execute {
+        try {
+            val info = receivedStorage().snapshot()
+            call.resolve(JSObject().put("count", info.count).put("bytes", info.bytes).put("snapshot", info.token))
+        } catch (e: Exception) { call.reject(e.message ?: "storage inspection failed") }
+    } }
+    @PluginMethod
+    fun deleteReceivedFiles(call: PluginCall) {
+        val snapshot = call.getString("snapshot") ?: run { call.reject("snapshot required"); return }
+        ioExecutor.execute {
+            try {
+                val result = receivedStorage().delete(snapshot)
+                call.resolve(JSObject().put("count", result.count).put("bytes", result.bytes).put("failed", result.failed))
+            } catch (e: Exception) { call.reject(e.message ?: "storage deletion failed") }
+        }
+    }
+    @PluginMethod
+    fun getMissingReceivedFiles(call: PluginCall) {
+        val input = call.getArray("paths") ?: run { call.reject("paths required"); return }
+        val paths = (0 until input.length()).map { input.optString(it) }
+        ioExecutor.execute {
+            try { call.resolve(JSObject().put("paths", JSArray(receivedStorage().missing(paths)))) }
+            catch (e: Exception) { call.reject(e.message ?: "storage inspection failed") }
+        }
+    }
+
     // ── Phase 2: Storage Access Framework ───────────────────────────
     // ファイル本体をWebViewへ渡さず、content:// URIと検証用メタデータだけを返す。
     @PluginMethod
@@ -244,7 +272,10 @@ class WifiAwarePlugin : Plugin() {
     @PluginMethod
     fun sendLocalText(call: PluginCall) = runtime.sendText(wrap(call))
     @PluginMethod
+    fun cancelLocalText(call: PluginCall) = runtime.cancelText(wrap(call))
+    @PluginMethod
     fun drainLocalEvents(call: PluginCall) = runtime.drain(wrap(call))
     @PluginMethod
     fun acknowledgeLocalEvent(call: PluginCall) = runtime.acknowledge(wrap(call))
 }
+

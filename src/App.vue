@@ -759,7 +759,10 @@ onMounted(async () => {
     observeNetwork(connected)
   }))
   void readNetworkStatus()
-  outboxRecoveryTimer = setInterval(() => recoverNostrOutbox('periodic_30s'), 30_000)
+  outboxRecoveryTimer = setInterval(() => {
+    void conversationsStore.expirePendingMessages().catch(e => debugLogger.warn('APP', 'outbox_expiry_failed', String(e)))
+    recoverNostrOutbox('periodic_30s')
+  }, 30_000)
   debugLogger.info('DIAG', 'app_mounted', JSON.stringify({ visibility: document.visibilityState }))
   // WiFi Awareのチャンク外装に載る送信者ヒント(先頭8hex)から
   // 完全なpubkeyを引けるようにする。既知ピアを知っているのはここだけ。
@@ -1338,6 +1341,7 @@ async function initializeWithAccount(acc: any) {
             if (activeChatPubkey.value !== peerId) {
               await sendMessageNotification(peerId, `📎 ${fileName}`)
             }
+            await conversationsStore.reconcileReceivedFiles().catch(e => debugLogger.warn('APP', 'received_files_reconcile_failed', String(e)))
             debugLogger.success('WIFI', `v2 attachment verified and stored gid=${gid}`)
             return
           }
@@ -1606,5 +1610,6 @@ async function initializeWithAccount(acc: any) {
 }
 .request-actions { display: flex; flex-direction: column; gap: 8px; }
 </style>
+
 
 

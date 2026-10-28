@@ -201,6 +201,22 @@
       </ion-list>
 
 
+      <ion-list v-if="receivedFiles.supported()">
+        <ion-item>
+          <ion-label class="ion-text-wrap">
+            {{ t('storage.received_files') }}
+            <p>{{ storageInfo ? t('storage.usage', { count: storageInfo.count, size: storageSize(storageInfo.bytes) }) : t('storage.unavailable') }}</p>
+            <p>{{ t('storage.scope') }}</p>
+          </ion-label>
+          <ion-button slot="end" fill="clear" :disabled="storageBusy" @click="refreshReceivedStorage">{{ t('storage.refresh') }}</ion-button>
+        </ion-item>
+        <ion-item>
+          <ion-button color="danger" :disabled="storageBusy || !storageInfo?.count" @click="clearReceivedFiles">
+            {{ t('storage.delete_all') }}
+          </ion-button>
+        </ion-item>
+      </ion-list>
+
       <!-- デバッグ -->
       <ion-list-header><ion-label> {{ t('ui.development_and_debugging') }} </ion-label></ion-list-header>
       <ion-list>
@@ -240,7 +256,7 @@
 
 <script setup lang="ts">
 import {
-  toastController, IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
+  alertController, onIonViewWillEnter, toastController, IonPage, IonHeader, IonToolbar, IonTitle, IonContent,
   IonList, IonListHeader, IonItem, IonLabel, IonInput,
   IonToggle, IonSelect, IonSelectOption, IonRange,
   IonIcon, IonNote, IonBadge, IonButton,
@@ -261,6 +277,7 @@ import { nostrService } from '@/services/nostrService'
 import { bleMessaging } from '@/services/bleMessaging'
 import { bleService } from '@/services/bleService'
 import { transportPolicy, routesForMode } from '@/services/transportPolicy'
+import { receivedFiles, type ReceivedStorageInfo } from '@/services/receivedFiles'
 import { WifiAware } from '@/plugins/WifiAware'
 
 const { t } = useI18n()
@@ -288,6 +305,48 @@ const transportModeDescription = computed(() => ({
   'wifi-aware-only': t('ui.start_send_and_receive_using_wi_fi'),
   'nostr-only': t('ui.start_send_and_receive_using_nostr_only'),
 }[settings.value.transportMode ?? 'auto']))
+
+const storageInfo = ref<ReceivedStorageInfo | null>(null)
+const storageBusy = ref(false)
+function storageSize(bytes: number) { return `${(bytes / 1024 / 1024).toFixed(2)} MiB` }
+async function refreshReceivedStorage() {
+  if (!receivedFiles.supported() || storageBusy.value) return
+  storageBusy.value = true
+  try { storageInfo.value = await receivedFiles.inspect() }
+  catch { storageInfo.value = null }
+  finally { storageBusy.value = false }
+}
+onIonViewWillEnter(refreshReceivedStorage)
+async function clearReceivedFiles() {
+  if (storageBusy.value || !storageInfo.value?.count) return
+  storageBusy.value = true
+  const selected = storageInfo.value
+  try {
+    const alert = await alertController.create({
+      header: t('storage.delete_all'),
+      message: t('storage.confirm', { count: selected.count, size: storageSize(selected.bytes) }),
+      buttons: [{ text: t('common.cancel'), role: 'cancel' }, { text: t('storage.delete'), role: 'confirm' }],
+    })
+    await alert.present()
+    if ((await alert.onDidDismiss()).role !== 'confirm') return
+    const result = await receivedFiles.delete(selected.snapshot)
+    let reconciled = true
+    await conversationsStore.reconcileReceivedFiles().catch(() => { reconciled = false })
+    ;(await toastController.create({
+      message: t('storage.result', { count: result.count, size: storageSize(result.bytes), failed: result.failed })
+        + (reconciled ? '' : ` ${t('storage.history_retry')}`),
+      duration: 6000, color: result.failed || !reconciled ? 'warning' : 'success',
+    })).present()
+  } catch (e: any) {
+    const reason = String(e?.message ?? e)
+    const key = reason.includes('RECEIVED_FILES_BUSY') ? 'storage.busy'
+      : reason.includes('RECEIVED_FILES_CHANGED') ? 'storage.changed' : 'storage.failed'
+    ;(await toastController.create({ message: t(key), duration: 5000, color: 'warning' })).present()
+  } finally {
+    storageBusy.value = false
+    await refreshReceivedStorage()
+  }
+}
 
 async function save(): Promise<boolean> {
   try {
@@ -410,4 +469,5 @@ function openDebugLog() {
   opacity: 1;
 }
 </style>
+
 

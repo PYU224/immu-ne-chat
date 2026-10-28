@@ -1,8 +1,10 @@
+import { maySendMessage } from './sendLifecycle'
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { nip44 } from 'nostr-tools'
 import { transportPolicy } from './transportPolicy'
 
 interface NativeLocalPlugin {
+  cancelLocalText(options: { peerId: string; mid: string }): Promise<void>
   configureLocal(options: object): Promise<void>
   sendLocalText(options: { peerId: string; content: string; mid: string }): Promise<{route: 'ble'|'aware'}>
 }
@@ -12,6 +14,7 @@ export function setNativeLocalSync(callback: () => Promise<void>) { sync = callb
 export async function sendNativeText(peerId: string, content: string, mid: string) {
   if (!sync) throw new Error('native local delivery not configured')
   await sync()
+  if (!maySendMessage(peerId, mid)) throw new Error('MESSAGE_CANCELLED')
   return NativeLocal.sendLocalText({peerId,content,mid})
 }
 export async function configureNativeLocal(account: {publicKey:string;privateKey:string}, peers: string[], blocked: string[]) {
@@ -28,4 +31,9 @@ export async function configureNativeLocal(account: {publicKey:string;privateKey
 export async function clearNativeLocal() {
   sync = undefined
   if (Capacitor.getPlatform() === 'android') await NativeLocal.configureLocal({pubkey:'',keys:{},blocked:[],enabled:{ble:false,aware:false,nostr:false}})
+}
+
+
+export async function cancelNativeText(peerId: string, mid: string): Promise<void> {
+  if (Capacitor.getPlatform() === 'android') await NativeLocal.cancelLocalText({ peerId, mid })
 }

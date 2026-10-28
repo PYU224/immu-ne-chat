@@ -34,7 +34,7 @@ export interface PeerProfile {
 }
 
 // --- メッセージ ---
-export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'failed' | 'retracted' | 'pending'
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'failed' | 'retracted' | 'pending' | 'cancelled'
 // 'wifi-direct' と 'wifidirect' 両方受け付ける
 export type TransportType = 'nostr' | 'ble' | 'wifi-direct' | 'wifidirect' | 'wifiaware'
 export type MessageTransport = TransportType
@@ -67,6 +67,8 @@ export interface Attachment {
   /** Phase 2: 転送単位IDと検証済みSHA-256。 */
   transferId?: string
   sha256?: string
+  /** The app-owned received body has been removed; history remains. */
+  localDeleted?: boolean
   sourceUri?: string
   contentUri?: string
   transferState?: 'offered' | 'accepted' | 'transferring' | 'complete' | 'failed' | 'cancelled'
@@ -160,4 +162,5 @@ export interface AppSettings {
   messagePendingHours?: number | null        // 保留メッセージ保持時間(null=無期限, 0=保留なし)
   transportMode?: TransportMode              // 通信経路。既定はauto
 }
+
 

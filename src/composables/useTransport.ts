@@ -1,3 +1,4 @@
+import { maySendMessage } from '@/services/sendLifecycle'
 import { packNostrMessage } from '@/services/messageOrder'
 import { Capacitor } from '@capacitor/core'
 import { sendNativeText } from '@/services/nativeLocal'
@@ -296,6 +297,7 @@ function _resolveBleAddress(dstPubkey: string, fallback?: string): string | unde
 
 /** Nostr送信(既存のNIP-17ラッパー形式 {_mid, c}) */
 async function _sendViaNostr(dstPubkey: string, content: string, mid: string): Promise<boolean> {
+  if (!maySendMessage(dstPubkey, mid)) return false
   const traceId = `msg:${mid}`
   if (!transportPolicy.guard('nostr', 'send_message', traceId, dstPubkey)) return false
   const startedAt = Date.now()
@@ -304,7 +306,7 @@ async function _sendViaNostr(dstPubkey: string, content: string, mid: string): P
     peerPubkey: dstPubkey, messageId: mid,
   })
   try {
-    await nostrService.sendEncryptedDM(dstPubkey, packNostrMessage(mid, content))
+    await nostrService.sendEncryptedDM(dstPubkey, packNostrMessage(mid, content), () => maySendMessage(dstPubkey, mid))
     debugLogger.trace('SUCCESS', {
       traceId, operation: 'send_message', stage: 'TRANSPORT_ACCEPTED', transport: 'nostr',
       peerPubkey: dstPubkey, messageId: mid, elapsedMs: Date.now() - startedAt, outcome: 'success',
@@ -326,6 +328,7 @@ async function _fallbackBleNostr(
   dstPubkey: string, content: string, mid: string, allowNostr: boolean,
 ): Promise<TransportKind | null> {
   // ここから先は別経路が所有する。同じmidのNAN NACK再送を停止する。
+  if (!maySendMessage(dstPubkey, mid)) return null
   cancelAwareRecovery(mid, 'transport_fallback')
   const bleAddr = transportPolicy.isAllowed('ble') ? _resolveBleAddress(dstPubkey) : undefined
   if (bleAddr) {
@@ -362,6 +365,7 @@ export interface TransportSendOptions {
 export async function transportSend(
   dstPubkey: string, content: string, mid: string, opts: TransportSendOptions = {},
 ): Promise<TransportKind | null> {
+  if (!maySendMessage(dstPubkey, mid)) return null
   if (!dstPubkey || !/^[0-9a-f]{64}$/i.test(dstPubkey)) {
     debugLogger.error('TRANSPORT', `transportSend: invalid dstPubkey "${dstPubkey?.slice(0, 16)}"`)
     return null
@@ -399,6 +403,7 @@ export async function transportSend(
       if (await _sendViaNostr(dstPubkey, content, mid)) return 'nostr'
       if (opts.nostrOnlyOnPreferredFailure) return null
     }
+    if (!maySendMessage(dstPubkey, mid)) return null
     if (transportPolicy.isAllowed('ble') || transportPolicy.isAllowed('aware')) {
       try { return (await sendNativeText(dstPubkey,content,mid)).route }
       catch (e) { debugLogger.warn('TRANSPORT','Native local send pending',String(e)) }
@@ -441,6 +446,7 @@ export async function transportSend(
     }
   }
 
+  if (!maySendMessage(dstPubkey, mid)) return null
   // ── Step 1: WiFi Aware ──
   if (transportPolicy.isAllowed('aware') && wifiAwareReady.value && cap?.wifiAware && sealedBytes <= AWARE_MAX_SEALED_BYTES) {
     // 失敗フォールバック用に平文を保持(BLE/Nostrは各自暗号化する)
@@ -519,6 +525,7 @@ export async function transportSend(
       })
       await waitForAwarePeerIdle(dstPubkey)
       const psk = await getAwarePsk(dstPubkey)
+      if (!maySendMessage(dstPubkey, mid)) return null
       const transferGid = `wf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       debugLogger.info('TRANSPORT',
         `aware TCP: prepareFile開始 → ${dstPubkey.slice(0, 16)}`,
@@ -568,6 +575,7 @@ export async function transportSend(
     }
   }
 
+  if (!maySendMessage(dstPubkey, mid)) return null
   // ── Step 2: BLE ──
   const bleAddr = transportPolicy.isAllowed('ble')
     ? _resolveBleAddress(dstPubkey, opts.deviceAddress) : undefined
@@ -726,3 +734,4 @@ export function useTransport() {
     stopTransport,
   }
 }
+

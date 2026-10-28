@@ -26,3 +26,8 @@ export const debugLogger = {
   trace(){}, info(){}, warn(){}, error(){}, success(){}, debug(){},
 }
 
+
+
+export const __storageHarness = { missing: [], cancelled: [], cancel: async () => {} }
+export const receivedFiles = { async missing(paths) { return paths.filter(p => __storageHarness.missing.includes(p)) } }
+export async function cancelNativeText(peer, mid) { __storageHarness.cancelled.push([peer,mid]); await __storageHarness.cancel(peer,mid) }
