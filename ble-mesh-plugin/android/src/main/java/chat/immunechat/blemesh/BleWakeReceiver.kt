@@ -123,8 +123,9 @@ class BleWakeReceiver : BroadcastReceiver() {
                 BackgroundDiagnostics.record(context, "wake_scan_error", "ble", detail = "code=$errorCode")
                 Log.w(TAG, "Background BLE scan error: $errorCode")
                 // Some stacks accept startScan then reject batching asynchronously.
-                // Retry without batching once per process, retaining scan ownership.
-                if (errorCode == ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED && reportDelayMs > 0L) {
+                // Retry once even if this PendingIntent recreated the process and
+                // the in-memory reportDelayMs no longer describes the OS registration.
+                if (errorCode == ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED && !batchingDisabled) {
                     batchingDisabled = true
                     unregisterBackgroundScan(context, strict = true)
                     if (registerBackgroundScan(context)) return
