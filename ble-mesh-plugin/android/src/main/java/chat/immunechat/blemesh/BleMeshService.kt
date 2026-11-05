@@ -108,7 +108,7 @@ class BleMeshService(private val context: Context) {
 
         fun acceptWakeResults(results: List<ScanResult>) {
             activeOwner?.let { engine -> engine.mainHandler.post {
-                if (engine.ownsBleEngine() && engine.wakeScanMode) results.forEach(engine::handleScanResult)
+                if (engine.ownsBleEngine() && engine.wakeScanMode) engine.handleWakeResults(results)
             } }
         }
 
@@ -446,6 +446,10 @@ class BleMeshService(private val context: Context) {
     private var scanReportDelayMs = 0L
     private var advertisingState = "stopped"
     private var totalScanResultsSeen: Int = 0
+    private var wakeDeliveries = 0L
+    private var wakeResults = 0L
+    private var wakeProcessed = 0L
+    private var wakeNewestResultAgeMs = -1L
     private var scanWindowId: Int = 0
     private var scanWindowStartedAt: Long = 0L
     private var scanWindowStartResultCount: Int = 0
@@ -599,6 +603,10 @@ class BleMeshService(private val context: Context) {
         return try {
             lastScanResultAt = System.currentTimeMillis()
             totalScanResultsSeen = 0
+            wakeDeliveries = 0L
+            wakeResults = 0L
+            wakeProcessed = 0L
+            wakeNewestResultAgeMs = -1L
             lastActualResultElapsed = 0L
             batchCallbackCount = 0
             emptyBatchCount = 0
@@ -1644,7 +1652,7 @@ class BleMeshService(private val context: Context) {
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
             batchCallbackCount++
             if (results.isEmpty()) emptyBatchCount++
-            results.forEach(::handleScanResult)
+            results.forEach { handleScanResult(it) }
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -1676,10 +1684,27 @@ class BleMeshService(private val context: Context) {
         }
     }
 
-    private fun handleScanResult(result: ScanResult) {
+    private fun handleWakeResults(results: List<ScanResult>) {
+        wakeDeliveries++
+        wakeResults += results.size
+        totalScanResultsSeen += results.size
+        val eligible = results.filter {
+            it.scanRecord?.serviceUuids?.contains(ParcelUuid(BleUuids.SERVICE)) == true
+        }
+        val latest = BleWakeBatch.latestByAddress(eligible, { it.device.address }, { it.timestampNanos })
+        wakeProcessed += latest.size
+        val newest = results.maxOfOrNull { it.timestampNanos }
+        wakeNewestResultAgeMs = if (newest == null) -1L else
+            ((android.os.SystemClock.elapsedRealtimeNanos() - newest) / 1_000_000L).coerceAtLeast(0L)
+        // The existing handler updates RSSI and only connects new/unresolved idle
+        // peers. Coalescing never suppresses results across separate deliveries.
+        latest.forEach { handleScanResult(it, countResult = false) }
+    }
+
+    private fun handleScanResult(result: ScanResult, countResult: Boolean = true) {
         lastScanResultAt = System.currentTimeMillis()
         lastActualResultElapsed = android.os.SystemClock.elapsedRealtime()
-        totalScanResultsSeen++
+        if (countResult) totalScanResultsSeen++
         if (totalScanResultsSeen % 25 == 0) {
             traceCounter("IC_BLE_SCAN_RESULTS", totalScanResultsSeen)
         }
@@ -1971,7 +1996,9 @@ class BleMeshService(private val context: Context) {
                         "engine=$engineId $stateDetail advertising=$advertisingState " +
                         "windowAgeMs=${elapsedNow - scanStartedElapsed} lastActualResultAgeMs=$resultAge " +
                         "batchCallbacks=$batchCallbackCount emptyBatches=$emptyBatchCount " +
-                        "reportDelayMs=$scanReportDelayMs")
+                        "reportDelayMs=$scanReportDelayMs wakeReportDelayMs=${BleWakeReceiver.reportDelayMs} " +
+                        "wakeDeliveries=$wakeDeliveries wakeResults=$wakeResults wakeProcessed=$wakeProcessed " +
+                        "wakeCoalesced=${wakeResults - wakeProcessed} wakeNewestResultAgeMs=$wakeNewestResultAgeMs")
                 }
 
                 // フィルタ付きでは「結果0件=相手不在(正常)」。従来の3分ごとの

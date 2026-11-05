@@ -160,3 +160,8 @@ java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleRadioGateTestKt
   "$repo_root/android/app/src/main/java/chat/immunechat/app/ReceivedFileStorage.kt" \
   "$script_dir/ReceivedFileStorageTest.kt"
 java -cp "$test_out:$stdlib" chat.immunechat.app.ReceivedFileStorageTestKt
+
+"$kotlinc" -nowarn -d "$test_out" \
+  "$repo_root/ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleWakeBatch.kt" \
+  "$script_dir/BleWakeBatchTest.kt"
+java -cp "$test_out:$stdlib" chat.immunechat.blemesh.BleWakeBatchTestKt
