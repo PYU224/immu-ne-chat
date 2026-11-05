@@ -1,3 +1,10 @@
+## 0.1.0-alpha.27 (2026-11-05)
+
+- Batch background BLE discovery reports at 5 seconds on supported controllers, with immediate reporting on unsupported devices and fallback for unsupported batching errors.
+- Process only the newest advertisement per address within each background delivery; keep discovery eligibility on subsequent deliveries and existing GATT reception.
+- Add native diagnostic counters for background deliveries, raw results and coalesced processing, plus effective report delay and result age.
+- See `docs/BLE_STANDBY_ALPHA27_JA.md` for latency, limitations and device checks.
+
 ## 0.1.0-alpha.25
 
 ## 0.1.0-alpha.26 (2026-10-28)

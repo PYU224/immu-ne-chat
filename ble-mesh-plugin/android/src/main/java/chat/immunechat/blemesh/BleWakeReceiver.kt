@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -26,6 +27,9 @@ class BleWakeReceiver : BroadcastReceiver() {
         private const val TAG = "BleWakeReceiver"
         private const val WAKE_CHANNEL_ID = "immunechat_wake"
         private const val WAKE_NOTIFICATION_ID = 1002
+        @Volatile private var batchingDisabled = false
+        @Volatile internal var reportDelayMs = 0L
+            private set
 
         internal fun clearWakeNotification(context: Context) {
             try {
@@ -59,10 +63,25 @@ class BleWakeReceiver : BroadcastReceiver() {
                             throw IllegalStateException("Bluetooth scanner unavailable")
                         }
                         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(BleUuids.SERVICE)).build()
-                        // 常時は動かさない前提なので消費電力優先の設定でよい
-                        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
-                        val result = scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
-                        BackgroundDiagnostics.record(context, "wake_scan_registration", "ble", detail = "result=$result")
+                        // Batch in the controller where supported, before waking the app.
+                        // Keep immediate delivery on devices without offloaded batching.
+                        reportDelayMs = BleWakeBatch.reportDelay(
+                            adapter.isOffloadedScanBatchingSupported, batchingDisabled)
+                        fun start(): Int {
+                            val settings = ScanSettings.Builder()
+                                .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+                                .setReportDelay(reportDelayMs).build()
+                            return scanner.startScan(listOf(filter), settings, pendingIntentFor(context))
+                        }
+                        var result = start()
+                        if (result == ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED && reportDelayMs > 0L) {
+                            batchingDisabled = true
+                            scanner.stopScan(pendingIntentFor(context))
+                            reportDelayMs = 0L
+                            result = start()
+                        }
+                        BackgroundDiagnostics.record(context, "wake_scan_registration", "ble",
+                            detail = "result=$result reportDelayMs=$reportDelayMs batchingDisabled=$batchingDisabled")
                         if (result != 0) {
                             throw IllegalStateException("scan_registration_code=$result")
                         }
@@ -103,6 +122,14 @@ class BleWakeReceiver : BroadcastReceiver() {
             if (errorCode != -1) {
                 BackgroundDiagnostics.record(context, "wake_scan_error", "ble", detail = "code=$errorCode")
                 Log.w(TAG, "Background BLE scan error: $errorCode")
+                // Some stacks accept startScan then reject batching asynchronously.
+                // Retry once even if this PendingIntent recreated the process and
+                // the in-memory reportDelayMs no longer describes the OS registration.
+                if (errorCode == ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED && !batchingDisabled) {
+                    batchingDisabled = true
+                    unregisterBackgroundScan(context, strict = true)
+                    if (registerBackgroundScan(context)) return
+                }
                 BleMeshService.resumeForegroundDiscovery()
                 return
             }
