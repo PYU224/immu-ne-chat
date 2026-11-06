@@ -146,3 +146,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & java -cp "$testOut;$stdlib" chat.immunechat.blemesh.BleWakeBatchTestKt
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BleDiscoveryCandidates.kt') `
+    (Join-Path $here 'BleDiscoveryCandidatesTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp "$testOut;$stdlib" chat.immunechat.blemesh.BleDiscoveryCandidatesTestKt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

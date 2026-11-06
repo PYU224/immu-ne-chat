@@ -1,3 +1,10 @@
+## 0.1.0-alpha.28 (2026-11-07)
+
+- Use BLE observation timestamps, with a 30-second freshness gate at discovery, queue admission, GATT start and unresolved retries.
+- Bound unresolved candidates to 64 addresses and expire idle entries after 2 minutes without fresh evidence; retain active links and identified peers, invalidate retired retry generations and clean candidate bookkeeping.
+- Fall back once per process to immediate low-power background reports when a batched delivery contains only stale service results.
+- Add native stale-result, expiry and capacity counters. See `docs/BLE_DISCOVERY_ALPHA28_JA.md` for behavior, tradeoffs and device validation.
+
 ## 0.1.0-alpha.27 (2026-11-05)
 
 - Batch background BLE discovery reports at 5 seconds on supported controllers, with immediate reporting on unsupported devices and fallback for unsupported batching errors.
