@@ -31,6 +31,25 @@ class BleWakeReceiver : BroadcastReceiver() {
         @Volatile internal var reportDelayMs = 0L
             private set
 
+        /** Some controllers advertise batching support but deliver minutes-old results.
+         * Disable batching once per process; keep the same filtered low-power scanner. */
+        internal fun fallbackToImmediateReports(context: Context) {
+            synchronized(BleScanOwnership) {
+                if (batchingDisabled || reportDelayMs == 0L) return
+                batchingDisabled = true
+                BackgroundDiagnostics.record(context, "wake_scan_stale_batch_fallback", "ble",
+                    detail = "previousReportDelayMs=$reportDelayMs newReportDelayMs=0")
+                try {
+                    unregisterBackgroundScan(context, strict = true)
+                    if (registerBackgroundScan(context)) return
+                } catch (e: Exception) {
+                    BackgroundDiagnostics.record(context, "wake_scan_stale_batch_fallback_failed", "ble",
+                        detail = e.javaClass.simpleName)
+                }
+            }
+            BleMeshService.resumeForegroundDiscovery()
+        }
+
         internal fun clearWakeNotification(context: Context) {
             try {
                 (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)

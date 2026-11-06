@@ -349,6 +349,12 @@ class BleMeshService(private val context: Context) {
     /** 規定回数失敗した端末を広告のたび即再試行しないための期限。 */
     private val retryCooldownUntil = ConcurrentHashMap<String, Long>()
     private val peerTable = ConcurrentHashMap<String, DiscoveredPeer>()
+    private val discoveryCandidates = BleDiscoveryCandidates()
+    private val staleScanResults = java.util.concurrent.atomic.AtomicLong()
+    private val staleConnectSuppressions = java.util.concurrent.atomic.AtomicLong()
+    private var expiredCandidates = 0L
+    private var candidateCapacityDrops = 0L
+    private var lastCandidatePruneElapsed = 0L
     // pubkey → 現在有効な次ホップアドレス（同一アカウントの複数端末対応）
     private val pubkeyToAddresses = ConcurrentHashMap<String, MutableSet<String>>()
     /** 物理端末IDと現在のランダムBLEアドレスを対応付け、旧アドレスを退役させる。 */
@@ -703,6 +709,12 @@ class BleMeshService(private val context: Context) {
         try { gattServer?.close() } catch (_: Exception) {}
         gattServer = null
         peerTable.clear()
+        discoveryCandidates.clear()
+        staleScanResults.set(0)
+        staleConnectSuppressions.set(0)
+        expiredCandidates = 0L
+        candidateCapacityDrops = 0L
+        lastCandidatePruneElapsed = 0L
         pubkeyToAddresses.clear()
         deviceIdToAddress.clear()
         addressToDeviceId.clear()
@@ -782,9 +794,9 @@ class BleMeshService(private val context: Context) {
             //  こちらでstate=2→0を繰り返すならスタック/リソースの問題)
             onBleDebug?.invoke("serverConn", "addr=${device.address} state=$newState status=$status")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                serverConnectedAddresses.add(device.address)
+                synchronized(discoveryCandidates) { serverConnectedAddresses.add(device.address) }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                serverConnectedAddresses.remove(device.address)
+                synchronized(discoveryCandidates) { serverConnectedAddresses.remove(device.address) }
                 serverSubscribers.remove(device.address)
                 serverMtus.remove(device.address)
                 failedNotificationAddresses.remove(device.address)
@@ -919,6 +931,7 @@ class BleMeshService(private val context: Context) {
         if (!ownsBleEngine()) return
         val address = device.address
         if (connectedClients.containsKey(address) || connectionReservations.contains(address)) return
+        if (!hasFreshConnectionEvidence(address)) return
 
         val retiredUntil = retiredAddressUntil[address] ?: 0L
         if (System.currentTimeMillis() < retiredUntil) {
@@ -969,6 +982,11 @@ class BleMeshService(private val context: Context) {
 
     private fun connectToDeviceNow(device: BluetoothDevice) {
         val address = device.address
+        // A fresh advertisement can become stale while another GATT setup owns the queue.
+        if (!hasFreshConnectionEvidence(address)) {
+            drainConnectQueue()
+            return
+        }
         if (connectedClients.containsKey(address) || !connectionReservations.add(address)) {
             drainConnectQueue()
             return
@@ -1065,7 +1083,11 @@ class BleMeshService(private val context: Context) {
     }
 
     private fun removeAddressFromRouting(address: String, notifyLost: Boolean) {
-        val peer = peerTable.remove(address)
+        val peer = synchronized(discoveryCandidates) {
+            discoveryCandidates.remove(address)
+            retryScheduledAddresses.remove(address)
+            peerTable.remove(address)
+        }
         val deviceId = addressToDeviceId.remove(address)
         if (deviceId != null) deviceIdToAddress.remove(deviceId, address)
         addressToPubkey.remove(address)
@@ -1162,46 +1184,55 @@ class BleMeshService(private val context: Context) {
     /** announce未取得のまま切断された場合、バックオフ付きで再接続する。
      * Android実機ではstatus=133等で初回connectGattが失敗するのは日常茶飯事。 */
     private fun maybeRetryConnect(device: BluetoothDevice) {
-        if (!ownsBleEngine()) return
-        val addr = device.address
-        val hasPubkey = peerTable[addr]?.pubkey != null
-        val attempt = connectAttempts[addr] ?: 0
-        if (hasPubkey || attempt >= MAX_CONNECT_ATTEMPTS) {
-            if (!hasPubkey) {
-                Log.w(TAG, "connect retries exhausted for $addr")
-                onBleDebug?.invoke("connectGiveUp", "addr=$addr attempts=$attempt")
-                // peerTableを外すだけでは次の広告(数ms後)で即attempt=1へ戻り、
-                // 実質無限再試行になる。一定時間はアドレス単位で冷却する。
-                val now = System.currentTimeMillis()
-                val cooldownMs = recordUnknownConnectFailure(addr, now)
-                retryCooldownUntil[addr] = now + cooldownMs
-                onBleDebug?.invoke(
-                    "connectCooldownStarted",
-                    "addr=$addr attempts=$attempt cooldown=${cooldownMs}ms " +
-                        "streak=${connectFailureStreak[addr] ?: 1}"
-                )
-                connectAttempts.remove(addr)
-                scheduleLinkLossDiscoveryBurst("initial_connect_exhausted")
+        synchronized(discoveryCandidates) {
+            if (!ownsBleEngine()) return
+            val addr = device.address
+            val hasPubkey = peerTable[addr]?.pubkey != null
+            if (!hasPubkey && discoveryCandidates.generation(addr) == null) return
+            val attempt = connectAttempts[addr] ?: 0
+            if (hasPubkey || attempt >= MAX_CONNECT_ATTEMPTS) {
+                if (!hasPubkey) {
+                    Log.w(TAG, "connect retries exhausted for $addr")
+                    onBleDebug?.invoke("connectGiveUp", "addr=$addr attempts=$attempt")
+                    // peerTableを外すだけでは次の広告(数ms後)で即attempt=1へ戻り、
+                    // 実質無限再試行になる。一定時間はアドレス単位で冷却する。
+                    val now = System.currentTimeMillis()
+                    val cooldownMs = recordUnknownConnectFailure(addr, now)
+                    retryCooldownUntil[addr] = now + cooldownMs
+                    onBleDebug?.invoke(
+                        "connectCooldownStarted",
+                        "addr=$addr attempts=$attempt cooldown=${cooldownMs}ms " +
+                            "streak=${connectFailureStreak[addr] ?: 1}"
+                    )
+                    connectAttempts.remove(addr)
+                    if (hasFreshConnectionEvidence(addr)) {
+                        scheduleLinkLossDiscoveryBurst("initial_connect_exhausted")
+                    }
+                }
+                retryScheduledAddresses.remove(addr)
+                drainConnectQueue()
+                return
             }
-            retryScheduledAddresses.remove(addr)
-            drainConnectQueue()
-            return
-        }
-        val delayMs = 5_000L * attempt
-        if (!retryScheduledAddresses.add(addr)) {
-            onBleDebug?.invoke("retryDedup", "addr=$addr already_scheduled")
-            return
-        }
-        Log.d(TAG, "scheduling reconnect to $addr in ${delayMs}ms (attempt ${attempt + 1})")
-        mainHandler.postDelayed({
-            retryScheduledAddresses.remove(addr)
-            if (ownsBleEngine() && !connectedClients.containsKey(addr) &&
-                !connectionReservations.contains(addr) && !queuedAddresses.contains(addr)) {
-                // announce未取得の失敗こそpeerTableにはまだ存在しない。
-                // ここでpeerTableを必須にすると、予定した2回目の接続が永久に走らない。
-                connectToDevice(device)
+            if (!hasFreshConnectionEvidence(addr)) return
+            val generation = discoveryCandidates.generation(addr) ?: return
+            val delayMs = 5_000L * attempt
+            if (!retryScheduledAddresses.add(addr)) {
+                onBleDebug?.invoke("retryDedup", "addr=$addr already_scheduled")
+                return
             }
-        }, delayMs)
+            Log.d(TAG, "scheduling reconnect to $addr in ${delayMs}ms (attempt ${attempt + 1})")
+            mainHandler.postDelayed({
+                // Expiry, route retirement and engine stop invalidate old retry callbacks.
+                // A newly discovered device at the same address belongs to a new generation.
+                if (discoveryCandidates.generation(addr) != generation) return@postDelayed
+                retryScheduledAddresses.remove(addr)
+                if (ownsBleEngine() && !connectedClients.containsKey(addr) &&
+                    !connectionReservations.contains(addr) && !queuedAddresses.contains(addr)) {
+                    // The entry point checks observation age again after the retry delay.
+                    connectToDevice(device)
+                }
+            }, delayMs)
+        }
     }
 
     private class PendingGattWrite {
@@ -1696,14 +1727,21 @@ class BleMeshService(private val context: Context) {
         val newest = results.maxOfOrNull { it.timestampNanos }
         wakeNewestResultAgeMs = if (newest == null) -1L else
             ((android.os.SystemClock.elapsedRealtimeNanos() - newest) / 1_000_000L).coerceAtLeast(0L)
+        val newestEligibleMs = eligible.maxOfOrNull { it.timestampNanos / 1_000_000L } ?: 0L
+        if (BleDiscoveryCandidates.shouldDisableBatching(BleWakeReceiver.reportDelayMs,
+                newestEligibleMs, android.os.SystemClock.elapsedRealtime())) {
+            // A controller delivering only old evidence cannot support safe discovery.
+            // Re-register once without batching, rather than connect to stale addresses.
+            BleWakeReceiver.fallbackToImmediateReports(context)
+        }
         // The existing handler updates RSSI and only connects new/unresolved idle
         // peers. Coalescing never suppresses results across separate deliveries.
         latest.forEach { handleScanResult(it, countResult = false) }
     }
 
     private fun handleScanResult(result: ScanResult, countResult: Boolean = true) {
+        if (!ownsBleEngine()) return
         lastScanResultAt = System.currentTimeMillis()
-        lastActualResultElapsed = android.os.SystemClock.elapsedRealtime()
         if (countResult) totalScanResultsSeen++
         if (totalScanResultsSeen % 25 == 0) {
             traceCounter("IC_BLE_SCAN_RESULTS", totalScanResultsSeen)
@@ -1714,6 +1752,15 @@ class BleMeshService(private val context: Context) {
         val serviceUuids = result.scanRecord?.serviceUuids ?: return
         if (!serviceUuids.contains(ParcelUuid(BleUuids.SERVICE))) return
 
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val observedElapsed = result.timestampNanos / 1_000_000L
+        if (!BleDiscoveryCandidates.isFresh(observedElapsed, nowElapsed)) {
+            staleScanResults.incrementAndGet()
+            return
+        }
+        lastActualResultElapsed = maxOf(lastActualResultElapsed, observedElapsed)
+        pruneDiscoveryCandidates(nowElapsed)
+
         val address = device.address
         // Android 6以降、通常アプリは端末自身のBluetooth MACを取得できない。
         // 自己広告はOSが通常返さず、返ってもannounceのpubkey照合で除外する。
@@ -1723,8 +1770,15 @@ class BleMeshService(private val context: Context) {
         if (retiredUntil != 0L) retiredAddressUntil.remove(address, retiredUntil)
 
         val isNew = !peerTable.containsKey(address)
-        val peer = peerTable.getOrPut(address) {
-            DiscoveredPeer(deviceAddress = address, rssi = rssi)
+        val peer = synchronized(discoveryCandidates) {
+            if (peerTable[address]?.pubkey == null &&
+                !discoveryCandidates.observe(address, observedElapsed, nowElapsed)) {
+                candidateCapacityDrops++
+                return
+            }
+            peerTable.getOrPut(address) {
+                DiscoveredPeer(deviceAddress = address, rssi = rssi)
+            }
         }
         peer.rssi = rssi
 
@@ -1742,6 +1796,39 @@ class BleMeshService(private val context: Context) {
             onBleDebug?.invoke("scanResult", "addr=$address rssi=$rssi")
             // peerFoundはhandleAnnounceで公開鍵判明後に発火する。
             connectToDevice(device)
+        }
+    }
+
+    private fun hasFreshConnectionEvidence(address: String): Boolean {
+        if (peerTable[address]?.pubkey != null) return true
+        if (discoveryCandidates.canConnect(address, android.os.SystemClock.elapsedRealtime())) return true
+        staleConnectSuppressions.incrementAndGet()
+        return false
+    }
+
+    /** Evict only unresolved, idle discoveries. Never close an active GATT link. */
+    private fun pruneDiscoveryCandidates(nowElapsed: Long) {
+        synchronized(discoveryCandidates) {
+            if (lastCandidatePruneElapsed != 0L && nowElapsed - lastCandidatePruneElapsed < 30_000L) return
+            lastCandidatePruneElapsed = nowElapsed
+            val protectedAddresses = buildSet {
+                addAll(connectedClients.keys)
+                addAll(connectingClients.keys)
+                addAll(connectionReservations)
+                addAll(serverConnectedAddresses)
+                addAll(peerTable.filterValues { it.pubkey != null }.keys)
+            }
+            for (address in discoveryCandidates.prune(nowElapsed, protectedAddresses)) {
+                peerTable.remove(address)
+                synchronized(connectQueueLock) { connectQueue.removeAll { it.address == address } }
+                queuedAddresses.remove(address)
+                retryScheduledAddresses.remove(address)
+                connectAttempts.remove(address)
+                connectFailureStreak.remove(address)
+                retryCooldownUntil.remove(address)
+                lastRssiEmit.remove(address)
+                expiredCandidates++
+            }
         }
     }
 
@@ -1970,6 +2057,7 @@ class BleMeshService(private val context: Context) {
                     }
                 }
                 pruneUnknownFailureBudget(heartbeatNow)
+                pruneDiscoveryCandidates(android.os.SystemClock.elapsedRealtime())
                 val elapsed = System.currentTimeMillis() - lastScanResultAt
                 val queued = synchronized(connectQueueLock) { connectQueue.size }
                 val windowResults = (totalScanResultsSeen - scanWindowStartResultCount).coerceAtLeast(0)
@@ -1981,7 +2069,10 @@ class BleMeshService(private val context: Context) {
                     "physical=${deviceIdToAddress.size} server=${serverConnectedAddresses.size} " +
                     "peers=${peerTable.size} scanActive=$scanActive wakeScan=$wakeScanMode phase=${scanPhase.name} " +
                     "window=$scanWindowId windowResults=$windowResults " +
-                    "connectSuppressed=$suppressedConnectAttempts"
+                    "connectSuppressed=$suppressedConnectAttempts " +
+                    "unresolvedCandidates=${discoveryCandidates.size()} expiredCandidates=$expiredCandidates " +
+                    "candidateCapacityDrops=$candidateCapacityDrops staleScanResults=$staleScanResults " +
+                    "staleConnectSuppressions=$staleConnectSuppressions"
                 Log.d(TAG, "scan heartbeat: ${elapsed}ms since last result, total=$totalScanResultsSeen $stateDetail")
                 onScanHeartbeat?.invoke(elapsed, totalScanResultsSeen)
                 onBleDebug?.invoke("connectionState", stateDetail)
@@ -2194,14 +2285,18 @@ class BleMeshService(private val context: Context) {
                 }
             }
 
-            val peer = peerTable.getOrPut(fromAddress) {
-                DiscoveredPeer(deviceAddress = fromAddress)
-            }.apply {
-                this.pubkey = pubkey
-                this.handle = handle
-                this.displayName = displayName
-                this.rssi = rssi
-                this.reachability = if (isRelayed) "relayed" else "direct"
+            val peer = synchronized(discoveryCandidates) {
+                discoveryCandidates.remove(fromAddress)
+                retryScheduledAddresses.remove(fromAddress)
+                peerTable.getOrPut(fromAddress) {
+                    DiscoveredPeer(deviceAddress = fromAddress)
+                }.apply {
+                    this.pubkey = pubkey
+                    this.handle = handle
+                    this.displayName = displayName
+                    this.rssi = rssi
+                    this.reachability = if (isRelayed) "relayed" else "direct"
+                }
             }
             pubkeyToAddresses.computeIfAbsent(pubkey) {
                 ConcurrentHashMap.newKeySet<String>()
