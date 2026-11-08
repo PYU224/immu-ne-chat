@@ -73,7 +73,28 @@ object MessageNotifier {
         catch (_: Exception) { false }
     }
 
-    fun notifyFileOffer(context:Context,peer:String,gid:String) {
+    private fun preview(value: String?, limit: Int): String {
+        val line = value.orEmpty().take(limit * 4).replace(Regex("[\\p{Cc}\\p{Cf}\\s]+"), " ").trim()
+        val count = line.codePointCount(0, line.length)
+        return if (count <= limit) line else line.substring(0, line.offsetByCodePoints(0, limit)) + "…"
+    }
+
+    private fun senderTitle(context: Context, peer: String): String {
+        val raw = context.getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE)
+            .getString("immunechat_contacts", null)
+        val contacts = raw?.let { runCatching { org.json.JSONObject(it).optJSONArray("contacts") }.getOrNull() }
+        for (i in 0 until (contacts?.length() ?: 0)) {
+            val contact = contacts?.optJSONObject(i) ?: continue
+            if (!contact.optString("publicKey").equals(peer, ignoreCase = true)) continue
+            for (field in listOf("displayName", "handle")) {
+                val label = preview(contact.optString(field), 48)
+                if (label.isNotBlank()) return label
+            }
+        }
+        return "ImmuneChat · " + peer.take(12)
+    }
+
+    fun notifyFileOffer(context:Context,peer:String,gid:String,fileName:String? = null) {
         if(!messageNotificationsAllowed(context) || isAppInForeground(context))return
         try {
             val nm=context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -85,8 +106,9 @@ object MessageNotifier {
             intent.putExtra(EXTRA_OFFER_PEER,peer).putExtra(EXTRA_OFFER_GID,gid)
             val pending=PendingIntent.getActivity(context,0,intent,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val notification=NotificationCompat.Builder(context,MESSAGE_CHANNEL_ID)
-                .setContentTitle("ImmuneChat")
-                .setContentText(AppLanguage.text(context,R.string.ic_file_offer))
+                .setContentTitle(senderTitle(context, peer))
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setContentText(listOf(preview(fileName, 100), AppLanguage.text(context,R.string.ic_file_offer)).filter { it.isNotBlank() }.joinToString(" · "))
                 .setSmallIcon(R.drawable.ic_stat_immunechat).setContentIntent(pending)
                 .setAutoCancel(true).setTimeoutAfter(90_000).setPriority(NotificationCompat.PRIORITY_HIGH).build()
             NotificationManagerCompat.from(context).notify(offerTag(peer,gid),0,notification)
@@ -124,7 +146,7 @@ object MessageNotifier {
      * @param transport ログ用の経路名("ble" / "aware")
      * @return 実際に通知を出したらtrue
      */
-    fun notifyNewMessage(context: Context, srcPubkey: String, transport: String, messageId: String? = null): Boolean {
+    fun notifyNewMessage(context: Context, srcPubkey: String, transport: String, messageId: String? = null, content: String? = null): Boolean {
         try {
             if (srcPubkey.isBlank()) return false
             if (!messageNotificationsAllowed(context)) {
@@ -171,12 +193,10 @@ object MessageNotifier {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
 
-            // 本文は出さない。ネイティブ側は復号鍵を持たないため中身を知らないし、
-            // ロック画面に平文が出るのはE2EEアプリとして望ましくない。
-            // 起動後にJSが表示名つきの通知で上書きする。
             val notification = NotificationCompat.Builder(context, MESSAGE_CHANNEL_ID)
-                .setContentTitle("ImmuneChat")
-                .setContentText(AppLanguage.text(context, R.string.ic_new_message))
+                .setContentTitle(senderTitle(context, srcPubkey))
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setContentText(preview(content, 120).ifBlank { AppLanguage.text(context, R.string.ic_new_message) })
                 .setSmallIcon(R.drawable.ic_stat_immunechat)
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)

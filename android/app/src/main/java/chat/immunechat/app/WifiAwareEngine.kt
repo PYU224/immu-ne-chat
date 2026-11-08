@@ -136,6 +136,14 @@ class WifiAwareEngine(val context: Context) {
     var eventSink: ((String, JSObject) -> Unit)? = null
     private fun notifyListeners(name: String, data: JSObject) { eventSink?.invoke(name, data) }
     private fun hasListeners(name: String) = eventSink != null
+    // Discovery callbacks run on mainHandler, shared with LocalRuntime's transfer registry.
+    var discoveryObserver: ((String, String?) -> Unit)? = null
+    fun discoveryDetail(peer: String): String =
+        "engine=${System.identityHashCode(this)} generation=${sessionOwner.generation} " +
+        "publish=${System.identityHashCode(publishSession)} subscribe=${System.identityHashCode(subscribeSession)} " +
+        "hasPublishHandle=${findEntryForRole(peer, true) != null} hasSubscribeHandle=${findEntryForRole(peer, false) != null} " +
+        "interactive=${(context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive}"
+
     fun hasPeer(peer: String) = findEntryForRole(peer, true) != null || findEntryForRole(peer, false) != null
     fun isBusy() = preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() || outgoingFiles.isNotEmpty()
 
@@ -310,6 +318,7 @@ class WifiAwareEngine(val context: Context) {
     private fun forgetDiscoverySession(session: DiscoverySession) {
         discoveryFreshness.forget(session)
         peerHandles.values.forEach { list -> synchronized(list) { list.removeAll { it.session === session } } }
+        discoveryObserver?.invoke("session_forgotten_${System.identityHashCode(session)}", null)
     }
 
     private fun serviceLost(session: DiscoverySession?, handle: PeerHandle, reason: Int) {
@@ -318,6 +327,7 @@ class WifiAwareEngine(val context: Context) {
         peerHandles.forEach { (peer, list) ->
             val removed = synchronized(list) { list.removeAll { it.session === session && it.handle == handle } }
             if (removed) {
+                discoveryObserver?.invoke("lost_$reason", peer)
                 peerDiscoveredDebounce.remove(peer)
                 fileDiagnostic("unknown", peer, "nan_discovery_lost", "control", "reason=$reason session=${sessionName(session)}")
                 if (!hasPeer(peer)) notifyListeners("peerHandleLost", JSObject().put("peerId", peer))
@@ -1153,6 +1163,7 @@ class WifiAwareEngine(val context: Context) {
                         ownedSession = pub
                         publishSession = pub
                         publishStarting.set(false)
+                        discoveryObserver?.invoke("publish_started", null)
                         lifecycleDiagnostic("aware_publish_started", "epoch=$epoch session=${System.identityHashCode(pub)}")
                         Log.d(TAG, "Publish started myId=$myId")
                         call.resolve(JSObject().put("status", "publishing"))
@@ -1186,6 +1197,7 @@ class WifiAwareEngine(val context: Context) {
                         abortAllFileTransfers("publish session terminated")
                         publishSession = null
                         peerHandles.clear()
+                        discoveryObserver?.invoke("publish_terminated", null)
                         peerDiscoveredDebounce.clear()
                         notifySessionRestartNeeded()
                     }
@@ -1235,6 +1247,7 @@ class WifiAwareEngine(val context: Context) {
                         ownedSession = sub
                         subscribeSession = sub
                         subscribeStarting.set(false)
+                        discoveryObserver?.invoke("subscribe_started", null)
                         lifecycleDiagnostic("aware_subscribe_started", "epoch=$epoch session=${System.identityHashCode(sub)}")
                         Log.d(TAG, "Subscribe started myId=$myId")
                         call.resolve(JSObject().put("status", "subscribing"))
@@ -1245,8 +1258,11 @@ class WifiAwareEngine(val context: Context) {
                         serviceSpecificInfo: ByteArray,
                         matchFilter: List<ByteArray>,
                     ) {
-                        val current = ownedSession ?: return
-                        if (epoch != subscribeEpoch || current !== subscribeSession) return
+                        val current = ownedSession
+                        if (current == null || epoch != subscribeEpoch || current !== subscribeSession) {
+                            discoveryObserver?.invoke("stale_callback_$epoch", null)
+                            return
+                        }
                         val rawSsi = String(serviceSpecificInfo, Charsets.UTF_8)
                         var peerId = rawSsi
                         var peerHandleName = ""
@@ -1259,11 +1275,13 @@ class WifiAwareEngine(val context: Context) {
                                 peerHandleName = profile.optString("h").take(32)
                                 peerDisplayName = profile.optString("n").take(64)
                             } catch (e: Exception) {
+                                discoveryObserver?.invoke("invalid_profile", null)
                                 Log.w(TAG, "invalid profile SSI: ${e.message}")
                                 return
                             }
                         }
                         if (!peerId.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+                            discoveryObserver?.invoke("invalid_peer", null)
                             Log.w(TAG, "invalid peerId in SSI: ${peerId.take(24)}")
                             return
                         }
@@ -1271,6 +1289,7 @@ class WifiAwareEngine(val context: Context) {
                         // 再発見されたハンドル=最新 → 先頭に登録(staleハンドル優先問題の修正)
                         discoveryFreshness.found(current, peerHandle)
                         registerHandleFront(peerId, peerHandle, current)
+                        discoveryObserver?.invoke("discovered", peerId)
                         // 5秒以内の同一ピアへの重複通知を抑制
                         val now = System.currentTimeMillis()
                         val last = peerDiscoveredDebounce[peerId] ?: 0L
@@ -1316,6 +1335,7 @@ class WifiAwareEngine(val context: Context) {
                         abortAllFileTransfers("subscribe session terminated")
                         subscribeSession = null
                         peerHandles.clear()
+                        discoveryObserver?.invoke("subscribe_terminated", null)
                         peerDiscoveredDebounce.clear()
                         notifySessionRestartNeeded()
                     }

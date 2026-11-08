@@ -33,8 +33,8 @@ class LocalRuntime private constructor(private val context: Context) {
     @Volatile private var engine: WifiAwareEngine?=null
     private var lastUse=0L
     private val wakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:local-transfer").apply { setReferenceCounted(false) }
-    private data class Offer(val peer:String,val data:JSONObject,val expires:Long,var approved:Boolean=false,var nextReady:Long=0)
-    private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false,var offered:Boolean=false,var nextOffer:Long=0,var waitingForSlot:Boolean=false)
+    private data class Offer(val peer:String,val data:JSONObject,val expires:Long,var approved:Boolean=false,var nextReady:Long=0,var lastDiscovery:String="")
+    private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false,var offered:Boolean=false,var nextOffer:Long=0,var waitingForSlot:Boolean=false,var lastDiscovery:String="")
     private val offers=mutableMapOf<String,Offer>()
     init {
         try { store.loadOffers().forEach { data ->
@@ -84,7 +84,7 @@ class LocalRuntime private constructor(private val context: Context) {
     }
     fun attach(owner:Any, sink:(String,JSObject)->Unit) { this.owner=WeakReference(owner);this.sink=sink }
     fun detach(owner:Any) { if(this.owner?.get()===owner){this.owner=null;sink=null;setForeground(false)} }
-    fun setForeground(value:Boolean) { handler.post { foreground=value;if(value&&allowed("aware")) startAware();if(value)sink?.invoke("localEventsAvailable",JSObject());scheduleTick() } }
+    fun setForeground(value:Boolean) { handler.post { foreground=value;traceDiscovery(engine,if(value) "resume" else "pause");if(value&&allowed("aware")) startAware();if(value)sink?.invoke("localEventsAvailable",JSObject());scheduleTick() } }
     fun configure(call:NativeCall) { handler.post {
         try {
             val next=call.data
@@ -101,9 +101,32 @@ class LocalRuntime private constructor(private val context: Context) {
             call.resolve()
         }catch(e:Exception){call.reject(e.message?:"local configuration failed")}
     } }
-    private fun stopAware() { val old=engine;engine=null;old?.eventSink=null;old?.close() }
+    private fun traceDiscovery(source: WifiAwareEngine?, event: String, observedPeer: String? = null) {
+        if (source !== engine || (sending.isEmpty() && offers.isEmpty())) return
+        fun detail(peer: String): String {
+            val match = when (observedPeer) { null -> "unknown"; peer -> "target"; else -> "other" }
+            return "event=$event match=$match foreground=$foreground " +
+                (source?.discoveryDetail(peer) ?: "engine=absent")
+        }
+        for ((gid, send) in sending) {
+            if (send.started) continue
+            val state = detail(send.peer)
+            if (state == send.lastDiscovery) continue
+            send.lastDiscovery = state
+            diag("file_discovery_state", gid, "direction=outgoing $state")
+        }
+        for (offer in offers.values) {
+            val state = detail(offer.peer)
+            if (state == offer.lastDiscovery) continue
+            offer.lastDiscovery = state
+            diag("file_discovery_state", offer.data.optString("gid"), "direction=incoming $state")
+        }
+    }
+
+    private fun stopAware() { val old=engine;traceDiscovery(old,"engine_stop");engine=null;old?.discoveryObserver=null;old?.eventSink=null;old?.close() }
     private fun aware():WifiAwareEngine = engine ?: WifiAwareEngine(context).also { e -> engine=e;e.load()
         e.handshakePowerState={ "foreground=$foreground transferWakeLock=${wakeLock.isHeld}" }
+        e.discoveryObserver = { event, peer -> traceDiscovery(e, event, peer) }
         e.handshakeBleAvailable={ allowed("ble") }
         e.sendHandshakeControl={peer,gid,kind ->
             try { queueBle(peer,controlCipher(peer,JSONObject().put("t",kind).put("gid",gid)),
@@ -154,7 +177,7 @@ class LocalRuntime private constructor(private val context: Context) {
                     engine?.hasPeer(s.peer)==true,engine?.hasFileTransferForPeer(s.peer)==true)) {
                     AttachmentStart.EXPIRED -> {
                         val reason=if(s.waitingForSlot) "NAN transfer slot timed out" else if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out"
-                        diag("file_negotiation_failed",gid,reason);s.call.reject(reason)
+                        traceDiscovery(engine,"deadline");diag("file_negotiation_failed",gid,reason);s.call.reject(reason)
                     }
                     AttachmentStart.WAIT_READY -> if(now>=s.nextOffer){
                         s.nextOffer=now+5_000;s.offered=sendControl(s.peer,fileRequest(s.data))
@@ -309,7 +332,7 @@ class LocalRuntime private constructor(private val context: Context) {
             }
             // A receipt is only sent after durable storage; duplicates can retry a lost receipt.
             queueReceipt(peer,mid,address)
-            if(fresh){MessageNotifier.notifyNewMessage(context,peer,route,mid);sink?.invoke("localEventsAvailable",JSObject())}
+            if(fresh){MessageNotifier.notifyNewMessage(context,peer,route,mid,text);sink?.invoke("localEventsAvailable",JSObject())}
             diag("native_text_saved",mid,"route=$route duplicate=${!fresh}")
             return
         }
@@ -351,8 +374,8 @@ class LocalRuntime private constructor(private val context: Context) {
                 if(offers.size>=16||offers.containsKey("$peer:$gid"))return
                 val offer=JSONObject(body.toString()).put("peerId",peer).put("messageId",gid).put("protocolVersion",2)
                 retainOffer(peer,gid,offer,90_000)
-                diag("file_offer_received",gid,"peer=${peer.take(16)} foreground=$foreground sink=${sink!=null}")
-                MessageNotifier.notifyFileOffer(context,peer,gid)
+                traceDiscovery(engine,"offer_received");diag("file_offer_received",gid,"peer=${peer.take(16)} foreground=$foreground sink=${sink!=null}")
+                MessageNotifier.notifyFileOffer(context,peer,gid,offer.optString("fileName"))
                 if(foreground)sink?.invoke("fileOffer",JSObject(offer.toString()))
                 scheduleTick()
             }
@@ -366,7 +389,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 sending[failedGid]?.takeIf { it.peer==peer&&!it.ready }?.let {
                     it.ready=true
                     val gid=body.optString("gid")
-                    diag("file_recipient_ready",gid)
+                    traceDiscovery(engine,"recipient_ready");diag("file_recipient_ready",gid)
                     sink?.invoke("fileProgress",JSObject().put("gid",gid).put("peerId",peer).put("stage","recipient_accept_confirmed"))
                     startAware()
                 }
@@ -570,7 +593,7 @@ class LocalRuntime private constructor(private val context: Context) {
                         call.reject(error)
                     })
                     sending[gid]=Sending(peer,args,op,SystemClock.elapsedRealtime()+90_000)
-                    diag("file_offer_send",gid,"peer=${peer.take(16)}")
+                    traceDiscovery(engine,"offer_send");diag("file_offer_send",gid,"peer=${peer.take(16)}")
                     sending[gid]?.nextOffer=SystemClock.elapsedRealtime()+5_000
                     sending[gid]?.offered=sendControl(peer,fileRequest(args))
                     startAware() // Discover in parallel; the receiver sends ready only after finding us.
@@ -582,7 +605,7 @@ class LocalRuntime private constructor(private val context: Context) {
                     check(allowed("aware")&&peerKey(peer)!=null){"NAN unavailable or peer unknown"}
                     if(offer!=null&&SystemClock.elapsedRealtime()>=offer.expires){offerFailed(offer,"offer expired");call.reject("offer expired");return@post}
                     MessageNotifier.cancelFileOffer(context,peer,gid)
-                    if(offer!=null && !offer.data.optBoolean("nativeDirect")){offer.approved=true;offer.nextReady=0;wakeLock.acquire(120_000);startAware();diag("file_accept_committed",gid,"waiting_for_peer=true");scheduleTick();call.resolve()}
+                    if(offer!=null && !offer.data.optBoolean("nativeDirect")){offer.approved=true;offer.nextReady=0;wakeLock.acquire(120_000);startAware();traceDiscovery(engine,"consent");diag("file_accept_committed",gid,"waiting_for_peer=true");scheduleTick();call.resolve()}
                     else if(offer!=null){removeOffer(peer,gid);aware().acceptFile(call)}
                     else call.reject("offer expired or not found")
                 }
@@ -648,7 +671,7 @@ class LocalRuntime private constructor(private val context: Context) {
                         }else if(offer==null){
                             data.put("nativeDirect",true)
                             retainOffer(peer,gid,JSONObject(data.toString()),45_000)
-                            MessageNotifier.notifyFileOffer(context,peer,gid)
+                            MessageNotifier.notifyFileOffer(context,peer,gid,data.optString("fileName"))
                             if(foreground)sink?.invoke(name,data)
                         }else diag("file_metadata_waiting_or_mismatched",gid,"approved=${offer.approved}")
                     }else if(data.optString("fileName")=="local-v4" && data.optInt("size") in 1..LocalCipher.MAX_WIRE_BYTES) {
@@ -664,7 +687,7 @@ class LocalRuntime private constructor(private val context: Context) {
                     }
                     cancellations.complete(peer,gid)
                     persist(name,data,"file:$peer:$gid")
-                    MessageNotifier.notifyNewMessage(context,peer,"aware",gid)
+                    MessageNotifier.notifyNewMessage(context,peer,"aware",gid,data.optString("fileName"))
                     return
                 }
                 "fileSent","fileError" -> {

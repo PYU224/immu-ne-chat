@@ -1,3 +1,8 @@
+## 0.1.0-alpha.29 (2026-11-08)
+
+- Record transfer-scoped Wi-Fi Aware discovery callbacks, session changes and usable peer handles at consent, backgrounding and timeout.
+- Show saved sender names and decrypted local text or incoming file names in private Android notifications.
+
 ## 0.1.0-alpha.28 (2026-11-07)
 
 - Use BLE observation timestamps, with a 30-second freshness gate at discovery, queue admission, GATT start and unresolved retries.
