@@ -1,3 +1,7 @@
+## 0.1.0-alpha.30 (2026-11-09)
+
+- Coordinate the second Wi-Fi Aware attachment connection attempt with the sender. Re-register the responder before retrying, preserve an established path, and record retry requests and acknowledgments on both devices. Older peers keep independent recovery.
+
 ## 0.1.0-alpha.29 (2026-11-08)
 
 - Record transfer-scoped Wi-Fi Aware discovery callbacks, session changes and usable peer handles at consent, backgrounding and timeout.

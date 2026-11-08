@@ -20,7 +20,8 @@ internal class NanDiscoveryFreshness(private val now: () -> Long) {
 
 /** At most two network requests; each retry requires rediscovery. Duplicate ready does not reset it. */
 internal class NanPathRecovery(private val now: () -> Long) {
-    enum class Decision { START, WAIT, IGNORE, FAIL }
+    enum class Decision { START, WAIT, AWAIT_RESPONDER, IGNORE, FAIL }
+    private var awaitingResponder = false
     private var began = false
     private var closed = false
     private var active = false
@@ -36,14 +37,22 @@ internal class NanPathRecovery(private val now: () -> Long) {
     @Synchronized fun next(fresh: Boolean): Decision {
         if (!began || closed || active) return Decision.IGNORE
         if (now() >= expires || now() >= discoveryUntil || attempt >= 2) return Decision.FAIL
+        if (awaitingResponder) return Decision.AWAIT_RESPONDER
         if (!fresh) return Decision.WAIT
         attempt++; active = true
         return Decision.START
     }
     @Synchronized fun current(token: Int) = !closed && active && token == attempt
-    @Synchronized fun failed(token: Int): Boolean {
+    @Synchronized fun failed(token: Int, coordinateRetry: Boolean = false): Boolean {
         if (!current(token)) return false
         active = false
+        awaitingResponder = coordinateRetry && token == 1
+        discoveryUntil = minOf(expires, now() + DISCOVERY_MS)
+        return true
+    }
+    @Synchronized fun responderReady(): Boolean {
+        if (!awaitingResponder || closed || now() >= discoveryUntil) return false
+        awaitingResponder = false
         discoveryUntil = minOf(expires, now() + DISCOVERY_MS)
         return true
     }
@@ -80,6 +89,7 @@ internal class NanTextRoutePolicy(private val now: () -> Long) {
 
 /** A released responder request is replaced at most once; stale callbacks cannot end its replacement. */
 internal class NanResponderRecovery(private val now: () -> Long) {
+    enum class PeerRetry { IGNORE, REPLACE, ACK }
     private val expires = now() + 60_000
     private var attempt = 0
     private var active = false
@@ -90,6 +100,11 @@ internal class NanResponderRecovery(private val now: () -> Long) {
         return ++attempt
     }
     @Synchronized fun current(token: Int) = !closed && active && token == attempt
+    @Synchronized fun peerRetry(token: Int, pathAvailable: Boolean): PeerRetry = when {
+        !current(token) || now() >= expires -> PeerRetry.IGNORE
+        token == 1 && !pathAvailable -> PeerRetry.REPLACE
+        else -> PeerRetry.ACK
+    }
     @Synchronized fun failed(token: Int): Boolean {
         if (!current(token)) return false
         active = false
