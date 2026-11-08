@@ -56,6 +56,23 @@ fun main() {
     now = 60_000
     check(deadline.next(true) == NanPathRecovery.Decision.FAIL)
 
+    now = 0
+    val coordinated = NanPathRecovery { now }
+    check(coordinated.ready() && !coordinated.responderReady())
+    check(coordinated.next(true) == NanPathRecovery.Decision.START)
+    check(coordinated.failed(1, coordinateRetry = true))
+    check(!coordinated.ready()) // Delayed attempt-one ready cannot release the gate.
+    check(coordinated.next(true) == NanPathRecovery.Decision.AWAIT_RESPONDER)
+    check(coordinated.responderReady() && !coordinated.responderReady())
+    check(coordinated.next(false) == NanPathRecovery.Decision.WAIT)
+    check(coordinated.next(true) == NanPathRecovery.Decision.START)
+    check(coordinated.failed(2, coordinateRetry = true))
+    check(coordinated.next(true) == NanPathRecovery.Decision.FAIL)
+    val missingAck = NanPathRecovery { now }
+    missingAck.ready(); missingAck.next(true); missingAck.failed(1, true)
+    now += NanPathRecovery.DISCOVERY_MS
+    check(!missingAck.responderReady() && missingAck.next(true) == NanPathRecovery.Decision.FAIL)
+
     val cancelled = NanPathRecovery { now }
     cancelled.ready(); cancelled.next(true); cancelled.close()
     check(!cancelled.current(1) && !cancelled.failed(1))
@@ -77,10 +94,15 @@ fun main() {
     val responder = NanResponderRecovery { now }
     check(responder.next() == 1 && responder.current(1))
     check(responder.next() == null) // duplicate approval cannot create a second listener
+    check(responder.peerRetry(1, pathAvailable = true) == NanResponderRecovery.PeerRetry.ACK)
+    check(responder.peerRetry(1, pathAvailable = false) == NanResponderRecovery.PeerRetry.REPLACE)
     check(responder.failed(1))
+    check(responder.peerRetry(1, false) == NanResponderRecovery.PeerRetry.IGNORE)
     check(responder.next() == 2)
     check(!responder.current(1) && !responder.failed(1)) // released callback is stale
     check(responder.current(2))
+    check(responder.peerRetry(2, false) == NanResponderRecovery.PeerRetry.ACK)
+    check(responder.peerRetry(2, true) == NanResponderRecovery.PeerRetry.ACK)
     check(responder.failed(2) && responder.next() == null) // two requests maximum
     val closedResponder = NanResponderRecovery { now }
     closedResponder.next(); closedResponder.close()

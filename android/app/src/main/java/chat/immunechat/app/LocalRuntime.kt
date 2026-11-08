@@ -129,7 +129,11 @@ class LocalRuntime private constructor(private val context: Context) {
         e.discoveryObserver = { event, peer -> traceDiscovery(e, event, peer) }
         e.handshakeBleAvailable={ allowed("ble") }
         e.sendHandshakeControl={peer,gid,kind ->
-            try { queueBle(peer,controlCipher(peer,JSONObject().put("t",kind).put("gid",gid)),
+            try {
+                val body = JSONObject().put("t",kind).put("gid",gid)
+                if (kind == "nan_ready") body.put("rearm",true)
+                if (kind == "nan_rearm" || kind == "nan_rearmed") body.put("attempt",2)
+                queueBle(peer,controlCipher(peer,body),
                 "$kind:$gid", current = { engine === e && e.fileTransferPeer(gid) == peer }) { ok ->
                     diag("handshake_ble_completed",gid,"kind=$kind sent=$ok")
                 } } catch(_:Exception){false}
@@ -379,9 +383,10 @@ class LocalRuntime private constructor(private val context: Context) {
                 if(foreground)sink?.invoke("fileOffer",JSObject(offer.toString()))
                 scheduleTick()
             }
-            "nan_accept", "nan_ready" -> {
+            "nan_accept", "nan_ready", "nan_rearm", "nan_rearmed" -> {
+                if ((t == "nan_rearm" || t == "nan_rearmed") && body.optInt("attempt") != 2) return
                 val gid=body.optString("gid")
-                if(route=="ble" && gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}"))) engine?.receiveHandshakeControl(peer,gid,t)
+                if(route=="ble" && gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}"))) engine?.receiveHandshakeControl(peer,gid,t,body.optBoolean("rearm"))
             }
             "ready" -> {
                 val failedGid=body.optString("gid")

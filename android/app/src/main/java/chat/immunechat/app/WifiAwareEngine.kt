@@ -101,7 +101,11 @@ class WifiAwareEngine(val context: Context) {
     }
 
     /** The caller has already authenticated/decrypted the peer and checked replay/expiry. */
-    fun receiveHandshakeControl(peer: String, gid: String, kind: String) {
+    fun receiveHandshakeControl(peer: String, gid: String, kind: String, supportsRearm: Boolean = false) {
+        if (kind == "nan_rearm" || kind == "nan_rearmed") {
+            receiveRearm(peer, gid, kind)
+            return
+        }
         val owner = if (kind == "nan_accept") preparedFiles[gid]?.peerId ?: outgoingFiles[gid]?.peerId
             else incomingFiles[gid]?.peerId
         val version = if (kind == "nan_accept") preparedFiles[gid]?.protocolVersion ?: outgoingFiles[gid]?.protocolVersion
@@ -123,7 +127,7 @@ class WifiAwareEngine(val context: Context) {
                 }
             }
         } else if (kind == "nan_ready") {
-            startIncomingDataPath(gid)
+            startIncomingDataPath(gid, supportsRearm)
         }
     }
 
@@ -656,6 +660,8 @@ class WifiAwareEngine(val context: Context) {
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
         var responderRecovery: NanResponderRecovery? = null,
+        var retryRequested: Boolean = false,
+        var rearmResponder: (() -> Unit)? = null,
     )
     /**
      * file_metaだけを送った段階の軽量オファー。
@@ -691,6 +697,7 @@ class WifiAwareEngine(val context: Context) {
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
         @Volatile var connecting: Boolean = false,
+        var peerSupportsRearm: Boolean = false,
         val pathRecovery: NanPathRecovery = NanPathRecovery { SystemClock.elapsedRealtime() },
         var discoveryTask: Runnable? = null,
         var discoveryRequested: Boolean = false,
@@ -1982,8 +1989,9 @@ class WifiAwareEngine(val context: Context) {
         notifyListeners("fileError", JSObject().put("peerId", inc.peerId).put("gid", inc.gid).put("error", reason))
     }
 
-    private fun startIncomingDataPath(gid: String) {
+    private fun startIncomingDataPath(gid: String, supportsRearm: Boolean) {
         val inc = incomingFiles[gid] ?: return
+        if (supportsRearm && inc.protocolVersion == 2) inc.peerSupportsRearm = true
         if (inc.pathRecovery.ready()) {
             handshakeAssist.remove(gid)
             inc.timeoutTask?.let { mainHandler.removeCallbacks(it) }
@@ -2003,6 +2011,14 @@ class WifiAwareEngine(val context: Context) {
         when (inc.pathRecovery.next(entry != null)) {
             NanPathRecovery.Decision.IGNORE -> return
             NanPathRecovery.Decision.FAIL -> { failIncomingPath(inc, "datapath_recovery_exhausted"); return }
+            NanPathRecovery.Decision.AWAIT_RESPONDER -> {
+                if (inc.discoveryTask == null) {
+                    sendRearm(peerId, gid, "nan_rearm", inc.fileKey!!)
+                    inc.discoveryTask = Runnable { inc.discoveryTask = null; advanceIncomingPath(inc) }
+                    mainHandler.postDelayed(inc.discoveryTask!!, 3_000)
+                }
+                return
+            }
             NanPathRecovery.Decision.WAIT -> {
                 if (!inc.discoveryRequested) inc.discoveryRequested = refreshIncomingDiscovery(inc)
                 if (inc.discoveryTask == null) {
@@ -2071,7 +2087,7 @@ class WifiAwareEngine(val context: Context) {
                     .put("gid", gid).put("peerId", peerId).put("stage", "net_available"))
             }
             private fun recover(reason: String) {
-                if (!current() || inc.connecting || !inc.pathRecovery.failed(attempt)) return
+                if (!current() || inc.connecting || !inc.pathRecovery.failed(attempt, inc.peerSupportsRearm)) return
                 fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", "attempt=$attempt reason=$reason ${powerDetail()}")
                 inc.netCb = null
                 try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
@@ -2203,6 +2219,7 @@ class WifiAwareEngine(val context: Context) {
                 handshakeAssist.begin(out.peerId, gid, "nan_ready")
             fileDiagnostic(gid, out.peerId, "handshake_responder_requested", "outgoing", powerDetail())
             val readyJson = JSONObject().put("_type", "file_ready").put("g", gid)
+            if (out.protocolVersion == 2) readyJson.put("rearm", true)
             selfPubkey?.let { readyJson.put("s", it) }
             val readyBytes = readyJson.toString().toByteArray(Charsets.UTF_8)
             val readyEntry = findEntryForRole(out.peerId, wantPublish = false) ?: findEntryForRole(out.peerId, wantPublish = true)
@@ -2257,8 +2274,9 @@ class WifiAwareEngine(val context: Context) {
             val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
                 .setNetworkSpecifier(specifier).build()
             val cb = object : ConnectivityManager.NetworkCallback() {
+                var available = false
                 private fun current() = outgoingFiles[gid] === out && out.netCb === this && recovery.current(attempt)
-                private fun recover(reason: String) {
+                fun recover(reason: String) {
                     if (!current() || out.clientSocket != null || !recovery.failed(attempt)) return
                     out.netCb = null
                     try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
@@ -2269,6 +2287,7 @@ class WifiAwareEngine(val context: Context) {
                 }
                 override fun onAvailable(network: Network) {
                     if (!current()) return
+                    available = true
                     fileDiagnostic(gid, out.peerId, "handshake_datapath_available", "outgoing", "attempt=$attempt ${powerDetail()}")
                     notifyListeners("fileProgress", JSObject().put("gid",gid).put("peerId",out.peerId)
                         .put("stage","responder_datapath_up").put("detail","port=${ss.localPort}"))
@@ -2279,7 +2298,20 @@ class WifiAwareEngine(val context: Context) {
             out.netCb = cb
             try { cm.requestNetwork(request, cb, mainHandler, 30_000) }
             catch (e: Exception) { failOutgoing(out, "requestNetwork failed: ${e.message}"); return }
-            sendReady()
+            out.rearmResponder = {
+                if (outgoingFiles[gid] === out && out.netCb === cb && out.clientSocket == null) {
+                    when (recovery.peerRetry(attempt, cb.available)) {
+                        NanResponderRecovery.PeerRetry.REPLACE -> cb.recover("peer_requested_attempt_2")
+                        NanResponderRecovery.PeerRetry.ACK -> {
+                            fileDiagnostic(gid, out.peerId, "responder_retry_ready", "outgoing",
+                                "attempt=2 registration=$attempt pathAvailable=${cb.available}")
+                            sendRearm(out.peerId, gid, "nan_rearmed", out.fileKey!!)
+                        }
+                        NanResponderRecovery.PeerRetry.IGNORE -> Unit
+                    }
+                }
+            }
+            if (out.retryRequested) out.rearmResponder?.invoke() else sendReady()
         }
         requestResponder()
         if (outgoingFiles[gid] !== out) return
@@ -2803,6 +2835,7 @@ class WifiAwareEngine(val context: Context) {
     }
 
     private fun cleanupOutgoing(o: OutgoingFile) {
+        o.rearmResponder = null
         o.responderRecovery?.close()
         handshakeAssist.remove(o.gid)
         // 転送が終わったので、先送りしていた再発見があれば実行する
@@ -2854,6 +2887,19 @@ class WifiAwareEngine(val context: Context) {
         try {
             val json = JSONObject(String(raw, Charsets.UTF_8))
             val type = json.optString("_type", "")
+
+            // Authenticate before using the packet to update any discovery/transfer state.
+            if (type == "nan_rearm" || type == "nan_rearmed") {
+                val gid = json.optString("g")
+                val peer = json.optString("s")
+                val key = if (type == "nan_rearm") outgoingFiles[gid]?.takeIf { it.peerId == peer }?.fileKey
+                    else incomingFiles[gid]?.takeIf { it.peerId == peer }?.fileKey
+                if (key != null && json.optInt("attempt") == 2 &&
+                    MessageDigest.isEqual(rearmTag(key, type, gid, peer), Base64.decode(json.optString("a"), Base64.DEFAULT))) {
+                    mainHandler.post { receiveRearm(peer, gid, type) }
+                }
+                return
+            }
 
             // v2チャンクの送信元申告(チャンク0のみ"s"に64hex)
             // ── 登録をハンドシェイク分岐より前に移動 (2026-08-09) ──────────
@@ -2940,7 +2986,7 @@ class WifiAwareEngine(val context: Context) {
                 val g = json.optString("g")
                 if (g.isNotEmpty() && incomingFiles[g]?.peerId == peerId) mainHandler.post {
                     fileDiagnostic(g, peerId, "handshake_nan_received", "control", "kind=file_ready ${powerDetail()}")
-                    startIncomingDataPath(g)
+                    startIncomingDataPath(g, json.optBoolean("rearm"))
                 }
                 return
             }
@@ -3139,6 +3185,42 @@ class WifiAwareEngine(val context: Context) {
             "status=$terminal remoteNotification=$notification")
         call.resolve(JSObject().put("status", terminal).put("gid", gid)
             .put("notification", notification))
+    }
+
+    private fun receiveRearm(peer: String, gid: String, kind: String) {
+        if (kind == "nan_rearm") {
+            val out = outgoingFiles[gid] ?: return
+            if (out.peerId != peer || out.protocolVersion != 2 || out.clientSocket != null) return
+            out.retryRequested = true
+            fileDiagnostic(gid, peer, "responder_rearm_received", "outgoing", "attempt=2")
+            out.rearmResponder?.invoke()
+        } else {
+            val inc = incomingFiles[gid] ?: return
+            if (inc.peerId != peer || !inc.pathRecovery.responderReady()) return
+            inc.discoveryTask?.let { mainHandler.removeCallbacks(it) }; inc.discoveryTask = null
+            fileDiagnostic(gid, peer, "responder_rearmed_received", "incoming", "attempt=2")
+            advanceIncomingPath(inc)
+        }
+    }
+
+    private fun rearmTag(key: ByteArray, kind: String, gid: String, sender: String): ByteArray {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal("immunechat-path-retry-v1:$kind:2:$gid:$sender".toByteArray(Charsets.UTF_8))
+    }
+
+    private fun sendRearm(peer: String, gid: String, kind: String, key: ByteArray) {
+        val sender = selfPubkey ?: return
+        val ble = handshakeBleAvailable?.invoke() == true && sendHandshakeControl?.invoke(peer, gid, kind) == true
+        val entry = findEntryForRole(peer, wantPublish = false) ?: findEntryForRole(peer, wantPublish = true)
+        val nan = if (entry == null) false else try {
+            val payload = JSONObject().put("_type", kind).put("g", gid).put("s", sender).put("attempt", 2)
+                .put("a", Base64.encodeToString(rearmTag(key, kind, gid, sender), Base64.NO_WRAP))
+                .toString().toByteArray(Charsets.UTF_8)
+            entry.session.sendMessage(entry.handle, msgTokenCounter.getAndIncrement(), payload)
+            true
+        } catch (_: Exception) { false }
+        fileDiagnostic(gid, peer, "handshake_retry_control", "control", "kind=$kind attempt=2 bleQueued=$ble nanQueued=$nan")
     }
 
     /** One authenticated control packet; independent of the bulk-transfer send guard. */
