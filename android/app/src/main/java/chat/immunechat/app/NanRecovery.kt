@@ -108,6 +108,10 @@ internal class NanResponderRecovery(private val now: () -> Long) {
         token == 1 && !pathAvailable -> PeerRetry.REPLACE
         else -> PeerRetry.ACK
     }
+    /** Only between release of the first request and registration of its replacement. */
+    @Synchronized fun mayRenewPublication(peerCanRediscover: Boolean, shared: Boolean) =
+        peerCanRediscover && !shared && !active && !closed && attempt == 1 && now() < expires
+
     @Synchronized fun failed(token: Int): Boolean {
         if (!current(token)) return false
         active = false

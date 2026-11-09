@@ -1245,8 +1245,9 @@ class WifiAwareEngine(val context: Context) {
         val config = activePublishConfig
         val shared = preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() ||
             outgoingFiles.values.any { it !== out } || pendingMsgTokens.values.any { it.entry.session === previous }
-        if (!renew || (!out.retryRequested && !out.peerCanRediscover) || previous == null || previous !== publishSession ||
-            config == null || shared || !publishStarting.compareAndSet(false, true)) {
+        val mayRenew = out.responderRecovery?.mayRenewPublication(out.retryRequested || out.peerCanRediscover, shared) == true
+        if (!renew || !mayRenew || previous == null || previous !== publishSession ||
+            config == null || !publishStarting.compareAndSet(false, true)) {
             if (out.retryRequested) fileDiagnostic(out.gid, out.peerId, "retry_publish_retained", "outgoing",
                 "attempt=2 shared=$shared previousIsCurrent=${previous === publishSession}")
             register()
@@ -2335,12 +2336,9 @@ class WifiAwareEngine(val context: Context) {
                     fileDiagnostic(gid, out.peerId, "responder_request_released", "outgoing", "attempt=$attempt reason=$reason")
                     if (out.protocolVersion != 2) { failOutgoing(out, reason); return }
                     // Keep consent, payload and TCP listener. A late old callback cannot close the replacement.
+                    if (attempt == 2) { failOutgoing(out, "responder recovery exhausted"); return }
                     mainHandler.postDelayed({
-                        if (attempt == 1) {
-                            retryResponderPublication(out, pub, stablePsk && !available, ::requestResponder)
-                        } else {
-                            requestResponder() // applies the existing terminal retry budget
-                        }
+                        retryResponderPublication(out, pub, stablePsk && !available, ::requestResponder)
                     }, 500)
                 }
                 override fun onAvailable(network: Network) {

@@ -99,11 +99,15 @@ fun main() {
     check(responder.next() == null) // duplicate approval cannot create a second listener
     check(responder.peerRetry(1, pathAvailable = true) == NanResponderRecovery.PeerRetry.ACK)
     check(responder.peerRetry(1, pathAvailable = false) == NanResponderRecovery.PeerRetry.REPLACE)
+    check(!responder.mayRenewPublication(true, false)) // first request still registered
     check(responder.failed(1))
+    check(responder.mayRenewPublication(true, false))
+    check(!responder.mayRenewPublication(true, true)) // another transfer or send owns this publisher
+    check(!responder.mayRenewPublication(false, false)) // independent legacy retry
     check(responder.peerRetry(1, false) == NanResponderRecovery.PeerRetry.IGNORE)
     check(responder.next() == 2)
     check(!responder.current(1) && !responder.failed(1)) // released callback is stale
-    check(responder.current(2))
+    check(responder.current(2) && !responder.mayRenewPublication(true, false))
     check(responder.peerRetry(2, false) == NanResponderRecovery.PeerRetry.ACK)
     check(responder.peerRetry(2, true) == NanResponderRecovery.PeerRetry.ACK)
     check(responder.failed(2) && responder.next() == null) // two requests maximum
@@ -111,7 +115,9 @@ fun main() {
     closedResponder.next(); closedResponder.close()
     check(!closedResponder.failed(1) && closedResponder.next() == null)
     val expiredResponder = NanResponderRecovery { now }
-    now = 60_000; check(expiredResponder.next() == null && expiredResponder.remaining() == 0L)
+    expiredResponder.next(); expiredResponder.failed(1)
+    now = 60_000; check(!expiredResponder.mayRenewPublication(true, false))
+    check(expiredResponder.next() == null && expiredResponder.remaining() == 0L)
     check(preferStableResponder(2, 31, true))
     check(preferStableResponder(2, 37, true))
     check(!preferStableResponder(1, 37, true))
