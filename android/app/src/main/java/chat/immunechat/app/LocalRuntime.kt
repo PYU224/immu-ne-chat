@@ -131,7 +131,7 @@ class LocalRuntime private constructor(private val context: Context) {
         e.sendHandshakeControl={peer,gid,kind ->
             try {
                 val body = JSONObject().put("t",kind).put("gid",gid)
-                if (kind == "nan_ready") body.put("rearm",true)
+                if (kind == "nan_ready" || kind == "nan_accept") body.put("rearm",true)
                 if (kind == "nan_rearm" || kind == "nan_rearmed") body.put("attempt",2)
                 queueBle(peer,controlCipher(peer,body),
                 "$kind:$gid", current = { engine === e && e.fileTransferPeer(gid) == peer }) { ok ->
