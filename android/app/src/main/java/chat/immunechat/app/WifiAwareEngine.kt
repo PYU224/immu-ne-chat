@@ -80,7 +80,6 @@ class WifiAwareEngine(val context: Context) {
         // Detach ownership first: a failed Binder close must not retain stale sessions or
         // prevent the other discovery session / parent attach from being released.
         val pub = publishSession; val sub = subscribeSession
-        activePublishConfig = null
         publishSession = null; subscribeSession = null
         pub?.let { closeAwareSession("publish") { it.close() } }
         sub?.let { closeAwareSession("subscribe") { it.close() } }
@@ -121,10 +120,10 @@ class WifiAwareEngine(val context: Context) {
                     fileDiagnostic(gid, peer, "handshake_waiting_role", "control", "role=publish session=${publishSession!=null} sdk=${Build.VERSION.SDK_INT}")
                     return
                 }
-                BleConsentResponder.PEER_BOUND -> onFileAccept(gid, entry!!.session, entry.handle, peerCanRediscover = supportsRearm)
+                BleConsentResponder.PEER_BOUND -> onFileAccept(gid, entry!!.session, entry.handle)
                 BleConsentResponder.PSK_PUBLISH -> {
                     fileDiagnostic(gid, peer, "handshake_ble_psk_responder", "control", "consent=authenticated peerHandle=missing")
-                    onFileAccept(gid, publishSession, null, authenticatedBle = true, peerCanRediscover = supportsRearm)
+                    onFileAccept(gid, publishSession, null, authenticatedBle=true)
                 }
             }
         } else if (kind == "nan_ready") {
@@ -168,7 +167,6 @@ class WifiAwareEngine(val context: Context) {
     }
     private val awareSession: WifiAwareSession? get() = sessionOwner.session
     private var publishSession:  PublishDiscoverySession?  = null
-    private var activePublishConfig: PublishConfig? = null
     private val publishStarting = AtomicBoolean(false)
 
     /** 自分のpubkey(64hex)。startPublish時に記録し、file_accept の "s" に載せる。 */
@@ -349,13 +347,10 @@ class WifiAwareEngine(val context: Context) {
     private fun refreshIncomingDiscovery(inc: IncomingFile): Boolean {
         if (incomingFiles[inc.gid] !== inc || inc.netCb != null || inc.connecting) return false
         if (outgoingFiles.isNotEmpty() || preparedFiles.isNotEmpty() ||
-            incomingFiles.values.any { it !== inc } ||
-            pendingMsgTokens.values.any { it.entry.session === subscribeSession }) return false
+            incomingFiles.values.any { it.netCb != null || it.connecting }) return false
         if (subscribeStarting.get()) return false
         val now = SystemClock.elapsedRealtime()
-        // One coordinated retry may need a second subscription within the normal cooldown.
-        if (!inc.pathRecovery.requiresNewSubscription(subscribeEpoch) &&
-            now - lastPathRediscovery < REDISCOVERY_MIN_INTERVAL_MS) return false
+        if (now - lastPathRediscovery < REDISCOVERY_MIN_INTERVAL_MS) return false
         val self = selfPubkey ?: return false
         lastPathRediscovery = now
         val old = subscribeSession
@@ -666,7 +661,6 @@ class WifiAwareEngine(val context: Context) {
         var timeoutTask: Runnable? = null,
         var responderRecovery: NanResponderRecovery? = null,
         var retryRequested: Boolean = false,
-        var peerCanRediscover: Boolean = false,
         var rearmResponder: (() -> Unit)? = null,
     )
     /**
@@ -1142,33 +1136,27 @@ class WifiAwareEngine(val context: Context) {
             call.resolve(JSObject().put("status", "publishing")); return
         }
 
-        beginPublication(call) {
-            // 公開鍵だけでは受信側が表示名を解決できず、BLE announceが失敗した
-            // 端末で「不明」になる。NANのSSIへ小さいプロフィールを同梱し、
-            // ピア発見そのものとID解決を同じ原子的イベントにする。
-            // 旧版互換のため、255Bを超える場合は従来のpubkey文字列へ戻す。
-            val profileSsi = JSONObject()
-                .put("v", 2)
-                .put("p", myId)
-                .put("h", myHandle)
-                .put("n", myDisplayName)
-                .toString().toByteArray(Charsets.UTF_8)
-            val ssi = if (profileSsi.size <= 255) profileSsi
-                else myId.toByteArray(Charsets.UTF_8)
-            PublishConfig.Builder()
-                .setServiceName(SERVICE_NAME)
-                .setServiceSpecificInfo(ssi)
-                .build()
-        }
-    }
-
-    /** Resolves after Android installs this publication. The caller owns publishStarting. */
-    private fun beginPublication(call: NativeCall, configForSession: () -> PublishConfig) {
         val epoch = ++publishEpoch
         ensureAttached(
             onReady = ready@ { session ->
                 if (closed || epoch != publishEpoch) { call.reject("WiFi Aware publish superseded"); return@ready }
-                val config = configForSession()
+                // 公開鍵だけでは受信側が表示名を解決できず、BLE announceが失敗した
+                // 端末で「不明」になる。NANのSSIへ小さいプロフィールを同梱し、
+                // ピア発見そのものとID解決を同じ原子的イベントにする。
+                // 旧版互換のため、255Bを超える場合は従来のpubkey文字列へ戻す。
+                val profileSsi = JSONObject()
+                    .put("v", 2)
+                    .put("p", myId)
+                    .put("h", myHandle)
+                    .put("n", myDisplayName)
+                    .toString().toByteArray(Charsets.UTF_8)
+                val ssi = if (profileSsi.size <= 255) profileSsi
+                    else myId.toByteArray(Charsets.UTF_8)
+                val config = PublishConfig.Builder()
+                    .setServiceName(SERVICE_NAME)
+                    .setServiceSpecificInfo(ssi)
+                    .build()
+
                 session.publish(config, object : DiscoverySessionCallback() {
                     private var ownedSession: PublishDiscoverySession? = null
 
@@ -1181,11 +1169,10 @@ class WifiAwareEngine(val context: Context) {
                         }
                         ownedSession = pub
                         publishSession = pub
-                        activePublishConfig = config
                         publishStarting.set(false)
                         discoveryObserver?.invoke("publish_started", null)
                         lifecycleDiagnostic("aware_publish_started", "epoch=$epoch session=${System.identityHashCode(pub)}")
-                        Log.d(TAG, "Publish started epoch=$epoch")
+                        Log.d(TAG, "Publish started myId=$myId")
                         call.resolve(JSObject().put("status", "publishing"))
                     }
 
@@ -1216,7 +1203,6 @@ class WifiAwareEngine(val context: Context) {
                         publishStarting.set(false)
                         abortAllFileTransfers("publish session terminated")
                         publishSession = null
-                        activePublishConfig = null
                         peerHandles.clear()
                         discoveryObserver?.invoke("publish_terminated", null)
                         peerDiscoveredDebounce.clear()
@@ -1235,40 +1221,6 @@ class WifiAwareEngine(val context: Context) {
                 call.reject("WiFi Aware attach failed")
             }
         )
-    }
-
-    /** Replace only an unused publisher, leaving the attach, subscriber and TCP listener alive. */
-    private fun retryResponderPublication(
-        out: OutgoingFile, previous: PublishDiscoverySession?, renew: Boolean, register: () -> Unit,
-    ) {
-        if (closed || outgoingFiles[out.gid] !== out || out.clientSocket != null || out.netCb != null) return
-        val config = activePublishConfig
-        val shared = preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() ||
-            outgoingFiles.values.any { it !== out } || pendingMsgTokens.values.any { it.entry.session === previous }
-        val mayRenew = out.responderRecovery?.mayRenewPublication(out.retryRequested || out.peerCanRediscover, shared) == true
-        if (!renew || !mayRenew || previous == null || previous !== publishSession ||
-            config == null || !publishStarting.compareAndSet(false, true)) {
-            if (out.retryRequested) fileDiagnostic(out.gid, out.peerId, "retry_publish_retained", "outgoing",
-                "attempt=2 shared=$shared previousIsCurrent=${previous === publishSession}")
-            register()
-            return
-        }
-
-        publishSession = null // detach ownership before close; old termination cannot abort this transfer
-        activePublishConfig = null
-        forgetDiscoverySession(previous)
-        closeAwareSession("retry_publish") { previous.close() }
-        fileDiagnostic(out.gid, out.peerId, "retry_publish_retired", "outgoing",
-            "attempt=2 previousEpoch=$publishEpoch")
-        beginPublication(NativeCall(success = {
-            if (outgoingFiles[out.gid] === out && out.clientSocket == null) {
-                fileDiagnostic(out.gid, out.peerId, "retry_publish_started", "outgoing",
-                    "attempt=2 publishEpoch=$publishEpoch")
-                register()
-            }
-        }, failure = { reason ->
-            if (outgoingFiles[out.gid] === out) failOutgoing(out, "retry publish failed: $reason")
-        })) { config }
     }
 
     // ── startSubscribe ───────────────────────────────────────────────
@@ -1942,7 +1894,6 @@ class WifiAwareEngine(val context: Context) {
             ?.takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
             ?: selfPubkey
         val acceptJson = JSONObject().put("_type", "file_accept").put("g", gid)
-        if (attachmentV2) acceptJson.put("rearm", true)
         if (myPubkey != null) acceptJson.put("s", myPubkey)
         else Log.w(TAG, "acceptFile: 自分のpubkeyが不明 — 送信側がResponderになれない可能性 gid=$gid")
         val acceptBytes = acceptJson.toString().toByteArray(Charsets.UTF_8)
@@ -2057,7 +2008,7 @@ class WifiAwareEngine(val context: Context) {
         val psk = inc.psk
         val expectedSize = inc.expectedSize
         val entry = freshDataPathEntry(peerId)
-        when (inc.pathRecovery.next(entry != null, subscribeEpoch)) {
+        when (inc.pathRecovery.next(entry != null)) {
             NanPathRecovery.Decision.IGNORE -> return
             NanPathRecovery.Decision.FAIL -> { failIncomingPath(inc, "datapath_recovery_exhausted"); return }
             NanPathRecovery.Decision.AWAIT_RESPONDER -> {
@@ -2081,7 +2032,7 @@ class WifiAwareEngine(val context: Context) {
         val initEntry = entry ?: return
         val attempt = inc.pathRecovery.attempt
         inc.discoveryTask?.let { mainHandler.removeCallbacks(it) }; inc.discoveryTask = null
-        fileDiagnostic(gid, peerId, "handshake_datapath_start", "incoming", "attempt=$attempt subscribeEpoch=$subscribeEpoch freshDiscovery=true ${powerDetail()}")
+        fileDiagnostic(gid, peerId, "handshake_datapath_start", "incoming", "attempt=$attempt freshDiscovery=true ${powerDetail()}")
         notifyListeners("fileProgress", JSObject().put("gid", gid).put("peerId", peerId).put("stage", "file_ready_received"))
         val specifier = try {
             WifiAwareNetworkSpecifier.Builder(initEntry.session, initEntry.handle).setPskPassphrase(psk).build()
@@ -2161,10 +2112,7 @@ class WifiAwareEngine(val context: Context) {
 
     /** 送信側: file_accept 受信 → Responder(サーバー側)を立てて送出 */
     @Synchronized
-    private fun onFileAccept(
-        gid: String, session: DiscoverySession?, peerHandle: PeerHandle?,
-        authenticatedBle: Boolean = false, peerCanRediscover: Boolean = false,
-    ) {
+    private fun onFileAccept(gid: String, session: DiscoverySession?, peerHandle: PeerHandle?, authenticatedBle: Boolean = false) {
         preparedFiles[gid]?.let { prepared ->
             if (prepared.accepted) {
                 Log.d(TAG, "onFileAccept: duplicate accept gid=$gid — ignoring")
@@ -2208,7 +2156,7 @@ class WifiAwareEngine(val context: Context) {
                     .put("stage", "offer_accepted").put("transferred", 0)
                     .put("total", prepared.expectedSize))
                 // 同じ関数へ再入し、既存のResponder/DataPath構築をそのまま使う。
-                onFileAccept(gid, session, peerHandle, authenticatedBle, peerCanRediscover)
+                onFileAccept(gid, session, peerHandle, authenticatedBle)
                 return
             }
             val payloadTimeout = Runnable {
@@ -2230,7 +2178,6 @@ class WifiAwareEngine(val context: Context) {
         val out = outgoingFiles[gid] ?: run {
             Log.w(TAG, "onFileAccept: unknown gid=$gid — ignoring"); return
         }
-        if (peerCanRediscover && out.protocolVersion == 2) out.peerCanRediscover = true
         if (out.serverSocket != null) return // Duplicate accepts must not start another writer.
         out.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         // 送信側から見て「相手がacceptした」ことの証跡。
@@ -2336,10 +2283,7 @@ class WifiAwareEngine(val context: Context) {
                     fileDiagnostic(gid, out.peerId, "responder_request_released", "outgoing", "attempt=$attempt reason=$reason")
                     if (out.protocolVersion != 2) { failOutgoing(out, reason); return }
                     // Keep consent, payload and TCP listener. A late old callback cannot close the replacement.
-                    if (attempt == 2) { failOutgoing(out, "responder recovery exhausted"); return }
-                    mainHandler.postDelayed({
-                        retryResponderPublication(out, pub, stablePsk && !available, ::requestResponder)
-                    }, 500)
+                    mainHandler.postDelayed({ requestResponder() }, 500)
                 }
                 override fun onAvailable(network: Network) {
                     if (!current()) return
@@ -3033,7 +2977,7 @@ class WifiAwareEngine(val context: Context) {
                 val owner = preparedFiles[g]?.peerId ?: outgoingFiles[g]?.peerId
                 if (g.isNotEmpty() && sess != null && owner == peerId) {
                     fileDiagnostic(g, peerId, "handshake_nan_received", "control", "kind=file_accept session=${sessionName(sess)} ${powerDetail()}")
-                    onFileAccept(g, sess, peerHandle, peerCanRediscover = json.optBoolean("rearm"))
+                    onFileAccept(g, sess, peerHandle)
                 }
                 return
             }
@@ -3252,9 +3196,9 @@ class WifiAwareEngine(val context: Context) {
             out.rearmResponder?.invoke()
         } else {
             val inc = incomingFiles[gid] ?: return
-            if (inc.peerId != peer || !inc.pathRecovery.responderReady(subscribeEpoch)) return
+            if (inc.peerId != peer || !inc.pathRecovery.responderReady()) return
             inc.discoveryTask?.let { mainHandler.removeCallbacks(it) }; inc.discoveryTask = null
-            fileDiagnostic(gid, peer, "responder_rearmed_received", "incoming", "attempt=2 previousSubscribeEpoch=$subscribeEpoch")
+            fileDiagnostic(gid, peer, "responder_rearmed_received", "incoming", "attempt=2")
             advanceIncomingPath(inc)
         }
     }
