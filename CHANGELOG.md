@@ -1,3 +1,12 @@
+## 0.1.0-alpha.32 (2026-11-11)
+
+- When both devices support it, return an approved attachment's encrypted ready notice in a single Wi-Fi Aware discovery message if BLE is unavailable. This avoids opening a second file transfer for the notice. Ignore late Aware fallbacks for expired offers or completed negotiation.
+- Keep a peer's Wi-Fi Aware transfer slot busy until its network callback is unregistered on cleanup. Log request registration and the result of unregistering on both devices to correlate consecutive transfers.
+
+## 0.1.0-alpha.31 (2026-11-10)
+
+- For a coordinated Wi-Fi Aware attachment retry, renew an idle sender publication before registering the second responder. Keep the existing attach, profile, transfer consent and listener. Require a new receiver subscription and peer discovery after the retry acknowledgment. Log both session generations.
+
 ## 0.1.0-alpha.30 (2026-11-09)
 
 - Coordinate the second Wi-Fi Aware attachment connection attempt with the sender. Re-register the responder before retrying, preserve an established path, and record retry requests and acknowledgments on both devices. Older peers keep independent recovery.
