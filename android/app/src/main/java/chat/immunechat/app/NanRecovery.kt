@@ -21,6 +21,7 @@ internal class NanDiscoveryFreshness(private val now: () -> Long) {
 /** At most two network requests; each retry requires rediscovery. Duplicate ready does not reset it. */
 internal class NanPathRecovery(private val now: () -> Long) {
     enum class Decision { START, WAIT, AWAIT_RESPONDER, IGNORE, FAIL }
+    private var previousSubscribeEpoch: Int? = null
     private var awaitingResponder = false
     private var began = false
     private var closed = false
@@ -34,11 +35,11 @@ internal class NanPathRecovery(private val now: () -> Long) {
         began = true; expires = now() + TOTAL_MS; discoveryUntil = now() + DISCOVERY_MS
         return true
     }
-    @Synchronized fun next(fresh: Boolean): Decision {
+    @Synchronized fun next(fresh: Boolean, subscribeEpoch: Int): Decision {
         if (!began || closed || active) return Decision.IGNORE
         if (now() >= expires || now() >= discoveryUntil || attempt >= 2) return Decision.FAIL
         if (awaitingResponder) return Decision.AWAIT_RESPONDER
-        if (!fresh) return Decision.WAIT
+        if (!fresh || requiresNewSubscription(subscribeEpoch)) return Decision.WAIT
         attempt++; active = true
         return Decision.START
     }
@@ -50,9 +51,11 @@ internal class NanPathRecovery(private val now: () -> Long) {
         discoveryUntil = minOf(expires, now() + DISCOVERY_MS)
         return true
     }
-    @Synchronized fun responderReady(): Boolean {
+    @Synchronized fun requiresNewSubscription(epoch: Int) = previousSubscribeEpoch == epoch
+    @Synchronized fun responderReady(subscribeEpoch: Int): Boolean {
         if (!awaitingResponder || closed || now() >= discoveryUntil) return false
         awaitingResponder = false
+        previousSubscribeEpoch = subscribeEpoch
         discoveryUntil = minOf(expires, now() + DISCOVERY_MS)
         return true
     }
@@ -105,6 +108,10 @@ internal class NanResponderRecovery(private val now: () -> Long) {
         token == 1 && !pathAvailable -> PeerRetry.REPLACE
         else -> PeerRetry.ACK
     }
+    /** Only between release of the first request and registration of its replacement. */
+    @Synchronized fun mayRenewPublication(peerCanRediscover: Boolean, shared: Boolean) =
+        peerCanRediscover && !shared && !active && !closed && attempt == 1 && now() < expires
+
     @Synchronized fun failed(token: Int): Boolean {
         if (!current(token)) return false
         active = false
