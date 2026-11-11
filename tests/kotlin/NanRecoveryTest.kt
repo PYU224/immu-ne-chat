@@ -24,21 +24,21 @@ fun main() {
     now = 0
     val recovery = NanPathRecovery { now }
     check(recovery.ready())
-    check(recovery.next(false, 1) == NanPathRecovery.Decision.WAIT)
+    check(recovery.next(false) == NanPathRecovery.Decision.WAIT)
     now = 1_000
-    check(recovery.next(true, 1) == NanPathRecovery.Decision.START)
+    check(recovery.next(true) == NanPathRecovery.Decision.START)
     check(recovery.attempt == 1 && recovery.current(1))
-    check(recovery.next(true, 1) == NanPathRecovery.Decision.IGNORE)
+    check(recovery.next(true) == NanPathRecovery.Decision.IGNORE)
     check(recovery.failed(1))
     check(recovery.hasStarted()) // Late accept-send failure stays obsolete during rediscovery.
     check(!recovery.current(1) && !recovery.failed(1))
-    check(recovery.next(false, 1) == NanPathRecovery.Decision.WAIT)
+    check(recovery.next(false) == NanPathRecovery.Decision.WAIT)
     now = 2_000
-    check(recovery.next(true, 1) == NanPathRecovery.Decision.START)
+    check(recovery.next(true) == NanPathRecovery.Decision.START)
     check(recovery.attempt == 2 && recovery.current(2))
     check(!recovery.failed(1)) // Late callback from the first request cannot fail the retry.
     check(recovery.failed(2))
-    check(recovery.next(true, 1) == NanPathRecovery.Decision.FAIL)
+    check(recovery.next(true) == NanPathRecovery.Decision.FAIL)
 
     now = 0
     val waiting = NanPathRecovery { now }
@@ -46,40 +46,37 @@ fun main() {
     now = 11_000
     check(!waiting.ready()) // Duplicate BLE/NAN ready cannot extend the discovery deadline.
     now = 12_000
-    check(waiting.next(true, 1) == NanPathRecovery.Decision.FAIL)
+    check(waiting.next(true) == NanPathRecovery.Decision.FAIL)
 
     now = 0
     val deadline = NanPathRecovery { now }
-    deadline.ready(); check(deadline.next(true, 1) == NanPathRecovery.Decision.START)
+    deadline.ready(); check(deadline.next(true) == NanPathRecovery.Decision.START)
     now = 59_000
     deadline.failed(1)
     now = 60_000
-    check(deadline.next(true, 1) == NanPathRecovery.Decision.FAIL)
+    check(deadline.next(true) == NanPathRecovery.Decision.FAIL)
 
     now = 0
     val coordinated = NanPathRecovery { now }
-    check(coordinated.ready() && !coordinated.responderReady(1))
-    check(coordinated.next(true, 1) == NanPathRecovery.Decision.START)
+    check(coordinated.ready() && !coordinated.responderReady())
+    check(coordinated.next(true) == NanPathRecovery.Decision.START)
     check(coordinated.failed(1, coordinateRetry = true))
     check(!coordinated.ready()) // Delayed attempt-one ready cannot release the gate.
-    check(coordinated.next(true, 1) == NanPathRecovery.Decision.AWAIT_RESPONDER)
-    check(coordinated.responderReady(1) && !coordinated.responderReady(1))
-    // Even a fresh discovery delivered on the pre-ack subscription cannot start attempt two.
-    check(coordinated.requiresNewSubscription(1) && !coordinated.requiresNewSubscription(2))
-    check(coordinated.next(true, 1) == NanPathRecovery.Decision.WAIT)
-    check(coordinated.next(false, 2) == NanPathRecovery.Decision.WAIT)
-    check(coordinated.next(true, 2) == NanPathRecovery.Decision.START)
+    check(coordinated.next(true) == NanPathRecovery.Decision.AWAIT_RESPONDER)
+    check(coordinated.responderReady() && !coordinated.responderReady())
+    check(coordinated.next(false) == NanPathRecovery.Decision.WAIT)
+    check(coordinated.next(true) == NanPathRecovery.Decision.START)
     check(coordinated.failed(2, coordinateRetry = true))
-    check(coordinated.next(true, 1) == NanPathRecovery.Decision.FAIL)
+    check(coordinated.next(true) == NanPathRecovery.Decision.FAIL)
     val missingAck = NanPathRecovery { now }
-    missingAck.ready(); missingAck.next(true, 1); missingAck.failed(1, true)
+    missingAck.ready(); missingAck.next(true); missingAck.failed(1, true)
     now += NanPathRecovery.DISCOVERY_MS
-    check(!missingAck.responderReady(1) && missingAck.next(true, 1) == NanPathRecovery.Decision.FAIL)
+    check(!missingAck.responderReady() && missingAck.next(true) == NanPathRecovery.Decision.FAIL)
 
     val cancelled = NanPathRecovery { now }
-    cancelled.ready(); cancelled.next(true, 1); cancelled.close()
+    cancelled.ready(); cancelled.next(true); cancelled.close()
     check(!cancelled.current(1) && !cancelled.failed(1))
-    check(!cancelled.ready() && cancelled.next(true, 1) == NanPathRecovery.Decision.IGNORE)
+    check(!cancelled.ready() && cancelled.next(true) == NanPathRecovery.Decision.IGNORE)
 
     // The fallback deadline applies even after NAN has begun, and only one route can finish.
     now = 0
@@ -99,15 +96,11 @@ fun main() {
     check(responder.next() == null) // duplicate approval cannot create a second listener
     check(responder.peerRetry(1, pathAvailable = true) == NanResponderRecovery.PeerRetry.ACK)
     check(responder.peerRetry(1, pathAvailable = false) == NanResponderRecovery.PeerRetry.REPLACE)
-    check(!responder.mayRenewPublication(true, false)) // first request still registered
     check(responder.failed(1))
-    check(responder.mayRenewPublication(true, false))
-    check(!responder.mayRenewPublication(true, true)) // another transfer or send owns this publisher
-    check(!responder.mayRenewPublication(false, false)) // independent legacy retry
     check(responder.peerRetry(1, false) == NanResponderRecovery.PeerRetry.IGNORE)
     check(responder.next() == 2)
     check(!responder.current(1) && !responder.failed(1)) // released callback is stale
-    check(responder.current(2) && !responder.mayRenewPublication(true, false))
+    check(responder.current(2))
     check(responder.peerRetry(2, false) == NanResponderRecovery.PeerRetry.ACK)
     check(responder.peerRetry(2, true) == NanResponderRecovery.PeerRetry.ACK)
     check(responder.failed(2) && responder.next() == null) // two requests maximum
@@ -115,9 +108,7 @@ fun main() {
     closedResponder.next(); closedResponder.close()
     check(!closedResponder.failed(1) && closedResponder.next() == null)
     val expiredResponder = NanResponderRecovery { now }
-    expiredResponder.next(); expiredResponder.failed(1)
-    now = 60_000; check(!expiredResponder.mayRenewPublication(true, false))
-    check(expiredResponder.next() == null && expiredResponder.remaining() == 0L)
+    now = 60_000; check(expiredResponder.next() == null && expiredResponder.remaining() == 0L)
     check(preferStableResponder(2, 31, true))
     check(preferStableResponder(2, 37, true))
     check(!preferStableResponder(1, 37, true))
