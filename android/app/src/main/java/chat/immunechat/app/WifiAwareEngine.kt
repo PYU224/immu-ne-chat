@@ -51,6 +51,7 @@ private const val SERVICE_NAME = "immunechat"
 class WifiAwareEngine(val context: Context) {
     // Called only by LocalRuntime through its authenticated, BLE-only control channel.
     var sendHandshakeControl: ((String, String, String) -> Boolean)? = null
+    var receiveReadyFollowup: ((String, String) -> Unit)? = null
     var handshakeBleAvailable: (() -> Boolean)? = null
     var handshakePowerState: (() -> String)? = null
     private val handshakeAssist = FileHandshakeAssist { SystemClock.elapsedRealtime() }
@@ -150,7 +151,7 @@ class WifiAwareEngine(val context: Context) {
         "interactive=${(context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive}"
 
     fun hasPeer(peer: String) = findEntryForRole(peer, true) != null || findEntryForRole(peer, false) != null
-    fun isBusy() = preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() || outgoingFiles.isNotEmpty()
+    fun isBusy() = pathRequests.isNotEmpty() || preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() || outgoingFiles.isNotEmpty()
 
     private val attachmentTerminals = AttachmentTerminals { SystemClock.elapsedRealtime() }
     @Synchronized fun fileTransferPeer(gid: String): String? = preparedFiles[gid]?.peerId ?: outgoingFiles[gid]?.peerId ?: incomingFiles[gid]?.peerId
@@ -708,6 +709,7 @@ class WifiAwareEngine(val context: Context) {
         var discoveryTask: Runnable? = null,
         var discoveryRequested: Boolean = false,
     )
+    private val pathRequests = NanPathRequests<ConnectivityManager.NetworkCallback>()
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingFile>()
     private val preparedFiles = ConcurrentHashMap<String, PreparedFile>()
     private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
@@ -750,6 +752,7 @@ class WifiAwareEngine(val context: Context) {
      *  実機ログではout=1/in=1の最中に47チャンクのACK再送まで重なり、
      *  file_acceptが送達できず双方がタイムアウトしていた。 */
     internal fun hasFileTransferForPeer(peerId: String): Boolean =
+        pathRequests.hasPeer(peerId) ||
         outgoingFiles.values.any { it.peerId == peerId } ||
             preparedFiles.values.any { it.peerId == peerId } ||
             incomingFiles.values.any { it.peerId == peerId }
@@ -2139,7 +2142,7 @@ class WifiAwareEngine(val context: Context) {
                 if (!current() || inc.connecting || !inc.pathRecovery.failed(attempt, inc.peerSupportsRearm)) return
                 fileDiagnostic(gid, peerId, "handshake_datapath_unavailable", "incoming", "attempt=$attempt reason=$reason ${powerDetail()}")
                 inc.netCb = null
-                try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                releasePathRequest(this, gid, peerId, "incoming", reason)
                 discoveryFreshness.forget(initEntry.session)
                 inc.discoveryRequested = false
                 advanceIncomingPath(inc)
@@ -2150,7 +2153,9 @@ class WifiAwareEngine(val context: Context) {
 
         inc.netCb = cb
         try {
+            pathRequests.reserve(cb, peerId)
             cm.requestNetwork(request, cb, mainHandler, NanPathRecovery.REQUEST_MS)
+            fileDiagnostic(gid, peerId, "path_request_registered", "incoming", "attempt=$attempt callback=${System.identityHashCode(cb)}")
             notifyListeners("fileProgress", JSObject()
                 .put("gid", gid).put("peerId", peerId).put("stage", "initiator_requested")
                 .put("detail", "expected=${expectedSize}B"))
@@ -2332,7 +2337,7 @@ class WifiAwareEngine(val context: Context) {
                 fun recover(reason: String) {
                     if (!current() || out.clientSocket != null || !recovery.failed(attempt)) return
                     out.netCb = null
-                    try { cm.unregisterNetworkCallback(this) } catch (_: Exception) {}
+                    releasePathRequest(this, gid, out.peerId, "outgoing", reason)
                     fileDiagnostic(gid, out.peerId, "responder_request_released", "outgoing", "attempt=$attempt reason=$reason")
                     if (out.protocolVersion != 2) { failOutgoing(out, reason); return }
                     // Keep consent, payload and TCP listener. A late old callback cannot close the replacement.
@@ -2352,7 +2357,11 @@ class WifiAwareEngine(val context: Context) {
                 override fun onUnavailable() { recover("responder network unavailable") }
             }
             out.netCb = cb
-            try { cm.requestNetwork(request, cb, mainHandler, 30_000) }
+            try {
+                pathRequests.reserve(cb, out.peerId)
+                cm.requestNetwork(request, cb, mainHandler, 30_000)
+                fileDiagnostic(gid, out.peerId, "path_request_registered", "outgoing", "attempt=$attempt callback=${System.identityHashCode(cb)}")
+            }
             catch (e: Exception) { failOutgoing(out, "requestNetwork failed: ${e.message}"); return }
             out.rearmResponder = {
                 if (outgoingFiles[gid] === out && out.netCb === cb && out.clientSocket == null) {
@@ -2890,6 +2899,13 @@ class WifiAwareEngine(val context: Context) {
         }
     }
 
+    private fun releasePathRequest(cb: ConnectivityManager.NetworkCallback, gid: String, peer: String, direction: String, reason: String) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val result = pathRequests.release(cb) { cm.unregisterNetworkCallback(cb) }
+        fileDiagnostic(gid, peer, "path_request_release", direction,
+            "callback=${System.identityHashCode(cb)} reason=$reason unregister=$result")
+    }
+
     private fun cleanupOutgoing(o: OutgoingFile) {
         o.rearmResponder = null
         o.responderRecovery?.close()
@@ -2899,11 +2915,9 @@ class WifiAwareEngine(val context: Context) {
         o.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         try { o.clientSocket?.close() } catch (_: Exception) {}
         try { o.serverSocket?.close() } catch (_: Exception) {}
-        o.netCb?.let {
-            try {
-                (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                    .unregisterNetworkCallback(it)
-            } catch (_: Exception) {}
+        o.netCb?.let { cb ->
+            o.netCb = null
+            releasePathRequest(cb, o.gid, o.peerId, "outgoing", "cleanup")
         }
     }
 
@@ -2914,11 +2928,9 @@ class WifiAwareEngine(val context: Context) {
         mainHandler.post { runDeferredRediscovery() }
         i.timeoutTask?.let { mainHandler.removeCallbacks(it) }
         try { i.clientSocket?.close() } catch (_: Exception) {}
-        i.netCb?.let {
-            try {
-                (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                    .unregisterNetworkCallback(it)
-            } catch (_: Exception) {}
+        i.netCb?.let { cb ->
+            i.netCb = null
+            releasePathRequest(cb, i.gid, i.peerId, "incoming", "cleanup")
         }
     }
 
@@ -2941,6 +2953,11 @@ class WifiAwareEngine(val context: Context) {
     // (3) ファイル転送ハンドシェイク(file_meta/file_accept)を処理。
     private fun handleIncomingMessage(peerHandle: PeerHandle, raw: ByteArray, fromSession: DiscoverySession?) {
         try {
+            if (LocalReadyFrame.matches(raw)) {
+                val (sender, sealed) = LocalReadyFrame.decode(raw)
+                receiveReadyFollowup?.invoke(sender, sealed)
+                return
+            }
             val json = JSONObject(String(raw, Charsets.UTF_8))
             val type = json.optString("_type", "")
 
@@ -3263,6 +3280,15 @@ class WifiAwareEngine(val context: Context) {
         val mac = javax.crypto.Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key, "HmacSHA256"))
         return mac.doFinal("immunechat-path-retry-v1:$kind:2:$gid:$sender".toByteArray(Charsets.UTF_8))
+    }
+
+    internal fun sendReadyFollowup(peer: String, sender: String, sealed: String): Boolean {
+        val entry = findEntryForRole(peer, wantPublish = false) ?: findEntryForRole(peer, wantPublish = true) ?: return false
+        return try {
+            val bytes = LocalReadyFrame.encode(sender, sealed)
+            entry.session.sendMessage(entry.handle, msgTokenCounter.getAndIncrement(), bytes)
+            true
+        } catch (_: Exception) { false }
     }
 
     private fun sendRearm(peer: String, gid: String, kind: String, key: ByteArray) {

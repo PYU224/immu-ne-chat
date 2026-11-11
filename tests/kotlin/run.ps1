@@ -76,6 +76,14 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & java -cp "$testOut;$stdlib" chat.immunechat.blemesh.BleScanOwnershipTestKt
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'android/app/src/main/java/chat/immunechat/app/LocalReadyFrame.kt') `
+    (Join-Path $root 'android/app/src/main/java/chat/immunechat/app/LocalCipher.kt') `
+    (Join-Path $here 'LocalReadyFrameTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp $classpath 'chat.immunechat.app.LocalReadyFrameTestKt'
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 foreach ($name in @('LocalCipher', 'LocalOfferPolicy')) {
     & $kotlinc -nowarn -d $testOut `
         (Join-Path $root "android/app/src/main/java/chat/immunechat/app/$name.kt") `

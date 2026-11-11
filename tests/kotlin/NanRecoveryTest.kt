@@ -1,6 +1,22 @@
 package chat.immunechat.app
 
 fun main() {
+    val paths = NanPathRequests<Any>()
+    val first = Any()
+    val second = Any()
+    paths.reserve(first, "peer")
+    paths.reserve(second, "other")
+    check(paths.release(first) {
+        check(paths.hasPeer("peer")) // File IO finished, Android unregister still running.
+    } == "returned")
+    check(!paths.hasPeer("peer") && paths.hasPeer("other"))
+    paths.reserve(first, "peer")
+    check(paths.release(second) { throw IllegalArgumentException("expired request") } == "IllegalArgumentException")
+    check(!paths.hasPeer("other") && paths.hasPeer("peer"))
+    check(paths.release(second) { error("stale callback unregistered twice") } == "already_released")
+    paths.release(first) {}
+    check(!paths.isNotEmpty())
+
     var now = 0L
     val freshness = NanDiscoveryFreshness { now }
     val oldSession = Any(); val newSession = Any()

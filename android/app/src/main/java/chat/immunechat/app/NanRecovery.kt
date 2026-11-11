@@ -1,5 +1,29 @@
 package chat.immunechat.app
 
+import java.util.concurrent.ConcurrentHashMap
+
+/** A transfer may leave the file registry on the IO thread before the main thread
+ * unregisters its network callback. Keep the peer busy through that interval. */
+internal class NanPathRequests<C : Any> {
+    private val owners = ConcurrentHashMap<C, String>()
+    fun reserve(callback: C, peer: String) { owners[callback] = peer }
+    fun hasPeer(peer: String) = owners.containsValue(peer)
+    fun isNotEmpty() = owners.isNotEmpty()
+
+    // The engine registers and unregisters callbacks on its owner thread.
+    fun release(callback: C, unregister: () -> Unit): String {
+        if (!owners.containsKey(callback)) return "already_released"
+        return try {
+            unregister()
+            "returned"
+        } catch (e: Exception) {
+            e.javaClass.simpleName
+        } finally {
+            owners.remove(callback)
+        }
+    }
+}
+
 /** Follow-up traffic is not evidence that the driver's discovery cache still exists. */
 internal class NanDiscoveryFreshness(private val now: () -> Long) {
     private data class Key(val session: Any, val handle: Any)

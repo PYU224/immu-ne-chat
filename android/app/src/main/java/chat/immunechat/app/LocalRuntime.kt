@@ -127,6 +127,12 @@ class LocalRuntime private constructor(private val context: Context) {
     private fun aware():WifiAwareEngine = engine ?: WifiAwareEngine(context).also { e -> engine=e;e.load()
         e.handshakePowerState={ "foreground=$foreground transferWakeLock=${wakeLock.isHeld}" }
         e.discoveryObserver = { event, peer -> traceDiscovery(e, event, peer) }
+        e.receiveReadyFollowup = { peer, sealed ->
+            if (engine === e && allowed("aware")) {
+                try { receive(peer, sealed, "aware_ready") }
+                catch (_: Exception) { diag("file_ready_followup_rejected") }
+            }
+        }
         e.handshakeBleAvailable={ allowed("ble") }
         e.sendHandshakeControl={peer,gid,kind ->
             try {
@@ -244,6 +250,28 @@ class LocalRuntime private constructor(private val context: Context) {
         true
         } catch (_: Exception) { false }
     }
+    // Runs on the runtime thread, including after asynchronous BLE failure.
+    private fun controlOverAware(peer: String, body: JSONObject, sealed: String): Boolean {
+        val gid = body.optString("gid")
+        when (body.optString("t")) {
+            "ready" -> {
+                val offer = offers["$peer:$gid"] ?: return false
+                if (!offer.approved || SystemClock.elapsedRealtime() >= offer.expires) return false
+                if (offer.data.optBoolean("readyFollowup")) {
+                    if (!allowed("aware") || peerKey(peer) == null) return false
+                    val queued = engine?.sendReadyFollowup(peer, self, sealed) == true
+                    diag("file_ready_followup", gid, "queued=$queued")
+                    return queued
+                }
+            }
+            "file" -> {
+                val pending = sending[gid] ?: return false
+                if (pending.peer != peer || pending.ready || SystemClock.elapsedRealtime() >= pending.expires) return false
+            }
+        }
+        return sendAwareControl(peer, sealed)
+    }
+
     /** true means queued, never peer delivery. NAN fallback runs on main after radio IO. */
     private fun sendControl(peer:String,body:JSONObject,current:()->Boolean={true}):Boolean = try {
         val sealed=controlCipher(peer,body)
@@ -251,10 +279,10 @@ class LocalRuntime private constructor(private val context: Context) {
         val expires=SystemClock.elapsedRealtime()+15_000
         val id="${body.optString("t")}:${body.optString("gid",body.optString("mid"))}"
         if(!current())false
-        else if(!allowed("ble"))sendAwareControl(peer,sealed)
+        else if(!allowed("ble"))controlOverAware(peer,body,sealed)
         else queueBle(peer,sealed,id,current) { ok ->
             if(!ok && current() && self==account && radioGeneration==generation && peerKey(peer)!=null && SystemClock.elapsedRealtime()<expires) {
-                val scheduled=try { sendAwareControl(peer,sealed) }catch(_:Exception){false}
+                val scheduled=try { controlOverAware(peer,body,sealed) }catch(_:Exception){false}
                 diag("control_fallback",id,"awareQueued=$scheduled")
             }
         }
@@ -319,6 +347,7 @@ class LocalRuntime private constructor(private val context: Context) {
         val key=peerKey(peer)?:return
         val body=JSONObject(LocalCipher.open(key,peer,self,sealed))
         val t=body.getString("t")
+        if (route == "aware_ready") require(t == "ready")
         val mid=body.optString("mid")
         if(t=="text") {
             require(mid.matches(Regex("[A-Za-z0-9_.:-]{1,96}")))
@@ -394,7 +423,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 sending[failedGid]?.takeIf { it.peer==peer&&!it.ready }?.let {
                     it.ready=true
                     val gid=body.optString("gid")
-                    traceDiscovery(engine,"recipient_ready");diag("file_recipient_ready",gid)
+                    traceDiscovery(engine,"recipient_ready");diag("file_recipient_ready",gid,"route=$route")
                     sink?.invoke("fileProgress",JSObject().put("gid",gid).put("peerId",peer).put("stage","recipient_accept_confirmed"))
                     startAware()
                 }
@@ -577,7 +606,7 @@ class LocalRuntime private constructor(private val context: Context) {
             attempt()
         }catch(e:Exception){abort?.invoke();reject(e.message?:"local send failed")}
     } }
-    private fun fileRequest(args:JSONObject)=JSONObject().put("t","file").put("gid",args.getString("gid"))
+    private fun fileRequest(args:JSONObject)=JSONObject().put("t","file").put("readyFollowup",true).put("gid",args.getString("gid"))
         .put("size",args.getInt("size")).put("fileName",args.getString("fileName").take(120))
         .put("mimeType",args.getString("mimeType").take(128)).put("sha256",args.getString("sha256"))
     fun invoke(method:String,call:NativeCall) { handler.post {
