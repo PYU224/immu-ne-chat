@@ -1,3 +1,7 @@
+## 0.1.0-alpha.33 (2026-11-14)
+
+- After attachment consent, require a fresh peer discovery on the current sender subscription before sending metadata. Retry discovery with a bounded per-transfer budget shared with metadata recovery, preserving active transfers and pending follow-ups.
+
 ## 0.1.0-alpha.32 (2026-11-11)
 
 - When both devices support it, return an approved attachment's encrypted ready notice in a single Wi-Fi Aware discovery message if BLE is unavailable. This avoids opening a second file transfer for the notice. Ignore late Aware fallbacks for expired offers or completed negotiation.
