@@ -34,7 +34,7 @@ class LocalRuntime private constructor(private val context: Context) {
     private var lastUse=0L
     private val wakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:local-transfer").apply { setReferenceCounted(false) }
     private data class Offer(val peer:String,val data:JSONObject,val expires:Long,var approved:Boolean=false,var nextReady:Long=0,var lastDiscovery:String="")
-    private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false,var offered:Boolean=false,var nextOffer:Long=0,var waitingForSlot:Boolean=false,var lastDiscovery:String="")
+    private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false,var offered:Boolean=false,var nextOffer:Long=0,var waitingForSlot:Boolean=false,var lastDiscovery:String="",val discovery:AttachmentDiscovery=AttachmentDiscovery())
     private val offers=mutableMapOf<String,Offer>()
     init {
         try { store.loadOffers().forEach { data ->
@@ -184,7 +184,7 @@ class LocalRuntime private constructor(private val context: Context) {
             recentControl.entries.removeAll { now-it.value>120_000 }
             sending.toMap().forEach { (gid,s)->
                 if(!s.started) when(attachmentStart(now,s.expires,s.ready,
-                    engine?.hasPeer(s.peer)==true,engine?.hasFileTransferForPeer(s.peer)==true)) {
+                    engine?.hasFreshAttachmentPeer(s.peer)==true,engine?.hasFileTransferForPeer(s.peer)==true)) {
                     AttachmentStart.EXPIRED -> {
                         val reason=if(s.waitingForSlot) "NAN transfer slot timed out" else if(s.ready) "NAN peer discovery timed out" else "file negotiation timed out"
                         traceDiscovery(engine,"deadline");diag("file_negotiation_failed",gid,reason);s.call.reject(reason)
@@ -193,14 +193,16 @@ class LocalRuntime private constructor(private val context: Context) {
                         s.nextOffer=now+5_000;s.offered=sendControl(s.peer,fileRequest(s.data))
                         diag("file_offer_retry",gid,"queued=${s.offered}")
                     }
-                    AttachmentStart.WAIT_PEER -> Unit
+                    AttachmentStart.WAIT_PEER -> s.discovery.refreshIfDue(now) {
+                        engine?.refreshApprovedDiscovery(gid, s.peer) == true
+                    }
                     AttachmentStart.WAIT_SLOT -> if(!s.waitingForSlot){
                         s.waitingForSlot=true;diag("file_waiting_transfer_slot",gid,"peer=${s.peer.take(16)}")
                     }
                     AttachmentStart.START -> {
                         s.started=true
-                        diag("file_transfer_start",gid,"peer=${s.peer.take(16)} waitedForSlot=${s.waitingForSlot}")
-                        engine!!.sendAttachment(s.call)
+                        diag("file_transfer_start",gid,"peer=${s.peer.take(16)} waitedForSlot=${s.waitingForSlot} discoveryRefreshes=${s.discovery.refreshes}")
+                        engine!!.sendAttachment(s.call, s.discovery)
                     }
                 }
             }

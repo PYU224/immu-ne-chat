@@ -148,8 +148,9 @@ class WifiAwareEngine(val context: Context) {
         "engine=${System.identityHashCode(this)} generation=${sessionOwner.generation} " +
         "publish=${System.identityHashCode(publishSession)} subscribe=${System.identityHashCode(subscribeSession)} " +
         "hasPublishHandle=${findEntryForRole(peer, true) != null} hasSubscribeHandle=${findEntryForRole(peer, false) != null} " +
-        "interactive=${(context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive}"
+        "freshSubscribePeer=${hasFreshAttachmentPeer(peer)} interactive=${(context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive}"
 
+    internal fun hasFreshAttachmentPeer(peer: String) = freshDataPathEntry(peer) != null
     fun hasPeer(peer: String) = findEntryForRole(peer, true) != null || findEntryForRole(peer, false) != null
     fun isBusy() = pathRequests.isNotEmpty() || preparedFiles.isNotEmpty() || incomingFiles.isNotEmpty() || outgoingFiles.isNotEmpty()
 
@@ -399,7 +400,6 @@ class WifiAwareEngine(val context: Context) {
         }?.let { p ->
             if (p.metadataRecovery!!.failed(ps.attempt)) {
                 discoveryFreshness.lost(ps.entry.session, ps.entry.handle)
-                p.metadataDiscoveryRequested = false
                 fileDiagnostic(p.gid, p.peerId, "nan_metadata_retry_wait", "outgoing", "attempt=${ps.attempt} reason=$tag")
                 driveMetadata(p)
             }
@@ -689,7 +689,7 @@ class WifiAwareEngine(val context: Context) {
         val metadataRecovery: NanMetadataRecovery? = null,
         val metadata: ByteArray? = null,
         var metadataTask: Runnable? = null,
-        var metadataDiscoveryRequested: Boolean = false,
+        val discovery: AttachmentDiscovery = AttachmentDiscovery(),
     )
     private data class IncomingFile(
         val gid: String, val messageId: String, val peerId: String,
@@ -764,10 +764,15 @@ class WifiAwareEngine(val context: Context) {
             .forEach { takePendingSend(it.key) }
     }
 
-    private fun refreshMetadataDiscovery(p: PreparedFile): Boolean {
-        if (preparedFiles[p.gid] !== p || p.accepted || subscribeStarting.get()) return false
+    internal fun refreshApprovedDiscovery(gid: String, peer: String): Boolean =
+        refreshSenderSubscription(gid, peer, null)
+
+    private fun refreshSenderSubscription(gid: String, peer: String, prepared: PreparedFile?): Boolean {
+        if (closed || subscribeStarting.get() || pathRequests.isNotEmpty()) return false
+        if (prepared != null && (preparedFiles[gid] !== prepared || prepared.accepted)) return false
         if (outgoingFiles.isNotEmpty() || incomingFiles.isNotEmpty() ||
-            preparedFiles.values.any { it !== p }) return false
+            preparedFiles.values.any { it !== prepared } ||
+            pendingMsgTokens.values.any { it.entry.session === subscribeSession }) return false
         val now = SystemClock.elapsedRealtime()
         if (now - lastPathRediscovery < REDISCOVERY_MIN_INTERVAL_MS) return false
         val self = selfPubkey ?: return false
@@ -776,9 +781,10 @@ class WifiAwareEngine(val context: Context) {
         subscribeSession = null
         old?.let { forgetDiscoverySession(it); try { it.close() } catch (_: Exception) {} }
         peerDiscoveredDebounce.clear()
-        fileDiagnostic(p.gid, p.peerId, "nan_metadata_rediscovery", "outgoing", "attempt=${p.metadataRecovery?.attempt}")
+        fileDiagnostic(gid, peer, "nan_metadata_rediscovery", "outgoing",
+            "phase=${if (prepared == null) "approved" else "metadata"} subscribeEpoch=$subscribeEpoch attempt=${prepared?.metadataRecovery?.attempt ?: 0}")
         startSubscribe(NativeCall(JSONObject().put("peerId", self), {}, { error ->
-            fileDiagnostic(p.gid, p.peerId, "nan_metadata_rediscovery_failed", "outgoing", error)
+            fileDiagnostic(gid, peer, "nan_metadata_rediscovery_failed", "outgoing", error)
         }))
         return true
     }
@@ -795,7 +801,9 @@ class WifiAwareEngine(val context: Context) {
                 failPrepared(p, "file metadata recovery exhausted (NAN)")
             }
             NanMetadataRecovery.Decision.WAIT -> {
-                if (!p.metadataDiscoveryRequested) p.metadataDiscoveryRequested = refreshMetadataDiscovery(p)
+                p.discovery.refreshIfDue(SystemClock.elapsedRealtime()) {
+                    refreshSenderSubscription(p.gid, p.peerId, p)
+                }
                 val task = Runnable { driveMetadata(p) }
                 p.metadataTask = task
                 mainHandler.postDelayed(task, 500)
@@ -1718,7 +1726,7 @@ class WifiAwareEngine(val context: Context) {
      * Android側で暗号化ストリーミングする。
      */
     @Synchronized
-    fun sendAttachment(call: NativeCall) {
+    internal fun sendAttachment(call: NativeCall, discovery: AttachmentDiscovery) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             call.reject("attachment transfer requires API 29+"); return
         }
@@ -1794,6 +1802,7 @@ class WifiAwareEngine(val context: Context) {
             protocolVersion = 2,
             metadataRecovery = NanMetadataRecovery { SystemClock.elapsedRealtime() },
             metadata = metaBytes,
+            discovery = discovery,
         )
         if (preparedFiles.putIfAbsent(gid, prepared) != null) {
             call.reject("duplicate attachment gid"); return
