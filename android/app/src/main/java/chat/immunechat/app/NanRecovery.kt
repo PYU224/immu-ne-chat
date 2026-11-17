@@ -59,8 +59,10 @@ internal class NanPathRecovery(private val now: () -> Long) {
         began = true; expires = now() + TOTAL_MS; discoveryUntil = now() + DISCOVERY_MS
         return true
     }
-    @Synchronized fun next(fresh: Boolean, subscribeEpoch: Int): Decision {
+    @Synchronized fun next(fresh: Boolean, subscribeEpoch: Int, fromDiscovery: Boolean = false): Decision {
         if (!began || closed || active) return Decision.IGNORE
+        // A discovery can start a request, but cannot drive rearm or renew an old subscription.
+        if (fromDiscovery && (!fresh || awaitingResponder || requiresNewSubscription(subscribeEpoch))) return Decision.IGNORE
         if (now() >= expires || now() >= discoveryUntil || attempt >= 2) return Decision.FAIL
         if (awaitingResponder) return Decision.AWAIT_RESPONDER
         if (!fresh || requiresNewSubscription(subscribeEpoch)) return Decision.WAIT

@@ -74,17 +74,22 @@ fun main() {
 
     now = 0
     val coordinated = NanPathRecovery { now }
+    check(coordinated.next(true, 1, fromDiscovery = true) == NanPathRecovery.Decision.IGNORE)
     check(coordinated.ready() && !coordinated.responderReady(1))
     check(coordinated.next(true, 1) == NanPathRecovery.Decision.START)
     check(coordinated.failed(1, coordinateRetry = true))
     check(!coordinated.ready()) // Delayed attempt-one ready cannot release the gate.
     check(coordinated.next(true, 1) == NanPathRecovery.Decision.AWAIT_RESPONDER)
+    check(coordinated.next(true, 1, fromDiscovery = true) == NanPathRecovery.Decision.IGNORE)
     check(coordinated.responderReady(1) && !coordinated.responderReady(1))
     // Even a fresh discovery delivered on the pre-ack subscription cannot start attempt two.
     check(coordinated.requiresNewSubscription(1) && !coordinated.requiresNewSubscription(2))
     check(coordinated.next(true, 1) == NanPathRecovery.Decision.WAIT)
+    check(coordinated.next(true, 1, fromDiscovery = true) == NanPathRecovery.Decision.IGNORE)
     check(coordinated.next(false, 2) == NanPathRecovery.Decision.WAIT)
-    check(coordinated.next(true, 2) == NanPathRecovery.Decision.START)
+    check(coordinated.next(true, 2, fromDiscovery = true) == NanPathRecovery.Decision.START)
+    check(coordinated.next(true, 2, fromDiscovery = true) == NanPathRecovery.Decision.IGNORE)
+    check(coordinated.next(true, 2) == NanPathRecovery.Decision.IGNORE) // scheduled poll after discovery
     check(coordinated.failed(2, coordinateRetry = true))
     check(coordinated.next(true, 1) == NanPathRecovery.Decision.FAIL)
     val missingAck = NanPathRecovery { now }
