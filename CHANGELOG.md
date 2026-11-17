@@ -1,3 +1,7 @@
+## 0.1.0-alpha.34 (2026-11-17)
+
+- Start a waiting incoming attachment's data path when its peer is rediscovered on the current Wi-Fi Aware subscription. The existing poll remains a fallback. The path-start diagnostic records whether discovery triggered the request.
+
 ## 0.1.0-alpha.33 (2026-11-14)
 
 - After attachment consent, require a fresh peer discovery on the current sender subscription before sending metadata. Retry discovery with a bounded per-transfer budget shared with metadata recovery, preserving active transfers and pending follow-ups.

@@ -1355,6 +1355,12 @@ class WifiAwareEngine(val context: Context) {
                         // 再発見されたハンドル=最新 → 先頭に登録(staleハンドル優先問題の修正)
                         discoveryFreshness.found(current, peerHandle)
                         registerHandleFront(peerId, peerHandle, current)
+                        // Wake the approved transfer before UI discovery notifications are debounced.
+                        for (inc in incomingFiles.values) {
+                            if (inc.peerId == peerId && inc.discoveryTask != null) {
+                                advanceIncomingPath(inc, fromDiscovery = true)
+                            }
+                        }
                         discoveryObserver?.invoke("discovered", peerId)
                         // 5秒以内の同一ピアへの重複通知を抑制
                         val now = System.currentTimeMillis()
@@ -2062,14 +2068,14 @@ class WifiAwareEngine(val context: Context) {
         advanceIncomingPath(inc)
     }
 
-    private fun advanceIncomingPath(inc: IncomingFile) {
+    private fun advanceIncomingPath(inc: IncomingFile, fromDiscovery: Boolean = false) {
         if (incomingFiles[inc.gid] !== inc || inc.netCb != null || inc.connecting) return
         val gid = inc.gid
         val peerId = inc.peerId
         val psk = inc.psk
         val expectedSize = inc.expectedSize
         val entry = freshDataPathEntry(peerId)
-        when (inc.pathRecovery.next(entry != null, subscribeEpoch)) {
+        when (inc.pathRecovery.next(entry != null, subscribeEpoch, fromDiscovery)) {
             NanPathRecovery.Decision.IGNORE -> return
             NanPathRecovery.Decision.FAIL -> { failIncomingPath(inc, "datapath_recovery_exhausted"); return }
             NanPathRecovery.Decision.AWAIT_RESPONDER -> {
@@ -2093,7 +2099,7 @@ class WifiAwareEngine(val context: Context) {
         val initEntry = entry ?: return
         val attempt = inc.pathRecovery.attempt
         inc.discoveryTask?.let { mainHandler.removeCallbacks(it) }; inc.discoveryTask = null
-        fileDiagnostic(gid, peerId, "handshake_datapath_start", "incoming", "attempt=$attempt subscribeEpoch=$subscribeEpoch freshDiscovery=true ${powerDetail()}")
+        fileDiagnostic(gid, peerId, "handshake_datapath_start", "incoming", "attempt=$attempt subscribeEpoch=$subscribeEpoch freshDiscovery=true fromDiscovery=$fromDiscovery ${powerDetail()}")
         notifyListeners("fileProgress", JSObject().put("gid", gid).put("peerId", peerId).put("stage", "file_ready_received"))
         val specifier = try {
             WifiAwareNetworkSpecifier.Builder(initEntry.session, initEntry.handle).setPskPassphrase(psk).build()
