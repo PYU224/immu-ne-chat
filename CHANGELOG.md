@@ -1,3 +1,8 @@
+## 0.1.0-alpha.35 (2026-11-19)
+
+- After verified attachment receipt, let the sender release its Wi-Fi Aware path first, with a bounded receiver fallback. Keep independent transfers alive when discovery terminates.
+- Record received attachments before marking delivery complete, roll back a failed inbox registration, and reclaim abandoned partial files at runtime startup.
+
 ## 0.1.0-alpha.34 (2026-11-17)
 
 - Start a waiting incoming attachment's data path when its peer is rediscovered on the current Wi-Fi Aware subscription. The existing poll remains a fallback. The path-start diagnostic records whether discovery triggered the request.
