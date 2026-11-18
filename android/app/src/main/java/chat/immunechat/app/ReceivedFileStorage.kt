@@ -40,6 +40,22 @@ internal class ReceivedFileStorage(private val directory: File, private val remo
         }
         return Snapshot(files.size, bytes, digest.digest().joinToString("") { "%02x".format(it) })
     }
+    /** Called at runtime startup. Live receives hold the read lock until their file is committed. */
+    fun discardAbandonedParts() {
+        val lock = access.writeLock()
+        if (!lock.tryLock()) return
+        try {
+            val dir = root()
+            if (!dir.exists()) return
+            val partName = Regex("""\.[A-Za-z0-9_.:-]{1,48}\.part""")
+            for (file in dir.listFiles() ?: throw IOException("cannot list received files")) {
+                if (partName.matches(file.name) && file.isFile && file.canonicalFile == file.absoluteFile) {
+                    if (!file.delete()) throw IOException("cannot remove abandoned partial file")
+                }
+            }
+        } finally { lock.unlock() }
+    }
+
     fun snapshot(): Snapshot {
         val lock = access.readLock(); lock.lock()
         try { return snapshot(files()) } finally { lock.unlock() }
@@ -69,5 +85,16 @@ internal class ReceivedFileStorage(private val directory: File, private val remo
                     file.canonicalFile == File(dir, file.name) && !file.exists()
             }
         } finally { lock.unlock() }
+    }
+}
+
+/** Successful return means both the file and its inbox entry exist. */
+internal fun commitReceivedFile(part: File, target: File, persist: () -> Unit) {
+    if (target.exists() || !part.renameTo(target)) throw IOException("cannot finalize received file")
+    try {
+        persist()
+    } catch (e: Exception) {
+        if (!target.delete()) e.addSuppressed(IOException("cannot roll back received file"))
+        throw e
     }
 }

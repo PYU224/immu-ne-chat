@@ -37,6 +37,11 @@ class LocalRuntime private constructor(private val context: Context) {
     private data class Sending(val peer:String,val data:JSONObject,val call:NativeCall,val expires:Long,var ready:Boolean=false,var started:Boolean=false,var offered:Boolean=false,var nextOffer:Long=0,var waitingForSlot:Boolean=false,var lastDiscovery:String="",val discovery:AttachmentDiscovery=AttachmentDiscovery())
     private val offers=mutableMapOf<String,Offer>()
     init {
+        try {
+            ReceivedFileStorage(java.io.File(context.filesDir, "received")).discardAbandonedParts()
+        } catch (e: Exception) {
+            diag("partial_cleanup_failed", detail=e.javaClass.simpleName)
+        }
         try { store.loadOffers().forEach { data ->
             val remaining=data.optLong("expiresAt")-System.currentTimeMillis()
             val peer=data.optString("peerId");val gid=data.optString("gid")
@@ -144,7 +149,12 @@ class LocalRuntime private constructor(private val context: Context) {
                     diag("handshake_ble_completed",gid,"kind=$kind sent=$ok")
                 } } catch(_:Exception){false}
         }
-        e.persistAttachment={ data -> store.put("file:${data.optString("peerId")}:${data.optString("gid")}",JSONObject().put("name","fileReceived").put("data",data));Unit }
+        e.persistAttachment = { data ->
+            val id = "file:${data.optString("peerId")}:${data.optString("gid")}"
+            check(store.put(id, JSONObject().put("name","fileReceived").put("data",data))) {
+                "attachment already registered"
+            }
+        }
         e.eventSink={name,data->handler.post { onAwareEvent(name,data) }} }
     private fun startAware() {
         if(!allowed("aware")||self.isBlank())return
@@ -732,7 +742,11 @@ class LocalRuntime private constructor(private val context: Context) {
                     persist(name,data,"$name:$peer:$gid")
                     return
                 }
-                "sessionTerminated" -> { if(foreground||negotiations.isNotEmpty()) handler.postDelayed({startAware()},2000) }
+                "sessionTerminated" -> { val owner = engine
+                    handler.postDelayed({
+                        if (owner != null && engine === owner &&
+                            (foreground || negotiations.isNotEmpty() || owner.isBusy())) startAware()
+                    }, 2000) }
             }
             sink?.invoke(name,data)
         }catch(e:Exception){diag("local_event_rejected",detail="$name:${e.javaClass.simpleName}")}

@@ -21,12 +21,25 @@ fun main() {
         val third = File(root, "new.jpg").also { it.writeText("new") }
         check(runCatching { storage.delete(initial.token) }.exceptionOrNull()?.message == "RECEIVED_FILES_CHANGED")
         check(first.exists() && third.exists())
+        val draft = File(root, ".test.part")
+        val target = File(root, "delivered.jpg")
+        draft.writeText("verified")
+        check(runCatching { commitReceivedFile(draft, target) { error("inbox full") } }.isFailure)
+        check(!target.exists())
+        draft.writeText("original")
+        commitReceivedFile(draft, target) { check(target.readText() == "original") }
+        draft.writeText("duplicate")
+        check(runCatching { commitReceivedFile(draft, target) {} }.isFailure)
+        check(target.readText() == "original")
+        check(target.delete())
         val entered = CountDownLatch(1); val finish = CountDownLatch(1)
         val receiver = thread {
             ReceivedFileStorage.beginReceive().use { entered.countDown(); finish.await() }
         }
         entered.await()
         try {
+            storage.discardAbandonedParts()
+            check(part.exists() && draft.exists())
             check(runCatching { storage.delete(storage.snapshot().token) }.exceptionOrNull()?.message == "RECEIVED_FILES_BUSY")
         } finally { finish.countDown(); receiver.join() }
         val withFailure = ReceivedFileStorage(root) { file -> if (file.name == "second.pdf") false else file.delete() }
@@ -39,6 +52,9 @@ fun main() {
         check(done.count == 1 && done.bytes == 17L && done.failed == 0)
         check(storage.snapshot().count == 0)
         check(storage.delete(storage.snapshot().token).count == 0)
+        val unrelated = File(root, ".keep").also { it.writeText("keep") }
+        storage.discardAbandonedParts()
+        check(!part.exists() && !draft.exists() && unrelated.exists() && source.exists())
         println("PASS received storage: exact snapshot, transfer exclusion, partial failure, symlink/source/partial safety, idempotence")
     } finally { temp.deleteRecursively() }
 }

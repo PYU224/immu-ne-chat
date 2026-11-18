@@ -704,6 +704,7 @@ class WifiAwareEngine(val context: Context) {
         var netCb: ConnectivityManager.NetworkCallback? = null,
         var timeoutTask: Runnable? = null,
         @Volatile var connecting: Boolean = false,
+        val pathEnded: java.util.concurrent.CountDownLatch = java.util.concurrent.CountDownLatch(1),
         var peerSupportsRearm: Boolean = false,
         val pathRecovery: NanPathRecovery = NanPathRecovery { SystemClock.elapsedRealtime() },
         var discoveryTask: Runnable? = null,
@@ -906,20 +907,6 @@ class WifiAwareEngine(val context: Context) {
         } catch (e: Exception) {
             takePendingSend(token)
             Log.w(TAG, "file_abort send threw gid=$gid: ${e.message}")
-        }
-    }
-
-    /** DiscoverySessionが終了した時点で、そのsession/PeerHandleに紐づく
-     * DataPath交渉は継続不能。タイムアウトまで残さず全転送を解放する。 */
-    private fun abortAllFileTransfers(reason: String) {
-        outgoingFiles.values.toList().forEach { failOutgoing(it, reason) }
-        preparedFiles.values.toList().forEach { failPrepared(it, reason) }
-        incomingFiles.values.toList().forEach { i ->
-            if (incomingFiles.remove(i.gid, i)) {
-                cleanupIncoming(i)
-                notifyListeners("fileError", JSObject()
-                    .put("peerId", i.peerId).put("gid", i.gid).put("error", reason))
-            }
         }
     }
 
@@ -1225,10 +1212,9 @@ class WifiAwareEngine(val context: Context) {
                         ownedSession = null
                         if (closed || epoch != publishEpoch || terminated == null || publishSession !== terminated) return
                         publishStarting.set(false)
-                        abortAllFileTransfers("publish session terminated")
                         publishSession = null
                         activePublishConfig = null
-                        peerHandles.clear()
+                        forgetDiscoverySession(terminated)
                         discoveryObserver?.invoke("publish_terminated", null)
                         peerDiscoveredDebounce.clear()
                         notifySessionRestartNeeded()
@@ -1404,9 +1390,8 @@ class WifiAwareEngine(val context: Context) {
                         ownedSession = null
                         if (epoch != subscribeEpoch || terminated == null || subscribeSession !== terminated) return
                         subscribeStarting.set(false)
-                        abortAllFileTransfers("subscribe session terminated")
                         subscribeSession = null
-                        peerHandles.clear()
+                        forgetDiscoverySession(terminated)
                         discoveryObserver?.invoke("subscribe_terminated", null)
                         peerDiscoveredDebounce.clear()
                         notifySessionRestartNeeded()
@@ -2162,7 +2147,11 @@ class WifiAwareEngine(val context: Context) {
                 inc.discoveryRequested = false
                 advanceIncomingPath(inc)
             }
-            override fun onLost(network: Network) { recover("network_lost_before_tcp") }
+            override fun onLost(network: Network) {
+                if (!current()) return
+                if (inc.connecting) inc.pathEnded.countDown()
+                else recover("network_lost_before_tcp")
+            }
             override fun onUnavailable() { recover("network_unavailable") }
         }
 
@@ -2684,14 +2673,6 @@ class WifiAwareEngine(val context: Context) {
                 DataInputStream(java.io.BufferedInputStream(sck.getInputStream())).use { dis ->
                     if (inc.protocolVersion == 2) {
                         val received = receiveAttachmentV2(dis, inc, ::stage)
-                        // Commit metadata before acknowledging the verified body. A process death
-                        // after the receipt must not leave an invisible file outside the UI inbox.
-                        persistAttachment?.invoke(JSObject().put("peerId",inc.peerId).put("gid",inc.gid)
-                            .put("messageId",inc.messageId).put("fileName",received.fileName)
-                            .put("mimeType",received.mimeType).put("size",received.size)
-                            .put("sha256",received.sha256).put("localPath",received.file.absolutePath)
-                            .put("contentUri",received.contentUri).put("protocolVersion",2))
-
                         // Transfer timeout no longer applies once storage has committed.
                         // Keep incomingFiles registered (and NAN busy) during the final wait.
                         inc.timeoutTask?.let { mainHandler.removeCallbacks(it) }
@@ -2707,7 +2688,18 @@ class WifiAwareEngine(val context: Context) {
                                 "seen=${confirmation == ReceiptConfirmation.CONFIRMED} result=${confirmation.name} saved=true")
                         }
                         try { sck.shutdownOutput() } catch (_: Exception) {}
-                        incomingFiles.remove(inc.gid)
+                        // Send EOF first so the sender can finish TCP and release its responder.
+                        // Only the IO worker waits. Lost may already have arrived before EOF.
+                        if (confirmation == ReceiptConfirmation.CONFIRMED) {
+                            val ended = try {
+                                inc.pathEnded.await(ATTACHMENT_CLOSE_TIMEOUT_MS.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                false
+                            }
+                            fileDiagnostic(inc.gid, inc.peerId, "receiver_path_close_wait", "incoming", "ended=$ended")
+                        }
+                        incomingFiles.remove(inc.gid, inc)
                         mainHandler.post {
                             cleanupIncoming(inc)
                             notifyListeners("fileReceived", JSObject()
@@ -2888,27 +2880,26 @@ class WifiAwareEngine(val context: Context) {
             if (!actualHash.equals(expectedHash, ignoreCase = true)) {
                 throw IOException("attachment SHA-256 verification failed")
             }
+            val shareUri = FileProvider.getUriForFile(
+                context, context.packageName + ".fileprovider", finalFile
+            ).toString()
             synchronized(this@WifiAwareEngine) {
                 if (incomingFiles[inc.gid] !== inc) throw IOException("cancelled transfer")
-                if (finalFile.exists() && !finalFile.delete()) {
-                    throw IOException("cannot replace existing received file")
+                commitReceivedFile(partFile, finalFile) {
+                    val persist = persistAttachment ?: throw IOException("native inbox unavailable")
+                    persist(JSObject().put("peerId", inc.peerId).put("gid", inc.gid)
+                        .put("messageId", inc.messageId).put("fileName", fileName)
+                        .put("mimeType", mimeType).put("size", plainSize)
+                        .put("sha256", actualHash).put("localPath", finalFile.absolutePath)
+                        .put("contentUri", shareUri).put("protocolVersion", 2))
                 }
-                if (!partFile.renameTo(finalFile)) throw IOException("cannot finalize received file")
                 finalized = true
                 attachmentTerminals.finish(inc.peerId, inc.gid, "complete")
             }
             inc.diagnosticPlainBytes = plainSize
-            fileDiagnostic(inc.gid, inc.peerId, "receive_verified_saved_native", "incoming",
-                "total=$plainSize")
-            val shareUri = FileProvider.getUriForFile(
-                context,
-                context.packageName + ".fileprovider",
-                finalFile,
-            ).toString()
+            fileDiagnostic(inc.gid, inc.peerId, "receive_verified_saved_native", "incoming", "total=$plainSize")
             stage("verified", "$plainSize bytes sha256=${actualHash.take(12)}")
-            return ReceivedAttachment(
-                finalFile, shareUri, fileName, mimeType, plainSize, actualHash,
-            )
+            return ReceivedAttachment(finalFile, shareUri, fileName, mimeType, plainSize, actualHash)
         } finally {
             if (!finalized) partFile.delete()
         }
@@ -2937,6 +2928,7 @@ class WifiAwareEngine(val context: Context) {
     }
 
     private fun cleanupIncoming(i: IncomingFile) {
+        i.pathEnded.countDown()
         i.pathRecovery.close()
         i.discoveryTask?.let { mainHandler.removeCallbacks(it) }; i.discoveryTask = null
         handshakeAssist.remove(i.gid)
