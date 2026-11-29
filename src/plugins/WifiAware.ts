@@ -214,6 +214,7 @@ export interface WifiAwarePlugin {
   }): Promise<{ uri: string }>
 
   /** Native側のセッション・キュー・転送状態をログへ添付する。 */
+  getInteractiveState(): Promise<{ interactive: boolean }>
   getDiagnostics(): Promise<Record<string, unknown>>
 
   /**

@@ -547,26 +547,34 @@ export const useConversationsStore = defineStore('conversations', () => {
    * @param ackedMsgId 元メッセージのID（MeshMessage.payload に入っている）
    */
   async function handleAck(ackedMsgId: string, authenticatedPeer?: string, selfPubkey?: string) {
+    const messageId = debugLogger.diagnosticId(ackedMsgId)
+    function rejected(reason: string) {
+      debugLogger.info('DIAG', 'delivery_ack_ignored', JSON.stringify({ messageId, reason }))
+      return false
+    }
     const entry = ackWaitingMap.value.get(ackedMsgId)
-    if (authenticatedPeer && entry && entry.peerPublicKey !== authenticatedPeer) return false
+    if (authenticatedPeer && entry && entry.peerPublicKey !== authenticatedPeer) return rejected('peer_mismatch')
     const peer = authenticatedPeer ?? entry?.peerPublicKey
-    if (!peer) return false
+    if (!peer) return rejected('unknown_peer')
     const conv = getConversationByPeer(peer)
-    if (!conv) return false
+    if (!conv) return rejected('conversation_missing')
     const msgs = messages.value.get(conv.id) ?? []
     const msg = msgs.find(m => m.id === ackedMsgId)
-    if (!msg) return false
+    if (!msg) return rejected('message_missing')
     // Locally created outgoing messages use an empty sender until account export.
     // Bind a native authenticated receipt to both the conversation and its recipient.
     if (authenticatedPeer) {
       const sender = msg.senderPublicKey ?? msg.senderPubkey
       const recipient = msg.recipientPublicKey ?? msg.recipientPubkey
-      if (recipient !== peer || (sender !== '' && sender !== selfPubkey)) return false
+      if (recipient !== peer || (sender !== '' && sender !== selfPubkey)) return rejected('sender_or_recipient_mismatch')
     }
-    if (msg.status === 'retracted') return false
+    if (msg.status === 'retracted') return rejected('retracted')
+    const previous = msg.status
     msg.status = 'delivered'
+    debugLogger.info('DIAG', 'delivery_ack_applied', JSON.stringify({ messageId, previous, status: msg.status }))
     // Persist delivery before removing retry state, including late receipts after expiry.
     await _saveMessages(conv.id, msgs)
+    debugLogger.info('DIAG', 'delivery_ack_saved', JSON.stringify({ messageId }))
     ackWaitingMap.value.delete(ackedMsgId)
     await _saveAckWaiting()
     debugLogger.success('APP', `ACK received: msg delivered to ${peer.slice(0,16)}`)
