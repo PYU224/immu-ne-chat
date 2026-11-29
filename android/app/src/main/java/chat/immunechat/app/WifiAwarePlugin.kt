@@ -244,6 +244,11 @@ class WifiAwarePlugin : Plugin() {
     @PluginMethod
     fun isAvailable(call: PluginCall) { runtime.invoke("isAvailable", wrap(call)) }
     @PluginMethod
+    fun getInteractiveState(call: PluginCall) {
+        val power = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        call.resolve(JSObject().put("interactive", power.isInteractive))
+    }
+    @PluginMethod
     fun getDiagnostics(call: PluginCall) { runtime.invoke("getDiagnostics", wrap(call)) }
     @PluginMethod
     fun startPublish(call: PluginCall) { runtime.invoke("startPublish", wrap(call)) }

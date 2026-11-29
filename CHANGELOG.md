@@ -1,3 +1,7 @@
+## 0.1.0-alpha.36 (2026-11-29)
+
+- Trace delivery receipt matching, persistence, outgoing bubble status and incoming text notification decisions by message ID. Capture app and screen state for notification diagnostics.
+
 ## 0.1.0-alpha.35 (2026-11-19)
 
 - After verified attachment receipt, let the sender release its Wi-Fi Aware path first, with a bounded receiver fallback. Keep independent transfers alive when discovery terminates.

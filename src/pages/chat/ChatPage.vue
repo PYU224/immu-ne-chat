@@ -125,7 +125,7 @@
               <!-- メッセージメタ（右下インライン） -->
               <div class="message-meta">
                 <span class="message-time">{{ formatTime(msg.createdAt) }}</span>
-                <span v-if="isMyMessage(msg)" :class="['message-status', msg.status]">{{ statusLabel(msg.status, msg.transport) }}</span>
+                <span v-if="isMyMessage(msg)" v-status-trace="[msg.id, msg.status]" :class="['message-status', msg.status]">{{ statusLabel(msg.status, msg.transport) }}</span>
               </div>
               <!-- 保留中メッセージの再送ボタン -->
               <span
@@ -201,7 +201,7 @@ import {
   sendOutline, attachOutline, downloadOutline,
   documentOutline, globeOutline, bluetoothOutline, wifiOutline,
 } from 'ionicons/icons'
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { type ObjectDirective, ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { marked } from 'marked'
@@ -440,6 +440,24 @@ async function onLongPress(msg: Message) {
 
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString(locale.value, { hour: '2-digit', minute: '2-digit' })
+}
+
+function logRenderedStatus(el: HTMLElement, [id, status]: [string, string]) {
+  debugLogger.info('DIAG', 'outgoing_status_rendered', JSON.stringify({
+    messageId: debugLogger.diagnosticId(id), status, label: el.textContent,
+    documentVisibility: document.visibilityState, pageHidden: !!el.closest('.ion-page-hidden'),
+  }))
+}
+
+// Sample the latest outgoing bubble on entry and every subsequent status change.
+const latestOutgoing = computed(() => displayMessages.value.slice().reverse().find(isMyMessage)?.id)
+const vStatusTrace: ObjectDirective<HTMLElement, [string, string]> = {
+  mounted(el, { value }) {
+    if (value[0] === latestOutgoing.value) logRenderedStatus(el, value)
+  },
+  updated(el, { value, oldValue }) {
+    if (value[0] !== oldValue?.[0] || value[1] !== oldValue?.[1]) logRenderedStatus(el, value)
+  },
 }
 
 function statusLabel(status: string, via?: string): string {

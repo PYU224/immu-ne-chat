@@ -647,12 +647,29 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   debugLogger.info('DIAG', 'delivery_ack_requested_after_save', JSON.stringify({ messageId: debugLogger.diagnosticId(bleMessageId), transport: route, isNew }))
   if (!msg.nativeReceipt) sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   // 重複メッセージ（既存）の場合は通知しない
-  if (!isNew) return
+  const messageId = debugLogger.diagnosticId(bleMessageId)
+  const sameChat = activeChatPubkey.value === msg.fromPubkey
+  const visibility = document.visibilityState
+  // Sample OS state alongside the decision without delaying delivery or notifications.
+  const decisionAt = Date.now()
+  void Promise.all([
+    WifiAware.getInteractiveState().then(s => s.interactive).catch(() => null),
+    CapacitorApp.getState().then(s => s.isActive).catch(() => null),
+  ]).then(([interactive, appActive]) => {
+    debugLogger.info('DIAG', 'message_notification_context', JSON.stringify({
+      messageId, decisionAt, interactive, appActive, visibility, sameChat,
+    }))
+  })
+  if (!isNew) {
+    logNotificationDecision(messageId, 'duplicate')
+    return
+  }
   // アクティブチャット時: 既読にして通知しない
-  if (activeChatPubkey.value === msg.fromPubkey) {
+  if (sameChat) {
+    logNotificationDecision(messageId, 'active_chat')
     await conversationsStore.markAsRead(conv.id)
   } else {
-    await sendMessageNotification(msg.fromPubkey, msg.content)
+    await sendMessageNotification(msg.fromPubkey, msg.content, messageId)
   }
   debugLogger.trace('SUCCESS', {
     traceId: `msg:${bleMessageId}`, operation: 'receive_message',
@@ -677,15 +694,26 @@ function notificationIdFor(pubkey: string): number {
 }
 
 // ── ローカル通知送信 ──
-async function sendMessageNotification(fromPubkey: string, content: string) {
-  if (settingsStore.settings.messageNotificationsEnabled === false) return
+function logNotificationDecision(messageId: string | undefined, outcome: string) {
+  if (messageId) debugLogger.info('DIAG', 'message_notification', JSON.stringify({ messageId, outcome }))
+}
+
+async function sendMessageNotification(fromPubkey: string, content: string, messageId?: string) {
+  if (settingsStore.settings.messageNotificationsEnabled === false) {
+    logNotificationDecision(messageId, 'disabled')
+    return
+  }
   // 現在そのユーザーのチャット画面を開いているなら通知しない
-  if (activeChatPubkey.value === fromPubkey) return
+  if (activeChatPubkey.value === fromPubkey) {
+    logNotificationDecision(messageId, 'active_chat')
+    return
+  }
   try {
     const perm = await LocalNotifications.checkPermissions()
     if (perm.display !== 'granted') {
       const req = await LocalNotifications.requestPermissions()
       if (req.display !== 'granted') {
+        logNotificationDecision(messageId, 'permission_denied')
         debugLogger.warn('APP', 'sendMessageNotification: permission not granted, skip', `from=${fromPubkey.slice(0,16)}`)
         return
       }
@@ -693,6 +721,7 @@ async function sendMessageNotification(fromPubkey: string, content: string) {
     const contact = conversationsStore.contacts.get(fromPubkey)
     const name = contact?.displayName ?? fromPubkey.slice(0, 12)
     const preview = content.length > 50 ? content.slice(0, 50) + '…' : content
+    logNotificationDecision(messageId, 'schedule_requested')
     await LocalNotifications.schedule({
       notifications: [{
         id: notificationIdFor(fromPubkey),
@@ -702,9 +731,11 @@ async function sendMessageNotification(fromPubkey: string, content: string) {
         extra: { pubkey: fromPubkey },
       }]
     })
+    logNotificationDecision(messageId, 'scheduled')
     debugLogger.success('APP', `sendMessageNotification: scheduled for ${name}`, `id=${notificationIdFor(fromPubkey)}`)
   } catch (e: any) {
     // ここで失敗を握りつぶすと「通知が来ない」問題の原因究明ができなくなるため必ずログに残す
+    logNotificationDecision(messageId, 'error')
     debugLogger.error('APP', 'sendMessageNotification failed', e?.message ?? String(e))
   }
 }
