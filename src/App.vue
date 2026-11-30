@@ -63,7 +63,7 @@ import { bluetoothOutline, globeOutline } from 'ionicons/icons'
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Network } from '@capacitor/network'
-import type { PluginListenerHandle } from '@capacitor/core'
+import { Capacitor, type PluginListenerHandle } from '@capacitor/core'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useSettingsStore } from '@/stores/settings'
@@ -648,24 +648,12 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   if (!msg.nativeReceipt) sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   // 重複メッセージ（既存）の場合は通知しない
   const messageId = debugLogger.diagnosticId(bleMessageId)
-  const sameChat = activeChatPubkey.value === msg.fromPubkey
-  const visibility = document.visibilityState
-  // Sample OS state alongside the decision without delaying delivery or notifications.
-  const decisionAt = Date.now()
-  void Promise.all([
-    WifiAware.getInteractiveState().then(s => s.interactive).catch(() => null),
-    CapacitorApp.getState().then(s => s.isActive).catch(() => null),
-  ]).then(([interactive, appActive]) => {
-    debugLogger.info('DIAG', 'message_notification_context', JSON.stringify({
-      messageId, decisionAt, interactive, appActive, visibility, sameChat,
-    }))
-  })
   if (!isNew) {
     logNotificationDecision(messageId, 'duplicate')
     return
   }
   // アクティブチャット時: 既読にして通知しない
-  if (sameChat) {
+  if (await viewingChat(msg.fromPubkey, messageId)) {
     logNotificationDecision(messageId, 'active_chat')
     await conversationsStore.markAsRead(conv.id)
   } else {
@@ -693,6 +681,31 @@ function notificationIdFor(pubkey: string): number {
   return javaStringHashCode(pubkey) & 0x7fffffff
 }
 
+async function viewingChat(peer: string, messageId?: string) {
+  const decisionAt = Date.now()
+  const initiallyVisible = document.visibilityState === 'visible' && router.currentRoute.value.params.pubkey === peer
+  const [interactive, appActive] = await Promise.all([
+    Capacitor.getPlatform() === 'android'
+      ? WifiAware.getInteractiveState().then(s => s.interactive).catch(() => null)
+      : Promise.resolve(document.visibilityState === 'visible'),
+    CapacitorApp.getState().then(s => s.isActive).catch(() => null),
+  ])
+  const visibility = document.visibilityState
+  const sameChat = router.currentRoute.value.path === `/chat/${peer}`
+  const viewing = initiallyVisible && visibility === 'visible' && sameChat && interactive === true && appActive === true
+  if (messageId) debugLogger.info('DIAG', 'message_notification_context', JSON.stringify({
+    messageId, decisionAt, interactive, appActive, visibility, sameChat, viewing,
+  }))
+  return viewing
+}
+
+async function markVisibleChatRead() {
+  const peer = router.currentRoute.value.params.pubkey
+  if (typeof peer !== 'string' || document.hidden) return
+  const conv = conversationsStore.getConversationByPeer(peer)
+  if (conv?.unreadCount && await viewingChat(peer)) await conversationsStore.markAsRead(conv.id)
+}
+
 // ── ローカル通知送信 ──
 function logNotificationDecision(messageId: string | undefined, outcome: string) {
   if (messageId) debugLogger.info('DIAG', 'message_notification', JSON.stringify({ messageId, outcome }))
@@ -703,11 +716,7 @@ async function sendMessageNotification(fromPubkey: string, content: string, mess
     logNotificationDecision(messageId, 'disabled')
     return
   }
-  // 現在そのユーザーのチャット画面を開いているなら通知しない
-  if (activeChatPubkey.value === fromPubkey) {
-    logNotificationDecision(messageId, 'active_chat')
-    return
-  }
+  // Callers have already checked whether this message needs a notification.
   try {
     const perm = await LocalNotifications.checkPermissions()
     if (perm.display !== 'granted') {
@@ -774,14 +783,17 @@ function keepRecoveryListener(pending: Promise<PluginListenerHandle>) {
   }).catch(error => debugLogger.warn('NOSTR', 'recovery_listener_failed', String(error)))
 }
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', markVisibleChatRead)
   recoveryDisposed = true
   if (outboxRecoveryTimer !== undefined) clearInterval(outboxRecoveryTimer)
   recoveryListeners.splice(0).forEach(handle => void handle.remove())
 })
 
 onMounted(async () => {
+  document.addEventListener('visibilitychange', markVisibleChatRead)
   keepRecoveryListener(CapacitorApp.addListener('appStateChange', ({ isActive }) => {
     if (isActive) {
+      void markVisibleChatRead()
       nostrService.recoverDMs('app_resume')
       void readNetworkStatus().then(() => recoverNostrOutbox('app_resume'))
     }
@@ -878,6 +890,7 @@ async function initializeWithAccount(acc: any) {
     // ── チャット画面のアクティブ状態を追跡 ──
     window.addEventListener('immunechat:opened', (e: any) => {
       activeChatPubkey.value = e.detail?.pubkey ?? null
+      void markVisibleChatRead()
     })
     window.addEventListener('immunechat:closed', (e: any) => {
       if (activeChatPubkey.value === e.detail?.pubkey) activeChatPubkey.value = null

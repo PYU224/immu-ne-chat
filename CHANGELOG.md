@@ -1,3 +1,7 @@
+## 0.1.0-alpha.37 (2026-12-01)
+
+- Keep incoming texts unread and post enabled notifications when the screen is off or the chat is in the background. Mark unread messages read when returning to the visible conversation.
+
 ## 0.1.0-alpha.36 (2026-11-29)
 
 - Trace delivery receipt matching, persistence, outgoing bubble status and incoming text notification decisions by message ID. Capture app and screen state for notification diagnostics.

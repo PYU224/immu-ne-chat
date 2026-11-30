@@ -872,13 +872,11 @@ onUnmounted(() => {
 })
 
 onMounted(async () => {
-  window.dispatchEvent(new CustomEvent('immunechat:opened', { detail: { pubkey: peerPubkey.value } }))
 
   // NOTE: bleMessaging.onMessage はApp.vueが一元管理する。
   // ここでonMessageを上書きするとonUnmounted時に undefined になり、
   // App.vueのhandleBleMessageチェーンが永続的に切れるため行わない。
   // ChatPageはconversationsStore.getMessages()をリアクティブに監視するだけでよい。
-  await conversationsStore.markAsRead(conversation.value.id)
   await nextTick()
   scrollToBottom(false)  // 初回は即座にスクロール
   // 既存メッセージのOGP取得
@@ -927,7 +925,10 @@ async function refreshPeerProfile() {
   try { await profileLookup } finally { profileLookup = undefined }
 }
 // Ionic keeps pages mounted; re-entry must retry an earlier offline lookup.
-onIonViewWillEnter(() => { void refreshPeerProfile() })
+onIonViewWillEnter(() => {
+  window.dispatchEvent(new CustomEvent('immunechat:opened', { detail: { pubkey: peerPubkey.value } }))
+  void refreshPeerProfile()
+})
 </script>
 
 <style>
