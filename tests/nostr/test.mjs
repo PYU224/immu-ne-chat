@@ -398,3 +398,35 @@ try {
   for (const service of services) { service.destroy(); clearTimeout(service._seenWrapSaveTimer) }
 }
 
+
+// Exercise the installed pool: a local EOSE callback alone cannot prove a relay reply.
+{
+  const { AbstractSimplePool } = await import('nostr-tools/abstract-pool')
+  const { tracedRelaySocket } = await import('./bundle.mjs')
+  const stages = []
+  class Socket extends EventTarget {
+    constructor(url) {
+      super(); this.url = url
+      queueMicrotask(() => { this.dispatchEvent(new Event('open')); this.onopen() })
+    }
+    send(frame) {
+      const [verb, id] = JSON.parse(frame)
+      if (verb === 'REQ') queueMicrotask(() => {
+        const reply = new MessageEvent('message', { data: JSON.stringify(['EOSE', id]) })
+        this.dispatchEvent(reply); this.onmessage(reply)
+      })
+    }
+    close() {}
+  }
+  const report = (stage, detail) => stages.push([stage, detail])
+  const pool = new AbstractSimplePool({ websocketImplementation: tracedRelaySocket(Socket, report),
+    verifyEvent: () => true, maxWaitForConnection: 3000 })
+  const sub = openDmSubscription(pool, 'wss://example.org/private-token', { kinds: [1059] },
+    () => {}, { current: () => true, closed() {}, eose() {} }, () => {}, report)
+  await new Promise(setImmediate)
+  assert.deepEqual(stages.map(([stage]) => stage), ['request_started','socket_connecting','socket_open','req_sent','relay_frame'])
+  assert.match(stages.at(-1)[1], /type=EOSE/)
+  assert(!JSON.stringify(stages).includes('private-token'))
+  sub.close(); pool.destroy()
+  console.log('PASS DM socket diagnostics through nostr-tools')
+}

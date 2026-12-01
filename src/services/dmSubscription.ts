@@ -1,3 +1,4 @@
+import { traceDmRequest } from './dmWireDiagnostics'
 import { relayFailureCategory } from './nostrDiagnostics'
 import type { Event, EventTemplate, Filter, SimplePool, VerifiedEvent } from 'nostr-tools'
 
@@ -17,6 +18,7 @@ export function openDmSubscription(
   let authTimer: ReturnType<typeof setTimeout> | undefined
   const clearAuthTimer = () => { if (authTimer !== undefined) clearTimeout(authTimer); authTimer = undefined }
   let sub: { close: () => void } | undefined
+  let trace: ReturnType<typeof traceDmRequest> | undefined
   const active = () => !stopped && hooks.current()
   const failAuth = (phase: string, category: string) => {
     if (!active()) return
@@ -33,57 +35,64 @@ export function openDmSubscription(
     if (!active()) return
     const generation = ++epoch
     const current = () => active() && epoch === generation
-    const opened = pool.subscribeMany([relay], filter, {
-      onevent: event => { if (current()) return onEvent(event) },
-      oneose: () => { if (current()) hooks.eose() },
-      onclose: reasons => {
-        if (!current()) return
-        epoch++
-        const authGeneration = epoch
-        if (!authenticated && reasons.some(reason => /^(?:ERROR:\s*)?auth-required:/i.test(reason.trim()))) {
-          authenticated = true // At most one AUTH attempt per recovery cycle.
-          let phase = 'ensure_relay'
-          report('auth_requested', `phase=${phase}`)
-          authTimer = setTimeout(() => {
-            authTimer = undefined
-            if (active() && epoch === authGeneration) {
-              failAuth(phase, 'timeout')
-            }
-          }, 15_000)
-          void Promise.resolve().then(() => pool.ensureRelay(relay)).then(connection => {
-            if (!active() || epoch !== authGeneration) return
-            phase = 'relay_auth'
-            report('auth_relay_ready')
-            return connection.auth(async template => {
-              if (!active() || epoch !== authGeneration) throw new Error('subscription replaced')
-              phase = 'sign'
-              try {
-                const signed = sign(template)
-                phase = 'relay_ack'
-                report('auth_signed')
-                return signed
-              } catch (error) {
-                // nostr-tools can swallow a signer failure; finish our cycle explicitly.
-                failAuth('sign', relayFailureCategory(error))
-                throw new Error('auth signing failed')
+    trace = traceDmRequest(report)
+    try {
+      const opened = pool.subscribeMany([relay], filter, {
+        id: trace.id,
+        onevent: event => { if (current()) return onEvent(event) },
+        oneose: () => { if (current()) hooks.eose() },
+        onclose: reasons => {
+          if (!current()) return
+          report('request_closed', `request=${trace?.id} category=${reasons.map(relayFailureCategory).join(',')}`)
+          trace?.close()
+          epoch++
+          const authGeneration = epoch
+          if (!authenticated && reasons.some(reason => /^(?:ERROR:\s*)?auth-required:/i.test(reason.trim()))) {
+            authenticated = true // At most one AUTH attempt per recovery cycle.
+            let phase = 'ensure_relay'
+            report('auth_requested', `phase=${phase}`)
+            authTimer = setTimeout(() => {
+              authTimer = undefined
+              if (active() && epoch === authGeneration) {
+                failAuth(phase, 'timeout')
+              }
+            }, 15_000)
+            void Promise.resolve().then(() => pool.ensureRelay(relay)).then(connection => {
+              if (!active() || epoch !== authGeneration) return
+              phase = 'relay_auth'
+              report('auth_relay_ready')
+              return connection.auth(async template => {
+                if (!active() || epoch !== authGeneration) throw new Error('subscription replaced')
+                phase = 'sign'
+                try {
+                  const signed = sign(template)
+                  phase = 'relay_ack'
+                  report('auth_signed')
+                  return signed
+                } catch (error) {
+                  // nostr-tools can swallow a signer failure; finish our cycle explicitly.
+                  failAuth('sign', relayFailureCategory(error))
+                  throw new Error('auth signing failed')
+                }
+              })
+            }).then(() => {
+              if (!active() || epoch !== authGeneration) return
+              clearAuthTimer()
+              report('auth_completed')
+              open()
+            }).catch(error => {
+              if (active() && epoch === authGeneration) {
+                failAuth(phase, relayFailureCategory(error))
               }
             })
-          }).then(() => {
-            if (!active() || epoch !== authGeneration) return
-            clearAuthTimer()
-            report('auth_completed')
-            open()
-          }).catch(error => {
-            if (active() && epoch === authGeneration) {
-              failAuth(phase, relayFailureCategory(error))
-            }
-          })
-        } else hooks.closed(reasons.map(relayFailureCategory).join('; '))
-      },
-    })
-    sub = opened
-    if (!active()) void opened.close()
+          } else hooks.closed(reasons.map(relayFailureCategory).join('; '))
+        },
+      })
+      sub = opened
+      if (!active()) void opened.close()
+    } catch (error) { trace.close(); throw error }
   }
   open()
-  return { close() { stopped = true; epoch++; clearAuthTimer(); void sub?.close() } }
+  return { close() { stopped = true; trace?.close(); epoch++; clearAuthTimer(); void sub?.close() } }
 }
+
