@@ -1,3 +1,5 @@
+import { AbstractSimplePool } from 'nostr-tools/abstract-pool'
+import { tracedRelaySocket } from './dmWireDiagnostics'
 import { RelayPublishGate } from './relayPublishGate'
 import { unpackNostrMessage } from './messageOrder'
 import { openDmSubscription } from './dmSubscription'
@@ -143,6 +145,15 @@ function jitteredTimestamp(): number {
   return Math.floor(Date.now() / 1000 - Math.random() * 172800)
 }
 
+function createRelayPool(): SimplePool {
+  if (typeof WebSocket === 'undefined') return new SimplePool()
+  return new AbstractSimplePool({
+    verifyEvent, maxWaitForConnection: 3000,
+    websocketImplementation: tracedRelaySocket(WebSocket, (stage, detail) =>
+      debugLogger.info('NOSTR', stage, detail)),
+  })
+}
+
 export class NostrService {
   private pool: SimplePool
   private relays: string[]
@@ -170,7 +181,7 @@ export class NostrService {
   onConnectResponse?: (fromPubkey: string, accepted: boolean, payload?: ConnectResponsePayload) => void | Promise<void>
 
   constructor(relays: string[] = DEFAULT_RELAYS) {
-    this.pool = new SimplePool()
+    this.pool = createRelayPool()
     this.relays = relays
   }
 
@@ -235,7 +246,7 @@ export class NostrService {
       this._dmResubTimer = null
       this.pool.destroy()
       // 再度有効化された場合に古いWebSocketを再利用しない。
-      this.pool = new SimplePool()
+      this.pool = createRelayPool()
     }
   }
 

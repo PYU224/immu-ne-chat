@@ -1,3 +1,7 @@
+## 0.1.0-alpha.38 (2026-12-02)
+
+- Trace relay WebSocket connections, outgoing DM subscription requests and incoming EVENT, EOSE and CLOSED frames with local correlation IDs.
+
 ## 0.1.0-alpha.37 (2026-12-01)
 
 - Keep incoming texts unread and post enabled notifications when the screen is off or the chat is in the background. Mark unread messages read when returning to the visible conversation.

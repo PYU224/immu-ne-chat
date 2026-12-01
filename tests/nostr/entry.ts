@@ -16,3 +16,6 @@ export { packNostrMessage, unpackNostrMessage, messageTime } from '../../src/ser
 
 
 export { RelayPublishGate } from '../../src/services/relayPublishGate'
+
+
+export { tracedRelaySocket } from '../../src/services/dmWireDiagnostics'
