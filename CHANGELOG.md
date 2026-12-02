@@ -1,3 +1,7 @@
+## 0.1.0-alpha.39 (2026-12-02)
+
+- Schedule Android Nostr DM reconnect deadlines on the native looper alongside the WebView fallback. The first callback retries once with the existing backoff.
+
 ## 0.1.0-alpha.38 (2026-12-02)
 
 - Trace relay WebSocket connections, outgoing DM subscription requests and incoming EVENT, EOSE and CLOSED frames with local correlation IDs.

@@ -2,7 +2,7 @@ type Closer = { close: () => void }
 type Hooks = { closed: (reason: string) => void; eose: () => void; current: () => boolean }
 type Clock = {
   now: () => number
-  later: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+  later: (fn: (source?: string) => void, ms: number) => ReturnType<typeof setTimeout>
   cancel: (timer: ReturnType<typeof setTimeout>) => void
 }
 const clock: Clock = { now: () => Date.now(), later: (fn, ms) => setTimeout(fn, ms), cancel: timer => clearTimeout(timer) }
@@ -68,12 +68,13 @@ export class DmRelayRecovery {
       this.report(relay, 'closed', reason.slice(0, 200))
       this.report(relay, 'retry_scheduled', `attempt=${entry.failures} delayMs=${delay}`)
       entry.retryAt = this.time.now() + delay
-      entry.timer = this.time.later(() => {
+      const deadline = entry.retryAt
+      entry.timer = this.time.later(source => {
         if (this.stopped || entry.epoch !== epoch + 1) return
         // The timer has already fired. Clear its ownership before reopening.
         entry.timer = undefined
         entry.retryAt = undefined
-        this.report(relay, 'retry_fired', '')
+        this.report(relay, 'retry_fired', `source=${source ?? 'webview'} lateMs=${Math.max(0, this.time.now() - deadline)}`)
         this.connect(relay)
       }, delay)
     }
@@ -132,3 +133,4 @@ export class DmRelayRecovery {
     }
   }
 }
+
