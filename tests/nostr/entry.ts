@@ -19,3 +19,4 @@ export { RelayPublishGate } from '../../src/services/relayPublishGate'
 
 
 export { tracedRelaySocket } from '../../src/services/dmWireDiagnostics'
+export { createAndroidRetryClock } from '../../src/services/androidRetryClock'

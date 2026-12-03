@@ -12,6 +12,7 @@ class MainActivity : BridgeActivity() {
         registerPlugin(BleMeshPlugin::class.java)
         registerPlugin(WifiAwarePlugin::class.java)
         registerPlugin(SecureKeyPlugin::class.java)
+        registerPlugin(NostrRetryPlugin::class.java)
         registerPlugin(NativeDbPlugin::class.java)
         super.onCreate(savedInstanceState)
         handleFileNotification(intent)
@@ -28,4 +29,5 @@ class MainActivity : BridgeActivity() {
         LocalRuntime.get(this).notificationOpened(peer,gid)
     }
 }
+
 

@@ -3,6 +3,7 @@ import { tracedRelaySocket } from './dmWireDiagnostics'
 import { RelayPublishGate } from './relayPublishGate'
 import { unpackNostrMessage } from './messageOrder'
 import { openDmSubscription } from './dmSubscription'
+import { androidRetryClock } from './androidRetryClock'
 import { DmRelayRecovery } from './dmRelayRecovery'
 /**
  * nostrService.ts
@@ -821,7 +822,7 @@ export class NostrService {
       let label = 'relay'
       try { const url = new URL(relay); label = url.origin + url.pathname } catch { /* invalid URL */ }
       debugLogger.info('NOSTR', `dm_subscription_${stage}`, `relay=${label} ${detail}`)
-    })
+    }, androidRetryClock)
     return this._dmSub
   }
 

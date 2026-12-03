@@ -430,3 +430,20 @@ try {
   sub.close(); pool.destroy()
   console.log('PASS DM socket diagnostics through nostr-tools')
 }
+
+{
+  const { createAndroidRetryClock } = await import('./bundle.mjs')
+  const native = new Map(), fired = []
+  const clock = createAndroidRetryClock({
+    waitForRetry: ({ token }) => new Promise(resolve => native.set(token, resolve)),
+    cancel: async ({ token }) => native.get(token)?.(),
+  })
+  clock.later(source => fired.push(source), 10)
+  native.values().next().value()
+  const cancelled = clock.later(source => fired.push(source), 10)
+  clock.cancel(cancelled)
+  clock.later(source => fired.push(source), 10)
+  await new Promise(resolve => setTimeout(resolve, 35))
+  assert.deepEqual(fired, ['android', 'webview'])
+  console.log('PASS Android retry clock: native first, cancellation, WebView first, late native completion')
+}
