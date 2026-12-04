@@ -43,25 +43,36 @@ class SecureKeyPlugin : Plugin() {
         private const val KEY_ALIAS = "immunechat-secure-v1"
         private const val PREFS = "immunechat_secure_store"
         private const val GCM_TAG_BITS = 128
-    }
 
-    private fun getOrCreateKey(): SecretKey {
-        val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
-        kg.init(
-            KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        private fun getOrCreateKey(): SecretKey {
+            val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+            (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
+            kg.init(
+                KeyGenParameterSpec.Builder(
+                    KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    // 画面ロック必須にはしない(ロックなし端末でもアプリを使えるように)
+                    .setUserAuthenticationRequired(false)
+                    .build()
             )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                // 画面ロック必須にはしない(ロックなし端末でもアプリを使えるように)
-                .setUserAuthenticationRequired(false)
-                .build()
-        )
-        return kg.generateKey()
+            return kg.generateKey()
+        }
+
+        internal fun readSecret(context: Context, key: String): String? {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val encoded = prefs.getString(key, null) ?: return null
+            val ivLen = prefs.getInt("${key}__ivlen", 12)
+            val blob = Base64.decode(encoded, Base64.NO_WRAP)
+            require(ivLen == 12 && blob.size > ivLen)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, blob, 0, ivLen))
+            return String(cipher.doFinal(blob, ivLen, blob.size - ivLen), Charsets.UTF_8)
+        }
     }
 
     private fun prefs() = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -104,19 +115,7 @@ class SecureKeyPlugin : Plugin() {
     fun get(call: PluginCall) {
         val key = call.getString("key") ?: run { call.reject("key required"); return }
         try {
-            val b64 = prefs().getString(key, null)
-            if (b64 == null) {
-                call.resolve(JSObject().put("value", null as String?)); return
-            }
-            val ivLen = prefs().getInt("${key}__ivlen", 12)
-            val blob = Base64.decode(b64, Base64.NO_WRAP)
-            if (blob.size <= ivLen) throw IllegalStateException("corrupt blob")
-            val iv = blob.copyOfRange(0, ivLen)
-            val ct = blob.copyOfRange(ivLen, blob.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
-            call.resolve(JSObject().put("value", plain))
+            call.resolve(JSObject().put("value", readSecret(context, key)))
         } catch (e: Exception) {
             // 鍵ローテーション・破損・別端末復元などで復号不能な場合はnull
             // (呼び出し側の2段階コミットが平文フォールバックを保持している)

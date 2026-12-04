@@ -29,7 +29,8 @@ import ngeohash from 'ngeohash'
 import { encodeNostrContact, normalizeRelayHints, parseNostrContact } from './nostrContact'
 import type { Account, PeerProfile } from '@/types'
 import { debugLogger } from './debugLogger'
-import { encryptNip44, decryptNip44, generateKeyPair } from './crypto'
+import { openGiftWrap } from './openGiftWrap'
+import { encryptNip44, generateKeyPair } from './crypto'
 import { connectionLedger, type ConnectionIdentity } from './connectionLedger'
 import { Preferences } from '@capacitor/preferences'
 
@@ -55,7 +56,6 @@ export interface ConnectResponsePayload {
   expiresAt?: number
 }
 
-type RumorEvent = UnsignedEvent & { id?: string }
 
 const CONNECT_CONTROL_TTL_MS = 24 * 60 * 60_000
 const SEEN_WRAP_LIMIT = 4096
@@ -260,7 +260,7 @@ export class NostrService {
   }
 
   /** NIP-17 Inboxとして公開・購読するリレー。仕様推奨の1〜3件に制限する。 */
-  private get dmInboxRelays(): string[] {
+  get dmInboxRelays(): string[] {
     return [...new Set(this.relays)].slice(0, 3)
   }
 
@@ -717,22 +717,9 @@ export class NostrService {
         debugLogger.debug('NOSTR', `gift wrap受信 id=${wrap.id.slice(0, 12)}`,
           `kind=${wrap.kind} created_at=${wrap.created_at} tags=${wrap.tags.length}`)
         try {
-          // 1. wrap復号: wrap.pubkeyは使い捨て鍵なので中身(seal)を取り出すためだけに使う
-          if (wrap.kind !== 1059 || !verifyEvent(wrap) || !wrap.tags.some(tag => tag[0] === 'p' && tag[1] === account.publicKey)) return
-          const sealJson = decryptNip44(wrap.content, myPrivHex, wrap.pubkey)
-          const seal = JSON.parse(sealJson) as Event
-          // seal自体の署名を必ず検証する。ここを飛ばすと「本物の送信者を名乗るだけの偽装」を
-          // そのまま信じてしまう（wrapの署名は使い捨て鍵のものなので送信者の証明にならない）
-          if (seal.kind !== 13 || !verifyEvent(seal)) {
-            debugLogger.warn('NOSTR', 'seal verification failed — discarding')
-            return
-          }
-          // 2. seal復号: seal.pubkeyが本物の送信者
-          const rumorJson = decryptNip44(seal.content, myPrivHex, seal.pubkey)
-          const rumor = JSON.parse(rumorJson) as RumorEvent
-          if (rumor.kind !== 14 || rumor.pubkey !== seal.pubkey || typeof rumor.content !== 'string' ||
-              rumor.id !== getEventHash(rumor) || !rumor.tags.some(tag => tag[0] === 'p' && tag[1] === account.publicKey)) {
-            debugLogger.warn('NOSTR', 'rumor sender does not match signed seal — discarding')
+          const rumor = openGiftWrap(wrap, account.publicKey, hexToBytes(myPrivHex))
+          if (!rumor) {
+            debugLogger.warn('NOSTR', 'gift wrap verification failed')
             return
           }
           const plaintext = rumor.content

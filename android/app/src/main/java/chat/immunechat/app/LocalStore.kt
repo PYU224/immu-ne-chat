@@ -89,6 +89,13 @@ class LocalStore(private val context: Context) : SQLiteOpenHelper(context, "loca
             return true
         } finally { db.endTransaction() }
     }
+    /** Claim notification ownership after the UI has committed the same message. */
+    @Synchronized fun remember(id: String): Boolean =
+        writableDatabase.insertWithOnConflict("seen", null, ContentValues().apply {
+            put("id", id)
+            put("at", System.currentTimeMillis())
+        }, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+
     @Synchronized fun list(): JSONArray {
         val items=JSONArray()
         readableDatabase.rawQuery("SELECT id,body FROM events ORDER BY rowid LIMIT 16",null).use { c ->

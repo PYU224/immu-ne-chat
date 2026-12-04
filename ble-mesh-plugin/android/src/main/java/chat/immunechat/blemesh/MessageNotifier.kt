@@ -146,7 +146,7 @@ object MessageNotifier {
      * @param transport ログ用の経路名("ble" / "aware")
      * @return 実際に通知を出したらtrue
      */
-    fun notifyNewMessage(context: Context, srcPubkey: String, transport: String, messageId: String? = null, content: String? = null): Boolean {
+    fun notifyNewMessage(context: Context, srcPubkey: String, transport: String, messageId: String? = null, content: String? = null, backgroundConfirmed: Boolean = false): Boolean {
         try {
             if (srcPubkey.isBlank()) return false
             if (!messageNotificationsAllowed(context)) {
@@ -155,7 +155,7 @@ object MessageNotifier {
             }
 
             // 前面ならJSに任せる(チャット画面を開いている場合の抑制はJSしか判断できない)
-            if (isAppInForeground(context)) {
+            if (!backgroundConfirmed && isAppInForeground(context)) {
                 BackgroundDiagnostics.record(context, "notification_skipped_foreground", transport, messageId)
                 Log.d(TAG, "skip: app is in foreground ($transport)")
                 return false

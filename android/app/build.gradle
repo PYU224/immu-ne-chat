@@ -24,8 +24,8 @@ android {
         //   WiFi Aware は API 26 (Android 8.0) 以上が必須です。
         //   26 未満の場合は variables.gradle 側を minSdkVersion = 26 に変更してください。
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 40
-        versionName "0.1.0-alpha.39"
+        versionCode 41
+        versionName "0.1.0-alpha.40"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -65,6 +65,8 @@ repositories {
 }
 
 dependencies {
+    implementation "androidx.javascriptengine:javascriptengine:1.0.0"
+    implementation "com.squareup.okhttp3:okhttp:4.12.0"
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"

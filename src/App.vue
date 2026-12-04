@@ -75,7 +75,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
-import { configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
+import { NativeLocal, configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
 import { needsPeerProfile } from '@/services/peerProfile'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
@@ -562,10 +562,12 @@ function retryPendingDeliveryAcks(peerId: string, preferredAddress?: string) {
 }
 
 // ── BLE経由チャットメッセージ受信 ──
-async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: string; content: string; ts: number; mid?: string; type?: string; transport?: string; nativeReceipt?: boolean }) {
+async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: string; content: string; ts: number; mid?: string; type?: string; transport?: string; nativeNostrAccount?: string; nativeReceipt?: boolean }) {
   const route = msg.transport === 'nostr' ? 'nostr'
     : msg.transport === 'wifiaware' ? 'aware' : 'ble'
-  if (!transportPolicy.guard(route, 'receive_message', msg.mid ? `rx:${msg.mid}` : undefined, msg.fromPubkey)) return
+  const importedNostr = route === 'nostr' && !!msg.nativeNostrAccount
+  if (importedNostr && msg.nativeNostrAccount !== accountStore.account?.publicKey) return
+  if (!importedNostr && !transportPolicy.guard(route, 'receive_message', msg.mid ? `rx:${msg.mid}` : undefined, msg.fromPubkey)) return
   debugLogger.trace('INFO', {
     traceId: msg.mid ? `msg:${msg.mid}` : debugLogger.createTraceId('rx'),
     operation: 'receive_message', stage: 'REMOTE_RECEIVED', transport: route,
@@ -645,18 +647,26 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
   // DB保存（または既存行の確認）が完了してからACKを返す。WebView終了中の
   // ネイティブ受信箱も、このハンドラの正常完了後にだけ削除される。
   debugLogger.info('DIAG', 'delivery_ack_requested_after_save', JSON.stringify({ messageId: debugLogger.diagnosticId(bleMessageId), transport: route, isNew }))
-  if (!msg.nativeReceipt) sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
+  if (!msg.nativeReceipt && (!importedNostr || transportPolicy.isAllowed('nostr'))) sendDeliveryAck(msg.fromPubkey, bleMessageId, msg.fromDeviceAddress)
   // 重複メッセージ（既存）の場合は通知しない
   const messageId = debugLogger.diagnosticId(bleMessageId)
   if (!isNew) {
     logNotificationDecision(messageId, 'duplicate')
     return
   }
+  let notifyHere = !importedNostr
+  if (notifyHere && route === 'nostr' && Capacitor.getPlatform() === 'android' &&
+      transportPolicy.mode.value === 'nostr-only') {
+    const result = await NativeLocal.claimNostrNotification({
+      account: accountStore.publicKey, peer: msg.fromPubkey, mid: bleMessageId, content: msg.content,
+    }).catch(() => ({ claimed: true }))
+    notifyHere = result.claimed
+  }
   // アクティブチャット時: 既読にして通知しない
   if (await viewingChat(msg.fromPubkey, messageId)) {
     logNotificationDecision(messageId, 'active_chat')
     await conversationsStore.markAsRead(conv.id)
-  } else {
+  } else if (notifyHere) {
     await sendMessageNotification(msg.fromPubkey, msg.content, messageId)
   }
   debugLogger.trace('SUCCESS', {
@@ -908,14 +918,14 @@ async function initializeWithAccount(acc: any) {
       ...conversationsStore.contacts.keys(),
       ...conversationsStore.followList,
       ...Array.from(conversationsStore.conversations.values()).map(c => c.peerPublicKey ?? c.peerPubkey ?? ''),
-    ], [...conversationsStore.blockList])
+    ], [...conversationsStore.blockList], nostrService.dmInboxRelays)
     watch(() => accountStore.account?.publicKey, key => { if (!key) void clearNativeLocal().catch(console.warn) })
     setNativeLocalSync(syncLocal)
     await syncLocal()
     watch(() => [
       [...conversationsStore.contacts.keys()], [...conversationsStore.followList],
       [...conversationsStore.blockList], [...conversationsStore.conversations.keys()],
-      transportPolicy.mode.value,
+      transportPolicy.mode.value, settingsStore.settings.nostrRelays,
     ], () => { void syncLocal().catch(e => debugLogger.error('TRANSPORT','native configuration failed',String(e))) }, {deep:true})
     await (WifiAware.addListener as any)('localText', handleBleMessage)
     await (WifiAware.addListener as any)('localAck', async (data: {peerId:string;mid:string}) => {
