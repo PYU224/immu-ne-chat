@@ -52,6 +52,8 @@ class WifiAwareEngine(val context: Context) {
     // Called only by LocalRuntime through its authenticated, BLE-only control channel.
     var sendHandshakeControl: ((String, String, String) -> Boolean)? = null
     var receiveReadyFollowup: ((String, String) -> Unit)? = null
+    /** A short text or receipt that arrived in one follow-up frame. */
+    var receiveTextFollowup: ((String, String) -> Unit)? = null
     var handshakeBleAvailable: (() -> Boolean)? = null
     var handshakePowerState: (() -> String)? = null
     private val handshakeAssist = FileHandshakeAssist { SystemClock.elapsedRealtime() }
@@ -494,6 +496,8 @@ class WifiAwareEngine(val context: Context) {
             return
         }
         ps.call?.reject("WiFi Aware send failed: $tag")
+        // LocalRuntime owns native text and moves on to its next route; JS never sent it.
+        if (ps.mid.startsWith(LOCAL_TEXT_PREFIX)) return
         val elapsedMs = (SystemClock.elapsedRealtime() - ps.enqueuedElapsedMs).coerceAtLeast(0L)
         val handleCount = peerHandles[ps.peerId]?.let { synchronized(it) { it.size } } ?: 0
         notifyListeners("messageSendFailed", JSObject()
@@ -932,6 +936,7 @@ class WifiAwareEngine(val context: Context) {
         const val HANDSHAKE_TIMEOUT_MS = 45_000L
         const val ACCEPT_TIMEOUT_MS = 90_000    // ServerSocket.accept の待ち
         const val SEND_CALLBACK_TIMEOUT_MS = 45_000L
+        const val LOCAL_TEXT_PREFIX = "localtext_"
         const val PAYLOAD_BRIDGE_TIMEOUT_MS = 30_000L
         const val CONNECT_TIMEOUT_MS = 20_000   // (未使用: リトライ方式へ移行)
 
@@ -2962,7 +2967,8 @@ class WifiAwareEngine(val context: Context) {
         try {
             if (LocalReadyFrame.matches(raw)) {
                 val (sender, sealed) = LocalReadyFrame.decode(raw)
-                receiveReadyFollowup?.invoke(sender, sealed)
+                if (LocalReadyFrame.isText(raw)) receiveTextFollowup?.invoke(sender, sealed)
+                else receiveReadyFollowup?.invoke(sender, sealed)
                 return
             }
             val json = JSONObject(String(raw, Charsets.UTF_8))
@@ -3288,6 +3294,29 @@ class WifiAwareEngine(val context: Context) {
         mac.init(SecretKeySpec(key, "HmacSHA256"))
         return mac.doFinal("immunechat-path-retry-v1:$kind:2:$gid:$sender".toByteArray(Charsets.UTF_8))
     }
+
+    /** Sends a short text or receipt in one follow-up, without a data path. [done] reports
+     * the radio result; the follow-up is retried on alternate handles like other sends.
+     * Returns false when nothing was queued. Callers must not use this during a file
+     * transfer to the same peer: follow-ups would compete with its handshake. */
+    internal fun sendTextFollowup(peer: String, sender: String, sealed: String, id: String, done: (Boolean) -> Unit): Boolean {
+        if (hasFileTransferForPeer(peer) || !LocalReadyFrame.fits(sealed)) return false
+        val entry = findEntryForRole(peer, wantPublish = false) ?: findEntryForRole(peer, wantPublish = true) ?: return false
+        val payload = try { LocalReadyFrame.encode(sender, sealed, text = true) } catch (_: Exception) { return false }
+        val token = msgTokenCounter.getAndIncrement()
+        trackPendingSend(token, PendingSend("$LOCAL_TEXT_PREFIX$id", peer, payload, entry, 1,
+            NativeCall(success = { done(true) }, failure = { done(false) })))
+        return try {
+            entry.session.sendMessage(entry.handle, token, payload)
+            true
+        } catch (_: Exception) {
+            takePendingSend(token)
+            false
+        }
+    }
+
+    /** Whether a data path transfer has reached TCP; cancelling it then only wastes the transfer. */
+    @Synchronized fun fileTransferConnected(gid: String): Boolean = outgoingFiles[gid]?.clientSocket != null
 
     internal fun sendReadyFollowup(peer: String, sender: String, sealed: String): Boolean {
         val entry = findEntryForRole(peer, wantPublish = false) ?: findEntryForRole(peer, wantPublish = true) ?: return false
