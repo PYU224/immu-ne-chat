@@ -1,3 +1,7 @@
+## 0.1.0-alpha.41 (2026-12-05)
+
+- Open chats at the latest message after the Ionic view becomes visible. Follow late history and attachment layout changes until the reader scrolls up.
+
 ## 0.1.0-alpha.40 (2026-12-04)
 
 - Receive ordinary Nostr texts while the Activity is in the background in Nostr-only mode. The Android receiver verifies gift wraps, stores accepted texts in the encrypted local inbox, and posts the existing message notification.
