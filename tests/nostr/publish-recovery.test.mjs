@@ -136,4 +136,46 @@ for (const change of ['disable', 'account', 'subscription']) {
   assert.equal(newSignals, 0, 'late acceptance cannot wake a replacement session: ' + change)
   f.service.destroy()
 }
+// A socket left half-open by suspension answers nothing: a publish timeout must
+// replace that relay's connection and reopen its reader now, not after backoff.
+{
+  const f = await serviceFixture()
+  const closed = []
+  f.service.pool.close = relays => closed.push(...relays)
+  f.service.pool.listConnectionStatus = () => new Map([[A, true], [B, true]])
+  f.service.pool.publish = () => [Promise.reject(Error('publish timed out'))]
+  const readerA = f.latest(A), readerB = f.latest(B)
+  await assert.rejects(f.service.publishAtLeastOne([A], { kind: 1059 }, 'dead socket'))
+  assert.deepEqual(closed, [A], 'only the silent relay is discarded')
+  assert.notEqual(f.latest(A), readerA, 'its reader reopened at once')
+  assert.equal(f.latest(B), readerB, 'healthy relays keep their reader')
+  assert(![...f.timers.values()].length, 'no backoff wait for a deliberate replacement')
+  await assert.rejects(f.service.publishAtLeastOne([A], { kind: 1059 }, 'same burst'))
+  assert.deepEqual(closed, [A], 'a burst of timeouts replaces the socket once')
+  f.service.pool.publish = () => [Promise.reject(Error('blocked: policy'))]
+  await assert.rejects(f.service.publishAtLeastOne([B], { kind: 1059 }, 'refusal'))
+  assert.deepEqual(closed, [A], 'a relay refusal proves the socket works')
+  // Resume after suspension or a network change replaces every pooled socket.
+  f.service.resetRelays(undefined, 'app_resume_after_600s')
+  assert.deepEqual(closed, [A, B], 'A is still inside its 10 s window; B is replaced')
+  assert.notEqual(f.latest(B), readerB)
+  f.service.setEnabled(false)
+  const before = closed.length
+  f.service.resetRelays(undefined, 'disabled')
+  assert.equal(closed.length, before, 'disabled Nostr touches no socket')
+  f.service.destroy()
+}
+// reconnect() keeps AUTH cooldown and skips relays not named.
+{
+  const f = fixture()
+  f.latest(A).hooks.closed('auth failed: restricted')
+  const before = f.opened.length
+  f.recovery.reconnect('network_online')
+  assert.equal(f.opened.length, before + 1, 'only B reopened; A keeps its AUTH cooldown')
+  f.recovery.reconnect('publish_timeout', ['wss://b.example'])
+  assert.equal(f.opened.length, before + 2, 'canonical URL selects B')
+  f.recovery.close()
+  f.recovery.reconnect('closed')
+  assert.equal(f.opened.length, before + 2, 'a closed recovery stays closed')
+}
 console.log('PASS publish-assisted receive recovery: 60s backlog, canonical relay, ownership, refusal preservation, coalescing, service success/failure and stale sessions')

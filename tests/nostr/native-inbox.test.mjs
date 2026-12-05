@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { randomBytes } from 'node:crypto'
 import { build } from 'esbuild'
-import { options } from '../../native/nostr/build.mjs'
+import { options } from '../../native/nostr/options.mjs'
 import { generateSecretKey, getPublicKey, verifyEvent, nip59 } from 'nostr-tools'
 
 // Use the exact APK bundle in an isolate without DOM, TextEncoder or Web Crypto.

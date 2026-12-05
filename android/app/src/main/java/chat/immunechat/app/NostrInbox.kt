@@ -70,7 +70,22 @@ internal class NostrInbox(
         }
     }
 
-    private fun log(stage: String) = BackgroundDiagnostics.record(context, "native_inbox_$stage", "nostr")
+    private fun log(stage: String, detail: String = "") =
+        BackgroundDiagnostics.record(context, "native_inbox_$stage", "nostr", detail = detail)
+
+    /** The isolate could not be prepared; no frame can be processed until it is. */
+    private class EngineUnavailable(val step: String, cause: Throwable?) : Exception(step, cause)
+
+    /** Class names only for steps that handle the account key; a short message otherwise. */
+    private fun describe(e: Throwable): String {
+        var root: Throwable = e
+        while (root.cause != null && root.cause !== root && (root is EngineUnavailable ||
+                root is java.util.concurrent.ExecutionException)) root = root.cause!!
+        val step = (e as? EngineUnavailable)?.step
+        val message = if (step == "configure") "" else root.message?.replace(Regex("\\s+"), " ")?.take(160).orEmpty()
+        return listOfNotNull(step?.let { "step=$it" }, "error=${root.javaClass.simpleName}",
+            message.takeIf { it.isNotEmpty() }?.let { "message=$it" }).joinToString(" ")
+    }
     private fun closeEngine() {
         isolate?.close()
         isolate = null
@@ -80,21 +95,29 @@ internal class NostrInbox(
 
     private fun evaluate(s: Session, expression: String): String {
         if (isolate == null) {
-            check(JavaScriptSandbox.isSupported())
-            val key = requireNotNull(SecureKeyPlugin.readSecret(context, "account_privkey"))
+            fun <T> step(name: String, block: () -> T): T =
+                try { block() } catch (e: Exception) { throw EngineUnavailable(name, e) }
+            if (!JavaScriptSandbox.isSupported()) throw EngineUnavailable("sandbox_unsupported", null)
+            // Shipped by native/nostr/build.mjs through `npx cap sync android`.
+            val source = step("script_asset") { script }
+            val key = step("account_key") { SecureKeyPlugin.readSecret(context, "account_privkey") }
+                ?: throw EngineUnavailable("account_key_missing", null)
             val connecting = JavaScriptSandbox.createConnectedInstanceAsync(context)
-            val engine = try {
-                connecting.get(15, TimeUnit.SECONDS)
-            } catch (e: Exception) {
-                connecting.cancel(true)
-                throw e
+            val engine = step("sandbox_connect") {
+                try {
+                    connecting.get(15, TimeUnit.SECONDS)
+                } catch (e: Exception) {
+                    connecting.cancel(true)
+                    throw e
+                }
             }
             sandbox = engine
-            val js = engine.createIsolate()
+            val js = step("isolate") { engine.createIsolate() }
             isolate = js
-            js.evaluateJavaScriptAsync(script).get(10, TimeUnit.SECONDS)
+            step("script_eval") { js.evaluateJavaScriptAsync(source).get(10, TimeUnit.SECONDS) }
             val args = JSONArray().put(s.config.account).put(key)
-            js.evaluateJavaScriptAsync("Inbox.configure(...$args); ''").get(10, TimeUnit.SECONDS)
+            step("configure") { js.evaluateJavaScriptAsync("Inbox.configure(...$args); ''").get(10, TimeUnit.SECONDS) }
+            log("engine_ready")
         }
         return checkNotNull(isolate).evaluateJavaScriptAsync(expression).get(10, TimeUnit.SECONDS)
     }
@@ -186,10 +209,18 @@ internal class NostrInbox(
                                 }
                             }
                         }
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
                         closeEngine()
-                        log("frame_failed")
-                        retry(webSocket)
+                        if (e is EngineUnavailable) {
+                            // Reconnect with backoff so the relay replays what was missed.
+                            log("engine_failed", describe(e))
+                            retry(webSocket)
+                        } else {
+                            // One bad frame must not reconnect: the replay would deliver
+                            // the same frame again and loop forever. The next frame
+                            // recreates the isolate if it was the cause.
+                            log("frame_failed", describe(e))
+                        }
                     }
                 }.also {
                     try { it.get() } finally {

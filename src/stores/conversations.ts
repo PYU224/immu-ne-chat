@@ -66,6 +66,8 @@ export const useConversationsStore = defineStore('conversations', () => {
   const ackWaitingMap = ref<Map<string, {
     peerPublicKey: string; content: string; attachments: any[];
     sentAt: number; expiresAt: number; pendingRetry?: boolean; nostrRetryAt?: number; nostrFailures?: number;
+    /** Nostr re-publications of a relay-accepted text still awaiting the peer's receipt. */
+    unackedRetries?: number;
   }>>(new Map())
 
   const pendingQueue = ref<Array<{
@@ -587,6 +589,16 @@ export const useConversationsStore = defineStore('conversations', () => {
    */
   // 再送クールダウン（同じメッセージを2分以内に再送しない）
   const RETRY_COOLDOWN_MS = 2 * 60 * 1000
+  const UNACKED_RETRY_MAX_MS = 30 * 60 * 1000
+  /** A relay accepting a text does not mean the peer can read that relay: it may
+   * be unreachable from the peer's network or the peer's socket may be dead.
+   * In Nostr-only mode nothing else re-sends such a text (peerFound is BLE), so
+   * the Nostr outbox republishes it with backoff until the receipt arrives. */
+  function nostrRetryDue(v: { pendingRetry?: boolean; sentAt: number; unackedRetries?: number }, now: number) {
+    if (v.pendingRetry) return true
+    const delay = Math.min(RETRY_COOLDOWN_MS * 2 ** (v.unackedRetries ?? 0), UNACKED_RETRY_MAX_MS)
+    return now - v.sentAt >= delay
+  }
   // 1回のpeerFoundで再送する最大件数（GATT輻輳防止）
   const RETRY_MAX_PER_PEER = 1
   // 多重実行防止フラグ（同一ピアへの並行実行をブロック）
@@ -603,7 +615,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         if (options.messageId && id !== options.messageId) return false
         if (v.peerPublicKey !== targetPubkey) return false
         if (isAttachmentContent(v.content) || v.attachments?.length) return false
-        if (options.nostrPendingOnly && !v.pendingRetry) return false
+        if (options.nostrPendingOnly && !nostrRetryDue(v, now)) return false
         if (v.expiresAt <= now) return false
         // クールダウン: 最後の送信から2分未満は再送しない
         if (!options.force && !options.nostrPendingOnly && now - v.sentAt < RETRY_COOLDOWN_MS) return false
@@ -639,16 +651,21 @@ export const useConversationsStore = defineStore('conversations', () => {
           ackWaitingMap.value.delete(msgId)
           continue
         }
-        if (options.nostrPendingOnly && !entry.pendingRetry) continue
+        const unacked = !!options.nostrPendingOnly && !entry.pendingRetry
+        if (options.nostrPendingOnly && !nostrRetryDue(entry, Date.now())) continue
         try {
         // 成否にかかわらず試行時刻を先に保存する。失敗時にsentAtが古いままだと、
         // peerFoundのたびに同じ画像を即再投入して新規メッセージを塞いでしまう。
-        ackWaitingMap.value.set(msgId, { ...entry, sentAt: Date.now() })
+        ackWaitingMap.value.set(msgId, {
+          ...entry, sentAt: Date.now(),
+          ...(unacked ? { unackedRetries: Math.min((entry.unackedRetries ?? 0) + 1, 8) } : {}),
+        })
         await _saveAckWaiting()
         // Persistence yields: cancellation, ACK or a network/account change may
         // have happened meanwhile. Recheck before handing plaintext to transport.
         const live = ackWaitingMap.value.get(msgId)
-        if (!live || live.expiresAt <= Date.now() || (options.nostrPendingOnly && !live.pendingRetry)) continue
+        if (!live || live.expiresAt <= Date.now() || (options.nostrPendingOnly && !unacked && !live.pendingRetry)) continue
+        if (unacked) debugLogger.info('NOSTR', 'outbox_unacked_republish', `messageId=${debugLogger.diagnosticId(msgId)} attempt=${live.unackedRetries ?? 1}`)
         if (blockList.value.has(targetPubkey) || (options.canContinue && !options.canContinue())) break
         // 2026-07-18: 統一送信経路(transportSend)に一本化。
         // 以前はbleMessaging直呼びでBLEアドレス未登録だと即break、
@@ -697,7 +714,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (!transportPolicy.isAllowed('nostr') || !nostrService.isEnabled() || !canContinue()) return
     const now = Date.now()
     const peers = new Set([...ackWaitingMap.value.values()]
-      .filter(v => v.pendingRetry && v.expiresAt > now && !v.attachments?.length && !isAttachmentContent(v.content)
+      .filter(v => nostrRetryDue(v, now) && v.expiresAt > now && !v.attachments?.length && !isAttachmentContent(v.content)
         && !blockList.value.has(v.peerPublicKey))
       .map(v => v.peerPublicKey))
     if (!peers.size) return

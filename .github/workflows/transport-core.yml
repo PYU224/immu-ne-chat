@@ -68,6 +68,13 @@ jobs:
         # Repository内のgradlewに実行bitがない環境でも同じようにビルドする。
         run: bash ./gradlew assembleDebug assembleRelease --stacktrace
 
+      - name: Verify native Nostr inbox asset
+        # NostrInbox loads public/native-nostr.js; without it every relay frame fails.
+        run: |
+          for apk in android/app/build/outputs/apk/*/*.apk; do
+            unzip -l "$apk" | grep -q 'assets/public/native-nostr.js$' || { echo "native-nostr.js missing from $apk" >&2; exit 1; }
+          done
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v6
         with:

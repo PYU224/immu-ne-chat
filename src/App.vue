@@ -763,6 +763,8 @@ async function sendMessageNotification(fromPubkey: string, content: string, mess
 
 const networkRecovery = new NetworkRecoveryGate()
 let nostrRecoveryReady = false
+let backgroundSince: number | undefined
+const SUSPENDED_SOCKET_RESET_MS = 60_000
 let outboxRecoveryTimer: ReturnType<typeof setInterval> | undefined
 function recoverNostrOutbox(reason: string, force = false) {
   const account = accountStore.account?.publicKey
@@ -776,6 +778,8 @@ function observeNetwork(connected: boolean) {
   const restored = networkRecovery.observe(connected)
   if (!restored) return
   debugLogger.info('NOSTR', 'network_restored')
+  // Sockets opened on the previous network can stay half-open indefinitely.
+  nostrService.resetRelays(undefined, 'network_online')
   nostrService.recoverDMs('network_online')
   recoverNostrOutbox('network_online', true)
 }
@@ -804,11 +808,18 @@ onUnmounted(() => {
 onMounted(async () => {
   document.addEventListener('visibilitychange', markVisibleChatRead)
   keepRecoveryListener(CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-    if (isActive) {
-      void markVisibleChatRead()
-      nostrService.recoverDMs('app_resume')
-      void readNetworkStatus().then(() => recoverNostrOutbox('app_resume'))
+    if (!isActive) {
+      backgroundSince = Date.now()
+      return
     }
+    void markVisibleChatRead()
+    // A WebView frozen in the background never sees its relay sockets close.
+    // After a real suspension, reconnect instead of reusing them.
+    const suspendedMs = backgroundSince === undefined ? 0 : Date.now() - backgroundSince
+    backgroundSince = undefined
+    if (suspendedMs >= SUSPENDED_SOCKET_RESET_MS) nostrService.resetRelays(undefined, `app_resume_after_${Math.round(suspendedMs / 1000)}s`)
+    nostrService.recoverDMs('app_resume')
+    void readNetworkStatus().then(() => recoverNostrOutbox('app_resume'))
   }))
   keepRecoveryListener(Network.addListener('networkStatusChange', ({ connected }) => {
     observeNetwork(connected)
