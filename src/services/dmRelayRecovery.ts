@@ -120,6 +120,19 @@ export class DmRelayRecovery {
       this.connect(relay)
     }
   }
+  /** The pool's sockets were discarded (resume after suspension, network change,
+   * a relay that stopped answering). Reopen now instead of waiting for backoff;
+   * relays cooling down after an AUTH refusal keep their schedule. */
+  reconnect(reason: string, relays?: string[]) {
+    if (this.stopped) return
+    const wanted = relays?.map(relayKey)
+    for (const [relay, entry] of this.entries) {
+      if (wanted && !wanted.includes(relayKey(relay))) continue
+      if (entry.authCooldown && entry.timer !== undefined) continue
+      this.report(relay, 'reconnect', reason)
+      this.connect(relay)
+    }
+  }
   close() {
     this.stopped = true
     for (const entry of this.entries.values()) {

@@ -1,4 +1,5 @@
 import { AbstractSimplePool } from 'nostr-tools/abstract-pool'
+import { normalizeURL } from 'nostr-tools/utils'
 import { tracedRelaySocket } from './dmWireDiagnostics'
 import { RelayPublishGate } from './relayPublishGate'
 import { unpackNostrMessage } from './messageOrder'
@@ -270,12 +271,21 @@ export class NostrService {
       () => this.enabled && generation === this._inboundGeneration && account === this.account?.publicKey,
       async () => {
         const subscription = this._dmSub
-        const result = await this.pool.publish([relay], event, {
-          onauth: async template => {
-            if (!this.enabled || generation !== this._inboundGeneration || account !== this.account?.publicKey) throw new Error('NOSTR_SESSION_CHANGED')
-            return finalizeEvent(template, this.privateKeyBytes)
-          },
-        })[0]
+        let result: string
+        try {
+          result = await this.pool.publish([relay], event, {
+            onauth: async template => {
+              if (!this.enabled || generation !== this._inboundGeneration || account !== this.account?.publicKey) throw new Error('NOSTR_SESSION_CHANGED')
+              return finalizeEvent(template, this.privateKeyBytes)
+            },
+          })[0]
+        } catch (error) {
+          // An open socket that never answers is a dead connection the WebView
+          // has not noticed (typically after hours of suspension). Replace it,
+          // or every later publish and subscription on it times out as well.
+          if (/publish timed out/i.test(String((error as Error)?.message ?? error))) this.resetRelays([relay], 'publish_timeout')
+          throw error
+        }
         if (result.startsWith('connection failure:')) throw new Error(result)
         if (this.enabled && generation === this._inboundGeneration && account === this.account?.publicKey
           && subscription === this._dmSub) {
@@ -612,6 +622,29 @@ export class NostrService {
     void this._ensureInboundLedgerLoaded().then(() => {
       if (this.enabled && generation === this._dmStartGeneration) this._openDmSub(onMessage)
     })
+  }
+
+  private _relayResetAt = new Map<string, number>()
+
+  /** Discard pooled sockets and reopen the DM subscription on fresh ones.
+   * A socket left open while the WebView was frozen or the network changed can
+   * be half-open: the WebView still reports it open, but nothing arrives. Its
+   * REQ never gets EOSE and its EVENTs never get OK, and nostr-tools keeps using
+   * it until the app restarts. Pass no relays to replace every connection. */
+  resetRelays(relays: string[] | undefined, reason: string): void {
+    if (!this.enabled) return
+    const now = Date.now()
+    const targets = (relays ?? [...this.pool.listConnectionStatus().keys()]).filter(relay => {
+      const key = normalizeURL(relay)
+      // Several publishes can time out together; one replacement is enough.
+      if (now - (this._relayResetAt.get(key) ?? -Infinity) < 10_000) return false
+      this._relayResetAt.set(key, now)
+      return true
+    })
+    if (targets.length === 0) return
+    debugLogger.info('NOSTR', 'relay_connections_reset', `reason=${reason} relays=${targets.join(',')}`)
+    try { this.pool.close(targets) } catch (error) { debugLogger.warn('NOSTR', 'relay_reset_failed', String(error)) }
+    this._dmSub?.reconnect(reason, relays ? targets : undefined)
   }
 
   recoverDMs(reason: 'app_resume' | 'network_online' | 'periodic_5min'): void {

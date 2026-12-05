@@ -153,3 +153,34 @@ try {
  assert(io.calls.some(c=>c[2]===good))
 } finally {Date.now=realNow}
 console.log('PASS Oct22 FIFO retry: short recovery, cooling head, persistence, bounded backoff, independent peers')
+
+// A relay-accepted text without the recipient's receipt is republished with
+// backoff: the accepting relay may be unreachable for the recipient.
+{
+  const realNow=Date.now;let now=1792700000000
+  try {
+    Date.now=()=>now
+    __reset();io.disk=true;io.calls=[];io.send=async()=> 'nostr'
+    const s=fresh()
+    const unacked=await s.sendMessage(peer,'accepted but unread')
+    await s.markSent(unacked,peer,'nostr')
+    await s.retryPendingNostr('periodic')
+    assert.equal(io.calls.length,0,'no republish before the first two-minute window')
+    now+=120_000;await s.retryPendingNostr('periodic')
+    assert.deepEqual(io.calls.map(c=>c[2]),[unacked],'republished once after two minutes')
+    assert.equal(s.ackWaitingMap.get(unacked).unackedRetries,1)
+    assert.equal(s.messages.get(`conv_${peer}`).find(m=>m.id===unacked).status,'sent')
+    now+=120_000;await s.retryPendingNostr('periodic')
+    assert.equal(io.calls.length,1,'second republish waits four minutes')
+    now+=120_000;await s.retryPendingNostr('periodic')
+    assert.equal(io.calls.length,2)
+    const restarted=fresh();await restarted.load()
+    assert.equal(restarted.ackWaitingMap.get(unacked).unackedRetries,2,'backoff survives restart')
+    now+=8*60_000;await restarted.retryPendingNostr('startup')
+    assert.equal(io.calls.length,3,'restart keeps republishing an unacknowledged text')
+    await restarted.handleAck(unacked,peer)
+    now+=60*60_000;await restarted.retryPendingNostr('periodic')
+    assert.equal(io.calls.length,3,'the receipt ends republication')
+  } finally {Date.now=realNow}
+}
+console.log('PASS unacknowledged relay-accepted text: backoff republish, restart and receipt')

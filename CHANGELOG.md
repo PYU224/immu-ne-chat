@@ -1,3 +1,10 @@
+## 0.1.0-alpha.43 (2026-12-05)
+
+- Ship the Android background Nostr inbox script on Windows builds. `native/nostr/build.mjs` compared `process.argv[1]` with a `file:` URL path, which never matches on Windows, so `npm run build` silently skipped `dist/native-nostr.js` and every native relay frame failed. The build now always writes and checks the file, and CI fails when an APK lacks `assets/public/native-nostr.js`.
+- Replace relay sockets the WebView has not noticed are dead. A publish timeout discards that relay's connection and reopens its DM subscription at once; returning after 60 s or more in the background, or a network change, replaces every pooled connection.
+- Record why the native inbox fails (engine step, exception class and a short message) and stop treating one failed frame as a reason to reconnect, which replayed the same frame forever.
+- Republish relay-accepted texts that have no recipient receipt from the Nostr outbox with backoff (2 min doubling to 30 min), including after a restart. A relay may accept a text the recipient cannot read.
+
 ## 0.1.0-alpha.42 (2026-12-05)
 
 - Keep Nostr reception alive in the background. Nostr-only mode runs a `remoteMessaging` foreground service so the cached process is not frozen and keeps network access in Doze. The native inbox no longer stops when the Activity is destroyed, also runs in modes that combine Nostr with local routes, and holds a wake lock while a relay frame is verified, stored and notified.

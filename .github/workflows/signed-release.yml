@@ -145,6 +145,11 @@ jobs:
           fi
           APK_SIGNER="${APK_SIGNERS[${#APK_SIGNERS[@]}-1]}"
           "$APK_SIGNER" verify --verbose --print-certs "$SOURCE_APK"
+          # The background Nostr inbox cannot start without this asset.
+          if ! unzip -l "$SOURCE_APK" | grep -q 'assets/public/native-nostr.js$'; then
+            echo "assets/public/native-nostr.js is missing from the APK." >&2
+            exit 1
+          fi
 
           mkdir -p release
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
