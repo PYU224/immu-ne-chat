@@ -655,8 +655,10 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
     return
   }
   let notifyHere = !importedNostr
+  // The native inbox receives Nostr in every mode that allows the route, so the
+  // WebView and native receivers share one notification ledger.
   if (notifyHere && route === 'nostr' && Capacitor.getPlatform() === 'android' &&
-      transportPolicy.mode.value === 'nostr-only') {
+      transportPolicy.isAllowed('nostr')) {
     const result = await NativeLocal.claimNostrNotification({
       account: accountStore.publicKey, peer: msg.fromPubkey, mid: bleMessageId, content: msg.content,
     }).catch(() => ({ claimed: true }))

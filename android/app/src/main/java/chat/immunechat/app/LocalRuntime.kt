@@ -31,16 +31,29 @@ class LocalRuntime private constructor(private val context: Context) {
     private var sink: ((String,JSObject)->Unit)?=null
     private var foreground=false
     private var configuredByActivity=false
+    // A sticky NostrInboxService restart recreates the process without an Activity.
+    private var restoredByService=false
     private val nostrInbox = NostrInbox(context, ::acceptNostr)
-    private val nativeNostrEnabled get() = allowed("nostr") && !allowed("aware") && !allowed("ble")
+    // Any mode with the Nostr route receives natively while the WebView is paused.
+    // BLE modes keep the process alive with BleMeshForegroundService; Nostr-only
+    // mode has no radio service and needs NostrInboxService for the same reason.
+    private val nativeNostrEnabled get() = allowed("nostr")
+    private val nostrOnly get() = allowed("nostr") && !allowed("aware") && !allowed("ble")
 
     private fun refreshNostrInbox() {
         val urls = config.optJSONArray("inboxRelays") ?: JSONArray()
-        val enabled = configuredByActivity && owner?.get() != null && !foreground && nativeNostrEnabled
-        val relays = if (enabled) (0 until urls.length()).map { urls.optString(it) }
-            .filter { it.startsWith("wss://") }.distinct().take(3) else emptyList()
-        nostrInbox.update(self, relays)
+        val inboxRelays = (0 until urls.length()).map { urls.optString(it) }
+            .filter { it.startsWith("wss://") }.distinct().take(3)
+        val armed = (configuredByActivity || restoredByService) && self.isNotBlank() &&
+            nativeNostrEnabled && inboxRelays.isNotEmpty()
+        // The Activity being destroyed (e.g. swiped from recents) must not stop
+        // reception while the foreground service keeps the process alive.
+        nostrInbox.update(self, if (armed && !foreground) inboxRelays else emptyList())
+        if (armed && nostrOnly) NostrInboxService.start(context) else NostrInboxService.stop(context)
     }
+
+    /** Called by NostrInboxService on (re)start; the stored configuration is current. */
+    fun nostrServiceStarted() { handler.post { restoredByService = true; refreshNostrInbox() } }
 
     private fun blocked(peer: String): Boolean {
         val peers = config.optJSONArray("blocked") ?: return false

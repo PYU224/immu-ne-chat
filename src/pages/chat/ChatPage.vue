@@ -43,9 +43,10 @@
     </ion-header>
 
     <ion-content ref="contentRef" :keyboard-scroll="true">
-      <!-- 新着メッセージバッジ -->
+      <!-- 新着メッセージバッジ（スクロールしても画面下部に固定） -->
       <div
         v-if="hasNewMessages"
+        slot="fixed"
         class="new-msg-badge"
         @click="scrollToBottom(); hasNewMessages = false"
       > {{ t('ui.new_messages') }} </div>
@@ -201,7 +202,7 @@ import {
   sendOutline, attachOutline, downloadOutline,
   documentOutline, globeOutline, bluetoothOutline, wifiOutline,
 } from 'ionicons/icons'
-import { followChatBottom } from './chatScroll'
+import { followChatBottom, type ChatFollower } from './chatScroll'
 import { type ObjectDirective, ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
@@ -539,12 +540,13 @@ async function stopPendingMessage(msg: Message) {
   catch { (await toastController.create({ message: t('outbox.action_failed'), duration: 5000, color: 'warning' })).present() }
 }
 
-async function scrollToBottom(smooth = true) {
+/** An animated ion-content scroll targets the bottom measured when it starts and
+ * keeps writing scrollTop for 300 ms, undoing the follower's correction when a
+ * row grows meanwhile. Jump instead and let the follower track later growth. */
+async function scrollToBottom() {
   await nextTick()
-  try {
-    // ion-content の scrollToBottom API（Gemini提案通りの正攻法）
-    await contentRef.value?.$el?.scrollToBottom(smooth ? 300 : 0)
-  } catch { /* ignore */ }
+  if (follower) { follower.jumpToLatest(); return }
+  try { await contentRef.value?.$el?.scrollToBottom(0) } catch { /* ignore */ }
 }
 
 let attachmentSelectionBusy = false
@@ -829,31 +831,35 @@ function _downloadExport(content: string, filename: string) {
 
 const followingLatest = ref(true)
 const hasNewMessages = ref(false)
-let stopFollowing: (() => void) | undefined
+let follower: ChatFollower | undefined
 let viewGeneration = 0
 
 function detachScroll() {
   viewGeneration++
-  stopFollowing?.()
-  stopFollowing = undefined
+  follower?.stop()
+  follower = undefined
 }
 
-onIonViewDidEnter(async () => {
-  detachScroll()
+async function attachScroll() {
   const generation = viewGeneration
   await nextTick()
   const viewport = await contentRef.value?.$el?.getScrollElement()
-  if (generation !== viewGeneration || !viewport || !messageListRef.value) return
-  stopFollowing = followChatBottom(viewport, messageListRef.value, following => {
+  if (follower || generation !== viewGeneration || !viewport || !messageListRef.value) return
+  follower = followChatBottom(viewport, messageListRef.value, following => {
     followingLatest.value = following
     if (following) hasNewMessages.value = false
   })
-})
+}
+
+// Attach before the enter transition so the page never shows the oldest rows
+// first; DidEnter covers a first render whose scroll element was not ready yet.
+onIonViewWillEnter(() => { void attachScroll() })
+onIonViewDidEnter(() => { void attachScroll() })
 onIonViewWillLeave(detachScroll)
 
 watch(displayMessages, (newMsgs, oldMsgs) => {
   const lengthChanged = !oldMsgs || newMsgs.length > oldMsgs.length
-  if (lengthChanged && stopFollowing && !followingLatest.value) {
+  if (lengthChanged && follower && !followingLatest.value) {
     if (isMyMessage(newMsgs[newMsgs.length - 1])) scrollToBottom()
     else hasNewMessages.value = true
   }
@@ -966,6 +972,23 @@ onIonViewWillEnter(() => {
   background: var(--ion-background-color, #fff);
   border-bottom: 1px solid var(--ion-border-color, #eee);
   z-index: 10;
+}
+
+/* ── 新着バッジ（ion-content の fixed スロット） ── */
+.new-msg-badge {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 10;
+  padding: 6px 14px;
+  border-radius: 16px;
+  background: var(--ion-color-primary);
+  color: var(--ion-color-primary-contrast);
+  font-size: 0.8rem;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
 }
 
 /* ── メッセージ一覧 ── */
