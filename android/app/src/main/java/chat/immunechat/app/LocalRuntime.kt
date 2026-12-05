@@ -18,6 +18,10 @@ class LocalRuntime private constructor(private val context: Context) {
     companion object {
         @Volatile private var instance: LocalRuntime? = null
         @Synchronized fun get(context: Context): LocalRuntime = instance ?: LocalRuntime(context.applicationContext).also { instance=it }
+        /** A follow-up normally reports within a second; past this the data path takes over. */
+        private const val FOLLOWUP_WAIT_MS = 3_000L
+        /** Extra time for a text whose data path already reached TCP. */
+        private const val TCP_GRACE_MS = 3_000L
     }
     private val handler=Handler(Looper.getMainLooper())
     private val bleSendQueue = LocalSendQueue { SystemClock.elapsedRealtime() }
@@ -205,6 +209,12 @@ class LocalRuntime private constructor(private val context: Context) {
             if (engine === e && allowed("aware")) {
                 try { receive(peer, sealed, "aware_ready") }
                 catch (_: Exception) { diag("file_ready_followup_rejected") }
+            }
+        }
+        e.receiveTextFollowup = { peer, sealed ->
+            if (engine === e && allowed("aware")) {
+                try { receive(peer, sealed, "aware_text") }
+                catch (_: Exception) { diag("text_followup_rejected") }
             }
         }
         e.handshakeBleAvailable={ allowed("ble") }
@@ -410,6 +420,9 @@ class LocalRuntime private constructor(private val context: Context) {
                     if (self != account) { pendingReceipts.remove(id); return@post }
                     diag("text_receipt_attempt",mid,"attempt=$number route=$via sent=$ok")
                     if (ok) pendingReceipts.remove(id)
+                    else if (allowed("aware") && sendAckFollowup(peer,mid)) {
+                        diag("text_receipt_followup_queued",mid);pendingReceipts.remove(id)
+                    }
                     else if (allowed("aware") && engine?.hasPeer(peer)==true && sendAwareControl(peer,sealed)) {
                         diag("text_receipt_aware_scheduled",mid);pendingReceipts.remove(id)
                     } else if (number < 4) {
@@ -424,18 +437,27 @@ class LocalRuntime private constructor(private val context: Context) {
         }
         attempt(0)
     }
+    /** A receipt in one NAN follow-up; the data path costs seconds for a few bytes. */
+    private fun sendAckFollowup(peer:String,mid:String):Boolean {
+        val e=engine?:return false
+        val key=peerKey(peer)?:return false
+        if(!e.hasPeer(peer))return false
+        val frame=LocalCipher.seal(key,self,peer,JSONObject().put("t","ack").put("mid",mid).toString())
+        return e.sendTextFollowup(peer,self,frame,"ack_$mid") { ok -> if(!ok)diag("text_receipt_followup_failed",mid) }
+    }
     private fun receive(peer:String,sealed:String,route:String,address:String?=null) {
         val key=peerKey(peer)?:return
         val body=JSONObject(LocalCipher.open(key,peer,self,sealed))
         val t=body.getString("t")
         if (route == "aware_ready") require(t == "ready")
+        if (route == "aware_text") require(t == "text" || t == "ack")
         val mid=body.optString("mid")
         if(t=="text") {
             require(mid.matches(Regex("[A-Za-z0-9_.:-]{1,96}")))
             val text=body.getString("text")
             require(text.toByteArray().size<=LocalCipher.MAX_TEXT_BYTES&&!text.startsWith("__IMG__")&&!text.startsWith("__FILE__"))
             val id="text:$peer:$mid"
-            val fresh=store.put(id,JSONObject().put("name","localText").put("data",JSONObject().put("fromPubkey",peer).put("content",text).put("mid",mid).put("ts",System.currentTimeMillis()).put("transport",if(route=="aware")"wifiaware" else "ble").put("nativeReceipt",true)))
+            val fresh=store.put(id,JSONObject().put("name","localText").put("data",JSONObject().put("fromPubkey",peer).put("content",text).put("mid",mid).put("ts",System.currentTimeMillis()).put("transport",if(route.startsWith("aware"))"wifiaware" else "ble").put("nativeReceipt",true)))
             // The request ID is inside the authenticated text envelope. Remove
             // only this attempt; another pending message from the peer survives.
             val request=body.optString("requestId")
@@ -618,73 +640,134 @@ class LocalRuntime private constructor(private val context: Context) {
             val gid=UUID.randomUUID().toString()
             require(text.toByteArray().size<=LocalCipher.MAX_TEXT_BYTES&&!text.startsWith("__IMG__")&&!text.startsWith("__FILE__"))
             val sealed=controlCipher(peer,JSONObject().put("t","text").put("mid",mid).put("text",text).put("requestId",requestId))
-            val budget=TextSendBudget({SystemClock.elapsedRealtime()},allowed("ble")&&sealed.toByteArray().size<=4096)
+            // Route order for a text (measured on a Pixel 6a and a XIG03 at 0-1 m):
+            //   1. a ready BLE link: about 0.1 s per write;
+            //   2. one NAN follow-up when the sealed text fits 255 bytes: under a second;
+            //   3. a NAN data path: about five seconds of setup, kept for long texts
+            //      and peers that neither of the above reaches.
+            // Files keep the data path; they are sent through sendAttachment, not here.
+            val bleSized=sealed.toByteArray().size<=4096
+            var budget:TextSendBudget?=null
             var expiry:Runnable?=null
             var transferEngine:WifiAwareEngine?=null
             fun clear() { expiry?.let{handler.removeCallbacks(it)};negotiations.remove(mid);readyGate.remove(requestId) }
+            fun cancelTransfer() { transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false))) }
             fun fallback() {
-                if(!active.get() || !budget.finish())return
+                val b=budget?:return
+                if(!active.get() || !b.finish())return
                 val attemptedAware = negotiations.containsKey(mid)
                 clear()
-                transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
+                cancelTransfer()
                 if(account!=self){call.reject("account changed");return}
                 if(attemptedAware)textRoutes.failed(peer)
-                diag("text_ble_fallback",mid,"budgetExpired=${budget.expired()}")
+                diag("text_ble_fallback",mid,"budgetExpired=${b.expired()}")
                 // Queue the text before cancellation so cleanup cannot hold delivery hostage.
-                val queued=allowed("ble") && sealed.toByteArray().size<=4096 && queueBle(peer,sealed,"text:$mid", current = { active.get() }) { sent ->
+                val queued=allowed("ble") && bleSized && queueBle(peer,sealed,"text:$mid", current = { active.get() }) { sent ->
                     if(sent)call.resolve(JSObject().put("route","ble")) else call.reject("local message pending")
                 }
                 if(!queued)call.reject("local message pending")
                 if(transferEngine!=null)sendControl(peer,JSONObject().put("t","cancel").put("gid",gid))
             }
-            abort = { if(budget.finish()){clear();transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false))) } }
+            abort = { if(budget?.finish()!=false){clear();cancelTransfer()} }
             activeTextSends[sendKey] = {
-                budget.finish()
+                budget?.finish()
                 clear()
-                transferEngine?.cancelFile(NativeCall(JSONObject().put("peerId",peer).put("gid",gid).put("notifyPeer",false)))
+                cancelTransfer()
                 call.reject("MESSAGE_CANCELLED")
                 diag("text_send_cancelled", mid)
             }
-            if(!allowed("aware")){fallback();return@post}
-            if(budget.bleEligible && textRoutes.preferBle(peer)) {
-                diag("text_route_cooldown",mid,"route=ble reason=recent_nan_failure")
-                fallback();return@post
-            }
-            if(sealed.toByteArray().size<=4096 && engine?.hasPeer(peer)!=true && allowed("ble")) {
-                if(foreground){startAware();sendControl(peer,JSONObject().put("t","wake"))}
-                fallback();return@post
-            }
-            negotiations[mid]=Pair(peer,budget.deadline)
-            readyGate.begin(requestId,peer,budget.deadline)
-            startAware()
-            wakeLock.acquire(120_000)
-            sendControl(peer,JSONObject().put("t","wake").put("mid",requestId))
-            diag("text_waiting_peer_ready",mid,"request=$requestId bleBudgetMs=${if(budget.bleEligible)TextSendBudget.BLE_WAIT_MS else -1}")
-            if(budget.bleEligible) {
-                expiry=Runnable { fallback() }
-                handler.postDelayed(expiry!!,(budget.deadline-SystemClock.elapsedRealtime()).coerceAtLeast(0))
-            }
-            fun attempt() {
-                if(!active.get() || budget.finished)return
-                if(account!=self || !allowed("aware") || budget.expired()){fallback();return}
-                if(engine?.hasPeer(peer)==true&&readyGate.ready(requestId,peer,SystemClock.elapsedRealtime())){
-                    readyGate.remove(requestId)
-                    val args=JSONObject().put("peerId",peer).put("gid",gid).put("messageId",mid).put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4").put("mimeType","application/x-immunechat-text-v4").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))
-                    transferEngine=engine
-                    try {
-                        engine!!.sendFile(NativeCall(args,{
-                            handler.post {
-                                if(budget.finish()){
-                                    clear()
-                                    if(account==self){textRoutes.succeeded(peer);call.resolve(JSObject().put("route","aware"))}
-                                    else call.reject("account changed")
+            fun dataPath(bleFailed:Boolean) {
+                if(!active.get())return
+                if(account!=self){call.reject("account changed");return}
+                // After a failed BLE write, do not cut the data path short to retry BLE.
+                val b=TextSendBudget({SystemClock.elapsedRealtime()},allowed("ble")&&bleSized&&!bleFailed)
+                budget=b
+                if(!allowed("aware")){fallback();return}
+                if(b.bleEligible && textRoutes.preferBle(peer)) {
+                    diag("text_route_cooldown",mid,"route=ble reason=recent_nan_failure")
+                    fallback();return
+                }
+                if(bleSized && engine?.hasPeer(peer)!=true && allowed("ble")) {
+                    if(foreground){startAware();sendControl(peer,JSONObject().put("t","wake"))}
+                    fallback();return
+                }
+                negotiations[mid]=Pair(peer,b.deadline)
+                readyGate.begin(requestId,peer,b.deadline)
+                startAware()
+                wakeLock.acquire(120_000)
+                sendControl(peer,JSONObject().put("t","wake").put("mid",requestId))
+                diag("text_waiting_peer_ready",mid,"request=$requestId bleBudgetMs=${if(b.bleEligible)TextSendBudget.BLE_WAIT_MS else -1}")
+                if(b.bleEligible) {
+                    val graceEnds=b.deadline+TCP_GRACE_MS
+                    expiry=object:Runnable { override fun run() {
+                        // The text is already crossing TCP; cancelling now only sends it twice.
+                        if(transferEngine?.fileTransferConnected(gid)==true && SystemClock.elapsedRealtime()<graceEnds) {
+                            diag("text_budget_extended",mid,"reason=tcp_connected")
+                            handler.postDelayed(this,250);return
+                        }
+                        fallback()
+                    } }
+                    handler.postDelayed(expiry!!,(b.deadline-SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                }
+                fun attempt() {
+                    if(!active.get() || b.finished)return
+                    if(account!=self || !allowed("aware") || b.expired()){fallback();return}
+                    if(engine?.hasPeer(peer)==true&&readyGate.ready(requestId,peer,SystemClock.elapsedRealtime())){
+                        readyGate.remove(requestId)
+                        val args=JSONObject().put("peerId",peer).put("gid",gid).put("messageId",mid).put("srcPubkey",self).put("psk",psk(peer)).put("fileName","local-v4").put("mimeType","application/x-immunechat-text-v4").put("data",Base64.getEncoder().encodeToString(sealed.toByteArray()))
+                        transferEngine=engine
+                        try {
+                            engine!!.sendFile(NativeCall(args,{
+                                handler.post {
+                                    if(b.finish()){
+                                        clear()
+                                        if(account==self){textRoutes.succeeded(peer);call.resolve(JSObject().put("route","aware"))}
+                                        else call.reject("account changed")
+                                    }
                                 }
-                            }
-                        },{handler.post { fallback() }}))
-                    } catch(_:Exception) { fallback() }
-                }else handler.postDelayed({attempt()},300)
+                            },{handler.post { fallback() }}))
+                        } catch(_:Exception) { fallback() }
+                    }else handler.postDelayed({attempt()},300)
+                }
+                attempt()
             }
-            attempt()
+            fun followup(bleFailed:Boolean) {
+                if(!active.get())return
+                if(account!=self){call.reject("account changed");return}
+                val e=engine
+                val key=peerKey(peer)
+                // The follow-up frame has no room for the request ID or replay nonce; a
+                // text is idempotent by mid, and the receiver accepts only text and receipts.
+                val frame=if(key==null || !allowed("aware") || e?.hasPeer(peer)!=true) null
+                    else LocalCipher.seal(key,self,peer,JSONObject().put("t","text").put("mid",mid).put("text",text).toString())
+                if(frame==null || !LocalReadyFrame.fits(frame)){dataPath(bleFailed);return}
+                val settled=java.util.concurrent.atomic.AtomicBoolean(false)
+                val timeout=Runnable {
+                    if(settled.compareAndSet(false,true)){diag("text_followup_timeout",mid);dataPath(bleFailed)}
+                }
+                val queued=e!!.sendTextFollowup(peer,self,frame,mid) { ok -> handler.post {
+                    if(!settled.compareAndSet(false,true))return@post
+                    handler.removeCallbacks(timeout)
+                    diag("text_followup_completed",mid,"sent=$ok")
+                    if(!active.get())return@post
+                    if(account!=self)call.reject("account changed")
+                    else if(ok)call.resolve(JSObject().put("route","aware"))
+                    else dataPath(bleFailed)
+                } }
+                if(!queued){settled.set(true);dataPath(bleFailed);return}
+                diag("text_followup_queued",mid,"bleFailed=$bleFailed")
+                handler.postDelayed(timeout,FOLLOWUP_WAIT_MS)
+            }
+            val bleReady=allowed("ble") && bleSized &&
+                BleMeshService.getOrCreate(context).getAllAddressesForPubkey(peer).isNotEmpty()
+            if(!bleReady){followup(false);return@post}
+            diag("text_ble_first",mid)
+            val queued=queueBle(peer,sealed,"text:$mid", current = { active.get() }) { sent ->
+                if(!active.get())return@queueBle
+                if(sent)call.resolve(JSObject().put("route","ble"))
+                else {diag("text_ble_first_failed",mid);followup(true)}
+            }
+            if(!queued)followup(true)
         }catch(e:Exception){abort?.invoke();reject(e.message?:"local send failed")}
     } }
     private fun fileRequest(args:JSONObject)=JSONObject().put("t","file").put("readyFollowup",true).put("gid",args.getString("gid"))

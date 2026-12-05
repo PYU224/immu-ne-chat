@@ -1,3 +1,10 @@
+## 0.1.0-alpha.44 (2026-12-05)
+
+- Send short local texts without a Wi-Fi Aware data path. On two phones 0-1 m apart a text took 5.6-6.4 s because every text first set up a data path (about five seconds), while one BLE write takes about 0.1 s. A text now goes over a ready BLE link first, then as one authenticated NAN follow-up when it fits 255 bytes (about 43 Japanese characters), and only then over a data path. Files and long texts keep the data path.
+- Let a text whose data path already reached TCP finish for up to 3 more seconds instead of cancelling it at the 5 s budget and sending it again over BLE.
+- Return receipts as one NAN follow-up when BLE cannot carry them, instead of a data path.
+- Cache conversation keys and skip identical native configuration before each send, instead of an ECDH per contact on every message.
+
 ## 0.1.0-alpha.43 (2026-12-05)
 
 - Ship the Android background Nostr inbox script on Windows builds. `native/nostr/build.mjs` compared `process.argv[1]` with a `file:` URL path, which never matches on Windows, so `npm run build` silently skipped `dist/native-nostr.js` and every native relay frame failed. The build now always writes and checks the file, and CI fails when an APK lacks `assets/public/native-nostr.js`.
