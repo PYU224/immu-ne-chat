@@ -273,6 +273,9 @@ class WifiAwarePlugin : Plugin() {
     @PluginMethod
     fun stopSession(call: PluginCall) { runtime.invoke("stopSession", wrap(call)) }
     @PluginMethod
+    fun claimNostrNotification(call: PluginCall) = runtime.claimNostrNotification(wrap(call))
+
+    @PluginMethod
     fun configureLocal(call: PluginCall) = runtime.configure(wrap(call))
     @PluginMethod
     fun sendLocalText(call: PluginCall) = runtime.sendText(wrap(call))

@@ -1,3 +1,7 @@
+## 0.1.0-alpha.40 (2026-12-04)
+
+- Receive ordinary Nostr texts while the Activity is in the background in Nostr-only mode. The Android receiver verifies gift wraps, stores accepted texts in the encrypted local inbox, and posts the existing message notification.
+
 ## 0.1.0-alpha.39 (2026-12-02)
 
 - Schedule Android Nostr DM reconnect deadlines on the native looper alongside the WebView fallback. The first callback retries once with the existing backoff.

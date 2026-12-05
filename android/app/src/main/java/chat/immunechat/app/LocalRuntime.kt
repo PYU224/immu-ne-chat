@@ -30,6 +30,60 @@ class LocalRuntime private constructor(private val context: Context) {
     private var owner: WeakReference<Any>?=null
     private var sink: ((String,JSObject)->Unit)?=null
     private var foreground=false
+    private var configuredByActivity=false
+    private val nostrInbox = NostrInbox(context, ::acceptNostr)
+    private val nativeNostrEnabled get() = allowed("nostr") && !allowed("aware") && !allowed("ble")
+
+    private fun refreshNostrInbox() {
+        val urls = config.optJSONArray("inboxRelays") ?: JSONArray()
+        val enabled = configuredByActivity && owner?.get() != null && !foreground && nativeNostrEnabled
+        val relays = if (enabled) (0 until urls.length()).map { urls.optString(it) }
+            .filter { it.startsWith("wss://") }.distinct().take(3) else emptyList()
+        nostrInbox.update(self, relays)
+    }
+
+    private fun blocked(peer: String): Boolean {
+        val peers = config.optJSONArray("blocked") ?: return false
+        return (0 until peers.length()).any { peers.optString(it) == peer }
+    }
+
+    private fun acceptNostr(account: String, message: JSONObject) {
+        val peer = message.getString("fromPubkey")
+        if (foreground || account != self || !nativeNostrEnabled || blocked(peer)) return
+        val mid = message.getString("mid")
+        val data = message.put("transport", "nostr").put("nativeNostrAccount", account)
+        try {
+            if (store.put("text:$peer:$mid", JSONObject().put("name", "localText").put("data", data))) {
+                BackgroundDiagnostics.record(context, "native_text_saved", "nostr", mid)
+                MessageNotifier.notifyNewMessage(context, peer, "nostr", mid, data.getString("content"), backgroundConfirmed = true)
+                sink?.invoke("localEventsAvailable", JSObject())
+            }
+        } catch (e: Exception) {
+            BackgroundDiagnostics.record(context, "native_inbox_save_failed", "nostr", mid, e.javaClass.simpleName)
+        }
+    }
+
+    /** Serializes native and WebView notification decisions on the same ledger.
+     * The WebView calls this only after durable history insertion. */
+    fun claimNostrNotification(call: NativeCall) { handler.post {
+        try {
+            val peer = call.data.getString("peer")
+            val mid = call.data.getString("mid")
+            val current = self == call.data.getString("account")
+            val claimed = when {
+                !current || blocked(peer) -> false
+                !nativeNostrEnabled -> true
+                !store.remember("text:$peer:$mid") -> false
+                !foreground -> {
+                    MessageNotifier.notifyNewMessage(context, peer, "nostr", mid, call.data.getString("content"), backgroundConfirmed = true)
+                    false
+                }
+                else -> true
+            }
+            call.resolve(JSObject().put("claimed", claimed))
+        } catch (e: Exception) { call.reject("notification ownership unavailable") }
+    } }
+
     @Volatile private var engine: WifiAwareEngine?=null
     private var lastUse=0L
     private val wakeLock=(context.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ImmuneChat:local-transfer").apply { setReferenceCounted(false) }
@@ -89,7 +143,7 @@ class LocalRuntime private constructor(private val context: Context) {
     }
     fun attach(owner:Any, sink:(String,JSObject)->Unit) { this.owner=WeakReference(owner);this.sink=sink }
     fun detach(owner:Any) { if(this.owner?.get()===owner){this.owner=null;sink=null;setForeground(false)} }
-    fun setForeground(value:Boolean) { handler.post { foreground=value;traceDiscovery(engine,if(value) "resume" else "pause");if(value&&allowed("aware")) startAware();if(value)sink?.invoke("localEventsAvailable",JSObject());scheduleTick() } }
+    fun setForeground(value:Boolean) { handler.post { foreground=value;refreshNostrInbox();traceDiscovery(engine,if(value) "resume" else "pause");if(value&&allowed("aware")) startAware();if(value)sink?.invoke("localEventsAvailable",JSObject());scheduleTick() } }
     fun configure(call:NativeCall) { handler.post {
         try {
             val next=call.data
@@ -99,6 +153,8 @@ class LocalRuntime private constructor(private val context: Context) {
             if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) textRoutes.clear()
             if (self != next.optString("pubkey") || next.optJSONObject("enabled")?.optBoolean("aware") != true) { wakeReplies.clear(); negotiations.clear() }
             store.configure(next);config=JSONObject(next.toString())
+            configuredByActivity=true
+            refreshNostrInbox()
             if(!allowed("aware")){stopAware();offers.clear();sending.values.toList().forEach { it.call.reject("NAN disabled") };sending.clear()}
             if(!allowed("ble")) BleMeshService.getOrCreate(context).stop()
             if(!allowed("ble")&&!allowed("aware")) BleMeshForegroundService.stop(context)
