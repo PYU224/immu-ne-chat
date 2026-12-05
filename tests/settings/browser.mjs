@@ -58,29 +58,71 @@ try {
   })
   assert.equal(counts.afterRetry,2)
   // Cold entry starts with empty history, followed by a late attachment resize.
+  // Scroll anchoring stays enabled, as in ion-content.
   await page.evaluate(async () => {
     const viewport = document.createElement('div')
-    viewport.style.cssText = 'height:180px;overflow:auto;overflow-anchor:none'
+    viewport.style.cssText = 'height:180px;overflow:auto'
     const history = document.createElement('div')
     viewport.append(history)
     document.body.append(viewport)
-    const stop = window.followChatBottom(viewport, history, () => {})
+    const follower = window.followChatBottom(viewport, history, () => {})
     const paint = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+    const gap = () => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
     for (const height of [1200, 1800]) {
       history.style.height = height + 'px'
       await paint()
       if (viewport.scrollTop !== height - 180) throw new Error('lost bottom after history resize')
     }
+    // The reader scrolls up with real input; late media must not move them.
+    viewport.dispatchEvent(new WheelEvent('wheel'))
     viewport.scrollTop = 300
     await paint()
     history.style.height = '2400px'
     await paint()
     if (viewport.scrollTop !== 300) throw new Error('moved reader during late media load')
-    stop()
-    const leave = window.followChatBottom(viewport, history, () => {})
+    follower.stop()
+    const reopened = window.followChatBottom(viewport, history, () => {})
     if (viewport.scrollTop !== 2220) throw new Error('cached view failed to reopen at bottom')
-    leave()
+    reopened.stop()
     viewport.remove()
+
+    // A row above the viewport moves to the end (re-sort). Anchoring lowers
+    // scrollTop without user input; that used to stop following one row early.
+    const list = document.createElement('div')
+    const rows = document.createElement('div')
+    list.style.cssText = 'height:300px;overflow:auto'
+    list.append(rows)
+    document.body.append(list)
+    for (let i = 0; i < 30; i++) {
+      const row = document.createElement('div')
+      row.style.height = '60px'
+      row.textContent = 'm' + i
+      rows.append(row)
+    }
+    let following = true
+    const chat = window.followChatBottom(list, rows, value => { following = value })
+    await paint()
+    rows.append(rows.children[25])
+    await paint(); await paint()
+    if (!following || gap() > 2) throw new Error('anchoring re-sort stopped following: gap=' + gap())
+    // A row growing after the latest also stays visible.
+    rows.lastElementChild.style.height = '200px'
+    await paint()
+    if (!following || gap() > 2) throw new Error('late growth of the latest row lost bottom')
+    // jumpToLatest resumes after the reader scrolled away.
+    list.dispatchEvent(new TouchEvent('touchstart'))
+    list.scrollTop = 0
+    list.dispatchEvent(new TouchEvent('touchend'))
+    await paint()
+    if (following) throw new Error('touch scroll did not stop following')
+    chat.jumpToLatest()
+    const added = document.createElement('div')
+    added.style.height = '120px'
+    rows.append(added)
+    await paint()
+    if (!following || gap() > 2) throw new Error('jumpToLatest did not resume following')
+    chat.stop()
+    list.remove()
   })
   assert.deepEqual(errors,[])
   console.log('PASS Chromium: real retry/cancel timers, persisted light/dark overrides and live system-theme changes')

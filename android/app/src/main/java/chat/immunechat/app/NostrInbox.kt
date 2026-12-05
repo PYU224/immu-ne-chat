@@ -3,6 +3,7 @@ package chat.immunechat.app
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.javascriptengine.JavaScriptIsolate
 import androidx.javascriptengine.JavaScriptSandbox
 import chat.immunechat.blemesh.BackgroundDiagnostics
@@ -16,6 +17,7 @@ import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A paused Activity can lose WebView timers and JS socket callbacks. The native
  * transport owns only the background subscription, while the process is alive. */
@@ -28,6 +30,10 @@ internal class NostrInbox(
     private val client = OkHttpClient.Builder().pingInterval(60, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).build()
     private val random = SecureRandom()
+    // A relay frame can wake the CPU in Doze; hold it until the text is stored and notified.
+    private val frameWakeLock = (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ImmuneChat:nostr-inbox").apply { setReferenceCounted(false) }
+    private val framesInFlight = AtomicInteger()
     private data class Config(val account: String, val relays: List<String>)
     private class Session(val config: Config, val earliest: Long)
     @Volatile private var session: Session? = null
@@ -137,6 +143,9 @@ internal class NostrInbox(
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (session !== s || text.length > 384 * 1024) return
+                // Engine start-up is bounded by 15 s + 2 * 10 s; each evaluation by 10 s.
+                framesInFlight.incrementAndGet()
+                frameWakeLock.acquire(60_000)
                 worker.submit {
                     if (session !== s || sockets[relay] !== webSocket) return@submit
                     try {
@@ -182,7 +191,12 @@ internal class NostrInbox(
                         log("frame_failed")
                         retry(webSocket)
                     }
-                }.get()
+                }.also {
+                    try { it.get() } finally {
+                        // accept() is posted to the main looper; let it run before sleeping.
+                        main.post { if (framesInFlight.decrementAndGet() == 0 && frameWakeLock.isHeld) frameWakeLock.release() }
+                    }
+                }
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 worker.execute { retry(webSocket) }

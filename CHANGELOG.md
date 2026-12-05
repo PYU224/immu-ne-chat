@@ -1,3 +1,8 @@
+## 0.1.0-alpha.42 (2026-12-05)
+
+- Keep Nostr reception alive in the background. Nostr-only mode runs a `remoteMessaging` foreground service so the cached process is not frozen and keeps network access in Doze. The native inbox no longer stops when the Activity is destroyed, also runs in modes that combine Nostr with local routes, and holds a wake lock while a relay frame is verified, stored and notified.
+- Keep chats on the latest message when the browser moves the scroll position by itself (scroll anchoring, re-sorted rows). Only touch, wheel, mouse and key input stop following. Sending and the new-message badge jump to the latest row instead of a 300 ms animation that undid later growth, and the badge stays fixed above the input.
+
 ## 0.1.0-alpha.41 (2026-12-05)
 
 - Open chats at the latest message after the Ionic view becomes visible. Follow late history and attachment layout changes until the reader scrolls up.
