@@ -109,3 +109,7 @@ tests/kotlin/.work/
 tests/social/bundle.mjs
 tests/kotlin/.work/
 tests/transport-policy/bundle.mjs
+tests/attachment-crypto/bundle.mjs
+tests/aware-lifecycle/bundle.mjs
+tests/nostr/bundle.mjs
+tests/transport-policy/ble-send-bundle.mjs
