@@ -9,11 +9,12 @@ const result = await build({stdin:{contents:`
   import {useSettingsStore} from './src/stores/settings';
   import {createPinia} from 'pinia';
   import {watchTheme} from './src/services/theme';
+  import {followChatBottom} from './src/pages/chat/chatScroll';
   import {DmRelayRecovery} from './src/services/dmRelayRecovery';
   (async()=>{
     const store=useSettingsStore(createPinia());await store.init();
     watchTheme(()=>store.settings.theme);
-    Object.assign(window,{testStore:store,DmRelayRecovery,ready:true});
+    Object.assign(window,{testStore:store,DmRelayRecovery,followChatBottom,ready:true});
   })();`,resolveDir:process.cwd(),loader:'ts'},bundle:true,format:'iife',platform:'browser',write:false,plugins:[boundaries(true)]})
 let css = await readFile('src/assets/theme/variables.css','utf8')
 for (const file of ['src/pages/chat/ChatPage.vue','src/pages/TabsPage.vue']) {
@@ -56,6 +57,31 @@ try {
     return {afterRetry}
   })
   assert.equal(counts.afterRetry,2)
+  // Cold entry starts with empty history, followed by a late attachment resize.
+  await page.evaluate(async () => {
+    const viewport = document.createElement('div')
+    viewport.style.cssText = 'height:180px;overflow:auto;overflow-anchor:none'
+    const history = document.createElement('div')
+    viewport.append(history)
+    document.body.append(viewport)
+    const stop = window.followChatBottom(viewport, history, () => {})
+    const paint = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+    for (const height of [1200, 1800]) {
+      history.style.height = height + 'px'
+      await paint()
+      if (viewport.scrollTop !== height - 180) throw new Error('lost bottom after history resize')
+    }
+    viewport.scrollTop = 300
+    await paint()
+    history.style.height = '2400px'
+    await paint()
+    if (viewport.scrollTop !== 300) throw new Error('moved reader during late media load')
+    stop()
+    const leave = window.followChatBottom(viewport, history, () => {})
+    if (viewport.scrollTop !== 2220) throw new Error('cached view failed to reopen at bottom')
+    leave()
+    viewport.remove()
+  })
   assert.deepEqual(errors,[])
   console.log('PASS Chromium: real retry/cancel timers, persisted light/dark overrides and live system-theme changes')
 } finally { await browser.close() }

@@ -42,7 +42,7 @@
       </div>
     </ion-header>
 
-    <ion-content ref="contentRef" :scroll-events="true" :keyboard-scroll="true" @ionScroll="onScroll">
+    <ion-content ref="contentRef" :keyboard-scroll="true">
       <!-- 新着メッセージバッジ -->
       <div
         v-if="hasNewMessages"
@@ -50,7 +50,7 @@
         @click="scrollToBottom(); hasNewMessages = false"
       > {{ t('ui.new_messages') }} </div>
 
-      <div class="messages-container">
+      <div ref="messageListRef" class="messages-container">
         <div
           v-for="msg in displayMessages"
           :key="msg.id"
@@ -195,12 +195,13 @@ import {
   IonPage, IonHeader, IonToolbar, IonTitle, IonContent, IonFooter,
   IonButtons, IonButton, IonBackButton, IonTextarea, IonChip,
   IonIcon, IonLabel, IonAvatar, IonActionSheet, IonModal, IonProgressBar,
-  toastController, actionSheetController, alertController, onIonViewWillEnter,
+  toastController, actionSheetController, alertController, onIonViewWillEnter, onIonViewDidEnter, onIonViewWillLeave,
 } from '@ionic/vue'
 import {
   sendOutline, attachOutline, downloadOutline,
   documentOutline, globeOutline, bluetoothOutline, wifiOutline,
 } from 'ionicons/icons'
+import { followChatBottom } from './chatScroll'
 import { type ObjectDirective, ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
@@ -235,6 +236,7 @@ const accountStore = useAccountStore()
 const conversationsStore = useConversationsStore()
 const settingsStore = useSettingsStore()
 const contentRef = ref()
+const messageListRef = ref<HTMLElement>()
 const inputText = ref('')
 const showExportMenu = ref(false)
 const previewImage = ref('')
@@ -293,10 +295,6 @@ async function loadOgpForMessage(msg: Message, manual = false) {
   const next = new Map(ogpMap.value)
   next.set(msg.id, ogps)
   ogpMap.value = next
-  // OGP読み込みでメッセージ高さが変わるため、最下部付近なら再スクロール
-  if (isNearBottom.value) {
-    nextTick(() => scrollToBottom())
-  }
 }
 
 // トランスポート状態は useTransport から取得
@@ -829,35 +827,35 @@ function _downloadExport(content: string, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-// 新着メッセージ時: 最下部付近なら自動スクロール、そうでなければ「新着」バッジ表示
-const isNearBottom = ref(true)
+const followingLatest = ref(true)
 const hasNewMessages = ref(false)
+let stopFollowing: (() => void) | undefined
+let viewGeneration = 0
 
-// ionScrollイベントはev.detail.scrollTopを持つ
-// getScrollElement()で正確な底部までの距離を計算
-function onScroll(_ev: any) {
-  const el = contentRef.value?.$el
-  if (!el) return
-  el.getScrollElement().then((scrollEl: HTMLElement) => {
-    const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight
-    // 閾値300px（メッセージ1〜2件分）
-    isNearBottom.value = dist < 300
-    if (isNearBottom.value) hasNewMessages.value = false
-  }).catch(() => {})
+function detachScroll() {
+  viewGeneration++
+  stopFollowing?.()
+  stopFollowing = undefined
 }
+
+onIonViewDidEnter(async () => {
+  detachScroll()
+  const generation = viewGeneration
+  await nextTick()
+  const viewport = await contentRef.value?.$el?.getScrollElement()
+  if (generation !== viewGeneration || !viewport || !messageListRef.value) return
+  stopFollowing = followChatBottom(viewport, messageListRef.value, following => {
+    followingLatest.value = following
+    if (following) hasNewMessages.value = false
+  })
+})
+onIonViewWillLeave(detachScroll)
 
 watch(displayMessages, (newMsgs, oldMsgs) => {
   const lengthChanged = !oldMsgs || newMsgs.length > oldMsgs.length
-  if (lengthChanged) {
-    const added = newMsgs[newMsgs.length - 1]
-    const isMine = added ? isMyMessage(added) : false
-    if (isMine || isNearBottom.value) {
-      // 自分の送信 or 最下部付近 → 自動スクロール
-      scrollToBottom()
-    } else {
-      // 上にスクロール中 → バッジ表示
-      hasNewMessages.value = true
-    }
+  if (lengthChanged && stopFollowing && !followingLatest.value) {
+    if (isMyMessage(newMsgs[newMsgs.length - 1])) scrollToBottom()
+    else hasNewMessages.value = true
   }
   // OGP: 長さ変化に関わらず未処理メッセージをチェック（送信側も含む）
   newMsgs.forEach((msg: any) => {
@@ -866,26 +864,14 @@ watch(displayMessages, (newMsgs, oldMsgs) => {
 })
 
 onUnmounted(() => {
+  detachScroll()
   window.dispatchEvent(new CustomEvent('immunechat:closed', { detail: { pubkey: peerPubkey.value } }))
   // bleMessaging.onMessage は App.vue が管理しているため、ここでは変更しない
   // （undefined にすると App.vue の handleBleMessage チェーンが切れる）
 })
 
-onMounted(async () => {
-
-  // NOTE: bleMessaging.onMessage はApp.vueが一元管理する。
-  // ここでonMessageを上書きするとonUnmounted時に undefined になり、
-  // App.vueのhandleBleMessageチェーンが永続的に切れるため行わない。
-  // ChatPageはconversationsStore.getMessages()をリアクティブに監視するだけでよい。
-  await nextTick()
-  scrollToBottom(false)  // 初回は即座にスクロール
-  // 既存メッセージのOGP取得
-  // 初期表示: OGP取得完了後にスクロール位置を最下部に補正
-  await Promise.allSettled(displayMessages.value.map((msg: any) => loadOgpForMessage(msg)))
-  await nextTick()
-  scrollToBottom()
-  isNearBottom.value = true
-
+onMounted(() => {
+  displayMessages.value.forEach(msg => { void loadOgpForMessage(msg) })
 })
 
 let profileLookup: Promise<void> | undefined
