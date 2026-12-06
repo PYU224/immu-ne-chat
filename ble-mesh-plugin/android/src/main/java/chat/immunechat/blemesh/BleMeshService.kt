@@ -2495,6 +2495,9 @@ class BleMeshService(private val context: Context) {
         return ok
     }
 
+    /** Whether the Bluetooth radio is on; the transport policy alone does not say so. */
+    fun radioOn(): Boolean = bluetoothAdapter.isEnabled
+
     fun sendToPubkey(dstPubkey: String, msg: MeshMessage): Boolean {
         val addresses = pubkeyToAddresses[dstPubkey]
             ?.filter { readyClientAddresses.contains(it) }

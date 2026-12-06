@@ -22,6 +22,8 @@ class LocalRuntime private constructor(private val context: Context) {
         private const val FOLLOWUP_WAIT_MS = 3_000L
         /** Extra time for a text whose data path already reached TCP. */
         private const val TCP_GRACE_MS = 3_000L
+        /** Envelope types accepted in a NAN text follow-up frame. */
+        private val AWARE_TEXT_TYPES = setOf("text", "ack", "wake", "wake_ready", "ready", "file", "cancel", "decline")
     }
     private val handler=Handler(Looper.getMainLooper())
     private val bleSendQueue = LocalSendQueue { SystemClock.elapsedRealtime() }
@@ -217,7 +219,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 catch (_: Exception) { diag("text_followup_rejected") }
             }
         }
-        e.handshakeBleAvailable={ allowed("ble") }
+        e.handshakeBleAvailable={ bleUsable() }
         e.sendHandshakeControl={peer,gid,kind ->
             try {
                 val body = JSONObject().put("t",kind).put("gid",gid)
@@ -305,6 +307,9 @@ class LocalRuntime private constructor(private val context: Context) {
         body.put("issued",System.currentTimeMillis()).put("nonce",UUID.randomUUID().toString())
         return LocalCipher.seal(peerKey(peer)?:error("peer key missing"),self,peer,body.toString())
     }
+    /** BLE is allowed by the policy and its radio is on. With Bluetooth switched off,
+     * waiting for BLE only cost each text its 5 s budget and then failed. */
+    private fun bleUsable()=allowed("ble") && BleMeshService.getOrCreate(context).radioOn()
     /** Blocking GATT writes are forbidden on the runtime/UI owner thread. */
     private fun sendBle(peer:String,sealed:String,account:String=self):Boolean {
         check(Looper.myLooper() != Looper.getMainLooper()) { "BLE write on main thread" }
@@ -360,6 +365,12 @@ class LocalRuntime private constructor(private val context: Context) {
                 if (pending.peer != peer || pending.ready || SystemClock.elapsedRealtime() >= pending.expires) return false
             }
         }
+        // A control fits one follow-up; a data path costs about four seconds each.
+        val e = engine
+        if (allowed("aware") && peerKey(peer) != null && e?.hasPeer(peer) == true &&
+            e.sendTextFollowup(peer, self, sealed, "control_${body.optString("t")}") { ok ->
+                if (!ok) handler.post { diag("control_followup_failed", body.optString("t")); sendAwareControl(peer, sealed) }
+            }) return true
         return sendAwareControl(peer, sealed)
     }
 
@@ -370,7 +381,7 @@ class LocalRuntime private constructor(private val context: Context) {
         val expires=SystemClock.elapsedRealtime()+15_000
         val id="${body.optString("t")}:${body.optString("gid",body.optString("mid"))}"
         if(!current())false
-        else if(!allowed("ble"))controlOverAware(peer,body,sealed)
+        else if(!bleUsable())controlOverAware(peer,body,sealed)
         else queueBle(peer,sealed,id,current) { ok ->
             if(!ok && current() && self==account && radioGeneration==generation && peerKey(peer)!=null && SystemClock.elapsedRealtime()<expires) {
                 val scheduled=try { controlOverAware(peer,body,sealed) }catch(_:Exception){false}
@@ -406,7 +417,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 val ok = try {
                     // Hold only during the actual return attempt, never during retry backoff.
                     receiptWakeLock.acquire(15_000)
-                    if (self != account || !allowed("ble")) false
+                    if (self != account || !bleUsable()) false
                     else {
                         val service = BleMeshService.getOrCreate(context)
                         val msg = MeshMessage(ttl=3,type=MeshMessageType.MESSAGE,srcPubkey=account,dstPubkey=peer,
@@ -450,7 +461,8 @@ class LocalRuntime private constructor(private val context: Context) {
         val body=JSONObject(LocalCipher.open(key,peer,self,sealed))
         val t=body.getString("t")
         if (route == "aware_ready") require(t == "ready")
-        if (route == "aware_text") require(t == "text" || t == "ack")
+        // Controls other than text and receipts keep their issued/nonce replay checks below.
+        if (route == "aware_text") require(t in AWARE_TEXT_TYPES)
         val mid=body.optString("mid")
         if(t=="text") {
             require(mid.matches(Regex("[A-Za-z0-9_.:-]{1,96}")))
@@ -680,14 +692,14 @@ class LocalRuntime private constructor(private val context: Context) {
                 if(!active.get())return
                 if(account!=self){call.reject("account changed");return}
                 // After a failed BLE write, do not cut the data path short to retry BLE.
-                val b=TextSendBudget({SystemClock.elapsedRealtime()},allowed("ble")&&bleSized&&!bleFailed)
+                val b=TextSendBudget({SystemClock.elapsedRealtime()},bleUsable()&&bleSized&&!bleFailed)
                 budget=b
                 if(!allowed("aware")){fallback();return}
                 if(b.bleEligible && textRoutes.preferBle(peer)) {
                     diag("text_route_cooldown",mid,"route=ble reason=recent_nan_failure")
                     fallback();return
                 }
-                if(bleSized && engine?.hasPeer(peer)!=true && allowed("ble")) {
+                if(bleSized && engine?.hasPeer(peer)!=true && bleUsable()) {
                     if(foreground){startAware();sendControl(peer,JSONObject().put("t","wake"))}
                     fallback();return
                 }
@@ -758,7 +770,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 diag("text_followup_queued",mid,"bleFailed=$bleFailed")
                 handler.postDelayed(timeout,FOLLOWUP_WAIT_MS)
             }
-            val bleReady=allowed("ble") && bleSized &&
+            val bleReady=bleUsable() && bleSized &&
                 BleMeshService.getOrCreate(context).getAllAddressesForPubkey(peer).isNotEmpty()
             if(!bleReady){followup(false);return@post}
             diag("text_ble_first",mid)

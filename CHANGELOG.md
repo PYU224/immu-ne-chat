@@ -1,3 +1,8 @@
+## 0.1.0-alpha.45 (2026-12-06)
+
+- Treat BLE as a text route only while the Bluetooth radio is on. With Bluetooth switched off but BLE allowed, a long text cut its data path short after 5 s to retry BLE, failed, and then went straight to BLE for 30 s, so it never arrived.
+- Send local controls (wake, wake reply, cancel and receipts) as one NAN follow-up when BLE cannot carry them, instead of a data path of about four seconds each.
+
 ## 0.1.0-alpha.44 (2026-12-05)
 
 - Send short local texts without a Wi-Fi Aware data path. On two phones 0-1 m apart a text took 5.6-6.4 s because every text first set up a data path (about five seconds), while one BLE write takes about 0.1 s. A text now goes over a ready BLE link first, then as one authenticated NAN follow-up when it fits 255 bytes (about 43 Japanese characters), and only then over a data path. Files and long texts keep the data path.
