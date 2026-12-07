@@ -87,5 +87,7 @@ PRではJavaScript・Kotlinのテスト、型検査、Webビルド、Capacitor�
 - [待ち受け受信の試験手順](docs/BACKGROUND_RECEIVE_DIAGNOSTICS_JA.md)
 - [不具合を報告](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)
 
-ライセンスと公開配布方針は検討中です。[Issue #26](https://github.com/PYU224/immu-ne-chat/issues/26)で追跡しています。
+## ライセンス
+
+ImmuneChat は [MIT License](LICENSE) で公開しています。配布先の検討は [Issue #26](https://github.com/PYU224/immu-ne-chat/issues/26) で追跡しています。
 

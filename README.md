@@ -89,5 +89,7 @@ The following detailed documents are currently primarily in Japanese:
 - [Background receive test instructions](docs/BACKGROUND_RECEIVE_DIAGNOSTICS_JA.md)
 - [Report a bug](https://github.com/PYU224/immu-ne-chat/issues/new?template=bug_report.yml)
 
-Licensing and public distribution policy are being decided in [Issue #26](https://github.com/PYU224/immu-ne-chat/issues/26).
+## License
+
+ImmuneChat is released under the [MIT License](LICENSE). Distribution channels are tracked in [Issue #26](https://github.com/PYU224/immu-ne-chat/issues/26).
 
