@@ -7,7 +7,7 @@
 
 Immu(ne)Chatは、インターネットが不安定・利用できない状況でも、近くにいるAndroid端末同士で連絡できることを目指す実験的なメッセンジャーです。近距離通信にはBluetooth Low Energy（BLE）とWi-Fi Awareを使います。Nostrリレーを使う遠距離通信にはインターネット接続が必要です。
 
-**現在のテスト版:** 0.1.0-alpha.3（Android versionCode 4）
+**ダウンロード:** 署名済みのテスト版APKは[GitHub Releases](https://github.com/PYU224/immu-ne-chat/releases)で公開しています。
 
 <img src="sample.jpg" width="320" alt="Immu(ne)Chatの画面">
 <img src="sample2.jpg" width="320" alt="Immu(ne)Chatの画面">
