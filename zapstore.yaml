@@ -1,0 +1,30 @@
+# Zapstore listing for Immu(ne)Chat. Contains no secrets.
+# Publish with `zsp publish` after setting SIGN_WITH in a local, uncommitted .env.
+repository: https://github.com/PYU224/immu-ne-chat
+release_source: https://github.com/PYU224/immu-ne-chat
+# Releases tagged -alpha/-beta are GitHub pre-releases; include them.
+prerelease_channel: beta
+match: '^ImmuneChat-v.*\.apk$'
+
+name: Immu(ne)Chat
+summary: Experimental P2P messenger over BLE, Wi-Fi Aware and Nostr
+description: |
+  Immu(ne)Chat is an experimental messenger for nearby Android devices,
+  designed to keep working when internet access is unreliable or unavailable.
+
+  - **Nearby:** Bluetooth Low Energy for short messages, Wi-Fi Aware (NAN)
+    for files and when Bluetooth is off.
+  - **Remote:** end-to-end encrypted direct messages over Nostr relays (NIP-17),
+    received in the background.
+
+  This is an alpha version. Wi-Fi Aware needs a device that supports it.
+license: MIT
+tags: [messaging, nostr, p2p, offline, bluetooth]
+
+icon: ./resources/icon.png
+images:
+  - ./sample.jpg
+  - ./sample2.jpg
+  - ./sample3.jpg
+release_notes: ./CHANGELOG.md
+supported_nips: ["17", "44", "59"]
