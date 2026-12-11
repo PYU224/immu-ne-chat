@@ -1,5 +1,5 @@
 export { NostrService } from '../../src/services/nostrService'
-export { parseNostrContact, encodeNostrContact, normalizeRelayHints } from '../../src/services/nostrContact'
+export { parseNostrContact, findNostrContact, encodeNostrContact, normalizeRelayHints } from '../../src/services/nostrContact'
 export { encryptNip44 } from '../../src/services/crypto'
 export { Preferences, __reset, __store } from '../social/stubs/preferences.js'
 

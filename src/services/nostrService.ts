@@ -27,7 +27,7 @@ import {
   type Filter, type Event, type UnsignedEvent,
 } from 'nostr-tools'
 import ngeohash from 'ngeohash'
-import { encodeNostrContact, normalizeRelayHints, parseNostrContact } from './nostrContact'
+import { encodeNostrContact, findNostrContact, normalizeRelayHints } from './nostrContact'
 import type { Account, PeerProfile } from '@/types'
 import { debugLogger } from './debugLogger'
 import { openGiftWrap } from './openGiftWrap'
@@ -944,7 +944,7 @@ export class NostrService {
 
     const subs: { close: () => void }[] = []
 
-    const reference = parseNostrContact(query)
+    const reference = findNostrContact(query)
     if (reference) {
       if (reference.publicKey === this.account?.publicKey) return () => {}
       this.setContactRelayHints(reference.publicKey, reference.relayHints)
@@ -961,7 +961,7 @@ export class NostrService {
     }
     if (!this.enabled) return () => {}
     // Never forward a mistyped public identifier or a secret/account export to search relays.
-    if (/^(?:nostr:|nsec1|npub1|nprofile1|\{)/i.test(query.trim())) return () => {}
+    if (/^(?:nostr:|\{)/i.test(query.trim()) || /(?:nsec1|npub1|nprofile1)/i.test(query)) return () => {}
 
     if (/^[a-zA-Z0-9_]{1,30}$/.test(trimmed)) {
       this.lookupByHandle(trimmed).then(profile => {

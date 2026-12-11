@@ -3,6 +3,9 @@
 - Check Wi-Fi Aware before the file picker opens. A device without Wi-Fi Aware hardware says it cannot send files; with Wi-Fi off, it asks to turn Wi-Fi and location on. Previously the picker opened and the offer reached the recipient, who could accept it and then wait for a connection that never came.
 - A device without Wi-Fi Aware declines incoming file offers at once, without asking its user, and the sender shows that the recipient's device does not support Wi-Fi Aware.
 - Stop retrying Wi-Fi Aware start on devices that lack it.
+- Add "Share contact" to the contact QR screen. It sends the contact ID through Android's share sheet (messaging apps, email); the recipient pastes the whole message into search, which finds the ID inside the text.
+- Add "Read QR code from image" to the profile screen and the scanner, so a contact QR sent as a screenshot can be added without a camera. Images can only add contacts, never import an account.
+- Search never sends text that contains an npub, nprofile or nsec to search relays, even when the key is embedded in a sentence.
 
 ## 0.1.0-alpha.45 (2026-12-06)
 

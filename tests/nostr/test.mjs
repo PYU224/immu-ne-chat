@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { generateSecretKey, getPublicKey, getEventHash, finalizeEvent, nip19, nip44 } from 'nostr-tools'
-import { packNostrMessage, unpackNostrMessage, messageTime, NetworkRecoveryGate, relayFailureCategory, connectionLedger, openDmSubscription, DmRelayRecovery, NostrService, parseNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
+import { packNostrMessage, unpackNostrMessage, messageTime, NetworkRecoveryGate, relayFailureCategory, connectionLedger, openDmSubscription, DmRelayRecovery, NostrService, parseNostrContact, findNostrContact, encodeNostrContact, normalizeRelayHints, encryptNip44, Preferences, __reset } from './bundle.mjs'
 const key = () => { const sk = generateSecretKey(); return { privateKey: Buffer.from(sk).toString('hex'), publicKey: getPublicKey(sk), handle: 'test', displayName: 'Test', createdAt: Date.now() } }
 const a = key(), b = key(), c = key()
 const bytes = account => Buffer.from(account.privateKey, 'hex')
@@ -240,6 +240,21 @@ try {
   const legacy = parseNostrContact(JSON.stringify({ type: 'immunechat_contact', pubkey: a.publicKey, handle: 'old', displayName: 'Old QR' }))
   assert.equal(legacy.publicKey, a.publicKey)
   console.log('PASS contact ID round trip, legacy QR, secret rejection and bounded relay hints')
+
+  // A share-sheet message wraps the identifier in a sentence and a line break.
+  const message = `My Immu(ne)Chat contact. Paste this message:\n${shared}`
+  assert.deepEqual(findNostrContact(message), { publicKey: a.publicKey, relayHints: ['wss://inbox.example'] })
+  assert.equal(findNostrContact(`連絡先です ${nip19.npubEncode(b.publicKey)} よろしく`).publicKey, b.publicKey)
+  assert.equal(findNostrContact(`key: ${nip19.nsecEncode(bytes(a))}`), null, 'a secret key inside text is never a contact')
+  assert.equal(findNostrContact('hello nostr:nprofile1broken'), null)
+  const shareFinder = setup(a)
+  const sharedFound = []
+  await shareFinder.service.searchUsers(`Add me:\n${encodeNostrContact(b.publicKey, [])}`, p => sharedFound.push(p))
+  assert.equal(sharedFound[0]?.publicKey, b.publicKey, 'search accepts the shared message as pasted')
+  const beforeEmbeddedSecret = shareFinder.subscriptions.length
+  await shareFinder.service.searchUsers(`my key ${nip19.nsecEncode(bytes(b))}`, () => assert.fail('secret result'))
+  assert.equal(shareFinder.subscriptions.length, beforeEmbeddedSecret, 'text holding a secret key is never sent to search relays')
+  console.log('PASS shared contact messages: identifier found in text, secrets never matched or searched')
 
   const sender = setup(a)
   const found = []
