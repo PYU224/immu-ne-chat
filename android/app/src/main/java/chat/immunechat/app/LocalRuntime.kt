@@ -5,6 +5,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.Build
+import android.content.pm.PackageManager
 import com.getcapacitor.JSObject
 import org.json.JSONObject
 import org.json.JSONArray
@@ -23,6 +25,7 @@ class LocalRuntime private constructor(private val context: Context) {
         /** Extra time for a text whose data path already reached TCP. */
         private const val TCP_GRACE_MS = 3_000L
         /** Envelope types accepted in a NAN text follow-up frame. */
+        const val NAN_UNSUPPORTED = "nan_unsupported"
         private val AWARE_TEXT_TYPES = setOf("text", "ack", "wake", "wake_ready", "ready", "file", "cancel", "decline")
     }
     private val handler=Handler(Looper.getMainLooper())
@@ -237,8 +240,10 @@ class LocalRuntime private constructor(private val context: Context) {
             }
         }
         e.eventSink={name,data->handler.post { onAwareEvent(name,data) }} }
+    /** Hardware support, not momentary availability: devices without NAN never retry attach. */
+    private fun awareSupported()=Build.VERSION.SDK_INT>=Build.VERSION_CODES.O&&context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)&&context.getSystemService(Context.WIFI_AWARE_SERVICE)!=null
     private fun startAware() {
-        if(!allowed("aware")||self.isBlank())return
+        if(!allowed("aware")||self.isBlank()||!awareSupported())return
         lastUse=SystemClock.elapsedRealtime()
         try {
             BleMeshForegroundService.start(context)
@@ -517,6 +522,9 @@ class LocalRuntime private constructor(private val context: Context) {
                 if(store.isRejected(peer,gid)){replyDeclined(peer,gid);return}
                 if(cancellations.state(peer,gid)!=null)return
                 require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
+                // Without NAN hardware the offer can never complete: decline at once instead of
+                // letting the user accept and wait for a peer that discovery will never find.
+                if(!awareSupported()){diag("file_offer_unsupported",gid,"peer=${peer.take(16)}");replyDeclined(peer,gid,NAN_UNSUPPORTED);return}
                 require(body.getInt("size") in 1..(5*1024*1024))
                 require(body.getString("sha256").matches(Regex("[0-9a-f]{64}")))
                 if(offers.size>=16||offers.containsKey("$peer:$gid"))return
@@ -543,7 +551,10 @@ class LocalRuntime private constructor(private val context: Context) {
                     startAware()
                 }
             }
-            "decline" -> sending[body.optString("gid")]?.takeIf { it.peer==peer }?.let { sending.remove(body.optString("gid"));it.call.reject("recipient declined") }
+            "decline" -> sending[body.optString("gid")]?.takeIf { it.peer==peer }?.let {
+                sending.remove(body.optString("gid"))
+                it.call.reject(if(body.optString("reason")==NAN_UNSUPPORTED) "recipient_nan_unsupported" else "recipient declined")
+            }
             "cancel" -> {
                 val gid=body.optString("gid")
                 require(gid.matches(Regex("[A-Za-z0-9_.:-]{1,48}")))
@@ -604,14 +615,14 @@ class LocalRuntime private constructor(private val context: Context) {
         return queued
     }
     private val declineReplies=mutableMapOf<String,Long>()
-    private fun replyDeclined(peer:String,gid:String) {
+    private fun replyDeclined(peer:String,gid:String,reason:String?=null) {
         val now=SystemClock.elapsedRealtime()
         declineReplies.entries.removeAll { now-it.value>120_000 }
         val key="$peer:$gid"
         if(declineReplies[key]?.let { now-it<3_000 }==true || declineReplies.size>=128)return
         declineReplies[key]=now
-        val queued=sendControl(peer,JSONObject().put("t","decline").put("gid",gid))
-        diag("file_decline_reply",gid,"queued=$queued")
+        val queued=sendControl(peer,JSONObject().put("t","decline").put("gid",gid).apply { if(reason!=null)put("reason",reason) })
+        diag("file_decline_reply",gid,"queued=$queued reason=${reason?:"rejected"}")
     }
     private fun psk(peer:String)=LocalCipher.derive(peerKey(peer)?:error("missing peer key"),"immunechat-aware-psk-v1").joinToString(""){"%02x".format(it)}.take(32)
     private val activeTextSends = mutableMapOf<String, () -> Unit>()
@@ -790,6 +801,7 @@ class LocalRuntime private constructor(private val context: Context) {
             val peer=call.getString("peerId").orEmpty();val gid=call.getString("gid").orEmpty()
             when(method) {
                 "sendAttachment" -> {
+                    check(awareSupported()){NAN_UNSUPPORTED}
                     check(allowed("aware")&&peerKey(peer)!=null){"NAN unavailable or peer unknown"}
                     check(!sending.containsKey(gid)&&sending.values.none{it.peer==peer}){"peer busy"}
                     val args=JSONObject(call.data.toString())
@@ -812,6 +824,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 "acceptFile" -> {
                     val offer=offers["$peer:$gid"]
                     diag("file_accept_requested",gid,"found=${offer!=null}")
+                    check(awareSupported()){NAN_UNSUPPORTED}
                     check(allowed("aware")&&peerKey(peer)!=null){"NAN unavailable or peer unknown"}
                     if(offer!=null&&SystemClock.elapsedRealtime()>=offer.expires){offerFailed(offer,"offer expired");call.reject("offer expired");return@post}
                     MessageNotifier.cancelFileOffer(context,peer,gid)

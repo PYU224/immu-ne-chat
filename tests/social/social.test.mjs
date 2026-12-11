@@ -326,6 +326,8 @@ async function run() {
     check('transfer slot wait has a localized explanation', attachmentFailureKey('NAN transfer slot timed out') === 'ui.file_connection_setup_timeout')
     check('peer path failure has actionable UI', attachmentFailureKey('peer aborted: datapath_recovery_exhausted') === 'ui.file_connection_unavailable')
     check('unknown error remains available', attachmentFailureKey('other error') === undefined)
+    check('recipient without NAN is explained', attachmentFailureKey('recipient_nan_unsupported') === 'ui.recipient_does_not_support_wifi_aware')
+    check('own device without NAN is explained', attachmentFailureKey('nan_unsupported') === 'ui.this_device_does_not_support_wifi_aware')
   }
 
   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)

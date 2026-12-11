@@ -115,6 +115,9 @@
   "ui": {
     "file_connection_setup_timeout": "File connection setup timed out (this is separate from permission to receive)",
     "file_connection_unavailable": "Could not establish the Wi-Fi Aware data connection",
+    "this_device_does_not_support_wifi_aware": "This device does not support Wi-Fi Aware, so it cannot send or receive files. Messages still work over BLE and Nostr.",
+    "wifi_aware_is_off_turn_on_wifi": "Wi-Fi Aware is not available right now. Turn on Wi-Fi and location, then try again.",
+    "recipient_does_not_support_wifi_aware": "The recipient's device does not support Wi-Fi Aware, so files cannot be sent to it",
     "contact_id_copied": "Contact ID copied",
     "copy_contact_id": "Copy contact ID",
     "contact_saved_locally": "Contact saved on this device",

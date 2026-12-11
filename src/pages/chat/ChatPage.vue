@@ -565,6 +565,18 @@ async function attachFile() {
     })).present()
     return
   }
+  // Check before the file picker opens: a device without Wi-Fi Aware hardware can never send,
+  // and one with Wi-Fi off cannot until it is turned on.
+  const awareState = await WifiAware.isAvailable().catch(() => ({ available: false, supported: undefined }))
+  if (!awareState.available) {
+    ;(await toastController.create({
+      message: awareState.supported === false
+        ? t('ui.this_device_does_not_support_wifi_aware')
+        : t('ui.wifi_aware_is_off_turn_on_wifi'),
+      duration: 4500, color: 'warning', position: 'top',
+    })).present()
+    return
+  }
 
   if (attachmentSelectionBusy) {
     ;(await toastController.create({
@@ -645,7 +657,7 @@ async function attachFile() {
       ;(await toastController.create({
         message: /(?:already active|another file transfer)/i.test(reason)
           ? t('ui.another_file_transfer_with_this_person_is')
-          : t('ui.could_not_send_attachment', { p0: reason }),
+          : t('ui.could_not_send_attachment', { p0: attachmentFailureKey(reason) ? t(attachmentFailureKey(reason)!) : reason }),
         duration: 4500, color: /(?:already active|another file transfer)/i.test(reason) ? 'warning' : 'danger', position: 'top',
       })).present()
     }

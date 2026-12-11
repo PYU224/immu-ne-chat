@@ -1021,12 +1021,16 @@ class WifiAwareEngine(val context: Context) {
             call.resolve(JSObject().put("available", false).put("reason", "api_below_26"))
             return
         }
-        val mgr = awareManager
-        if (mgr == null) {
-            call.resolve(JSObject().put("available", false).put("reason", "no_service"))
+        if (!context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_AWARE)) {
+            call.resolve(JSObject().put("available", false).put("supported", false).put("reason", "unsupported"))
             return
         }
-        call.resolve(JSObject().put("available", mgr.isAvailable))
+        val mgr = awareManager
+        if (mgr == null) {
+            call.resolve(JSObject().put("available", false).put("supported", false).put("reason", "no_service"))
+            return
+        }
+        call.resolve(JSObject().put("available", mgr.isAvailable).put("supported", true))
     }
 
     private fun sanitizeFileName(name: String): String {

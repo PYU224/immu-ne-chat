@@ -1,3 +1,9 @@
+## 0.1.0-alpha.46 (2026-12-11)
+
+- Check Wi-Fi Aware before the file picker opens. A device without Wi-Fi Aware hardware says it cannot send files; with Wi-Fi off, it asks to turn Wi-Fi and location on. Previously the picker opened and the offer reached the recipient, who could accept it and then wait for a connection that never came.
+- A device without Wi-Fi Aware declines incoming file offers at once, without asking its user, and the sender shows that the recipient's device does not support Wi-Fi Aware.
+- Stop retrying Wi-Fi Aware start on devices that lack it.
+
 ## 0.1.0-alpha.45 (2026-12-06)
 
 - Treat BLE as a text route only while the Bluetooth radio is on. With Bluetooth switched off but BLE allowed, a long text cut its data path short after 5 s to retry BLE, failed, and then went straight to BLE for 30 s, so it never arrived.
