@@ -161,7 +161,13 @@
           <ion-label> {{ t('ui.scan_qr_code_ceee50') }} <p> {{ t('ui.add_a_contact_or_import_an_account') }} </p>
           </ion-label>
         </ion-item>
+        <ion-item button @click="pickQrImage">
+          <ion-icon :icon="imageOutline" slot="start" />
+          <ion-label> {{ t('ui.read_contact_qr_from_image') }} <p> {{ t('ui.read_contact_qr_from_image_hint') }} </p>
+          </ion-label>
+        </ion-item>
       </ion-list>
+      <input ref="qrImageInputRef" type="file" accept="image/*" style="display:none" @change="onQrImagePicked" />
 
       <!-- フォロー/ブロック -->
       <div class="section-header">
@@ -233,6 +239,9 @@
         </div>
         <p class="qr-sub">@{{ account?.handle }} / {{ account?.displayName }}</p>
         <ion-button fill="outline" @click="copyContactReference">{{ t('ui.copy_contact_id') }}</ion-button>
+        <ion-button fill="outline" @click="shareContactReference">
+          <ion-icon :icon="shareSocialOutline" slot="start" />{{ t('ui.share_contact') }}
+        </ion-button>
       </ion-content>
     </ion-modal>
 
@@ -253,6 +262,9 @@
           <canvas ref="scanCanvasRef" style="display:none" />
           <div class="scan-overlay"><div class="scan-frame" /></div>
         </div>
+        <ion-button fill="clear" @click="pickQrImage">
+          <ion-icon :icon="imageOutline" slot="start" />{{ t('ui.read_contact_qr_from_image') }}
+        </ion-button>
       </ion-content>
     </ion-modal>
 
@@ -308,12 +320,13 @@ import {
 import {
   cameraOutline, copyOutline, qrCodeOutline, scanOutline, trashOutline,
   peopleOutline, banOutline, chevronForwardOutline, warningOutline,
-  informationCircleOutline,
+  informationCircleOutline, imageOutline, shareSocialOutline,
 } from 'ionicons/icons'
 import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Clipboard } from '@capacitor/clipboard'
+import { Share } from '@capacitor/share'
 import QRCode from 'qrcode'
 import { parseNostrContact } from '@/services/nostrContact'
 import { useAccountStore } from '@/stores/account'
@@ -339,6 +352,7 @@ const scanVideoRef = ref<HTMLVideoElement | null>(null)
 const scanCanvasRef = ref<HTMLCanvasElement | null>(null)
 let scanMediaStream: MediaStream | null = null
 let scanIntervalId: ReturnType<typeof setInterval> | null = null
+const qrImageInputRef = ref<HTMLInputElement | null>(null)
 
 const editHandle = ref('')
 const editDisplayName = ref('')
@@ -645,6 +659,92 @@ async function copyContactReference() {
   ;(await toastController.create({ message: t('ui.contact_id_copied'), duration: 1500 })).present()
 }
 
+async function shareContactReference() {
+  const reference = nostrService.contactReference()
+  try {
+    await Share.share({
+      title: t('ui.share_contact'),
+      text: t('ui.share_contact_message', { p0: reference }),
+      dialogTitle: t('ui.share_contact'),
+    })
+  } catch (e) {
+    // Closing the share sheet is not an error; anything else falls back to copying.
+    if (/cancel/i.test(String(e))) return
+    await copyContactReference()
+  }
+}
+
+function pickQrImage() {
+  const input = qrImageInputRef.value
+  if (!input) return
+  input.value = ''
+  input.click()
+}
+
+/** Decodes a QR code from an image, trying a downscaled copy first (large photos are slow). */
+async function decodeQrImage(file: File): Promise<string | null> {
+  const { default: jsQR } = await import('jsqr')
+  const url = URL.createObjectURL(file)
+  try {
+    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image()
+      img.onload = () => resolve(img)
+      img.onerror = () => reject(new Error('image load failed'))
+      img.src = url
+    })
+    const longest = Math.max(image.naturalWidth, image.naturalHeight)
+    for (const limit of [1600, 3000]) {
+      const scale = Math.min(1, limit / longest)
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      if (!ctx) return null
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      const code = jsQR(data.data, data.width, data.height)
+      if (code?.data) return code.data
+      if (scale === 1) break
+    }
+    return null
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+async function onQrImagePicked(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  if (!file) return
+  if (showScanModal.value) closeScanModal()
+  let data: string | null = null
+  try { data = await decodeQrImage(file) } catch (e) { debugLogger.warn('APP', 'QR image decode failed', String(e)) }
+  // An image can come from anyone, so it may only add a contact: never import an account from it.
+  const reference = data ? parseNostrContact(data) : null
+  if (!reference) {
+    ;(await toastController.create({
+      message: data ? t('ui.image_qr_is_not_a_contact') : t('ui.no_qr_code_found_in_image'),
+      duration: 3000, color: 'warning', position: 'top',
+    })).present()
+    return
+  }
+  await confirmContact(reference)
+}
+
+async function confirmContact(reference: NonNullable<ReturnType<typeof parseNostrContact>>) {
+  if (reference.publicKey === account.value?.publicKey) return
+  const confirmed = await alertController.create({
+    header: t('ui.add_contact'),
+    // Show the key, not an unverified QR display name or HTML.
+    message: reference.publicKey,
+    buttons: [
+      { text: t('ui.cancel'), role: 'cancel' },
+      { text: t('ui.save_contact_only'), handler: () => { void registerQrContact(reference, false) } },
+      { text: t('ui.send_connection_request'), handler: () => { void registerQrContact(reference, true) } },
+    ],
+  })
+  await confirmed.present()
+}
+
 async function registerQrContact(reference: NonNullable<ReturnType<typeof parseNostrContact>>, connect: boolean) {
   const self = account.value
   if (!self || conversationsStore.blockList.has(reference.publicKey)) return
@@ -670,18 +770,7 @@ async function registerQrContact(reference: NonNullable<ReturnType<typeof parseN
 async function handleScannedQR(data: string) {
   const reference = parseNostrContact(data)
   if (reference) {
-    if (reference.publicKey === account.value?.publicKey) return
-    const confirmed = await alertController.create({
-      header: t('ui.add_contact'),
-      // Show the key, not an unverified QR display name or HTML.
-      message: reference.publicKey,
-      buttons: [
-        { text: t('ui.cancel'), role: 'cancel' },
-        { text: t('ui.save_contact_only'), handler: () => { void registerQrContact(reference, false) } },
-        { text: t('ui.send_connection_request'), handler: () => { void registerQrContact(reference, true) } },
-      ],
-    })
-    await confirmed.present()
+    await confirmContact(reference)
     return
   }
   try {

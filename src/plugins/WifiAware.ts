@@ -4,6 +4,8 @@ import { Capacitor, registerPlugin } from '@capacitor/core'
 
 export interface WifiAwareAvailableResult {
   available: boolean
+  /** false when the device has no Wi-Fi Aware hardware at all (it will never become available). */
+  supported?: boolean
   reason?: string
 }
 

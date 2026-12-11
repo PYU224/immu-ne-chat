@@ -47,6 +47,22 @@ export function parseNostrContact(input: string): NostrContactReference | null {
   return null
 }
 
+const SHARED_CONTACT = /(?:nostr:)?(?:npub1|nprofile1)[023456789acdefghjklmnpqrstuvwxyz]{6,}/gi
+
+/**
+ * Finds a public contact identifier inside pasted or shared text, such as a share-sheet
+ * message that wraps the identifier in a sentence. Only npub/nprofile are matched.
+ */
+export function findNostrContact(input: string): NostrContactReference | null {
+  const direct = parseNostrContact(input)
+  if (direct || input.length > 16_384) return direct
+  for (const match of input.matchAll(SHARED_CONTACT)) {
+    const reference = parseNostrContact(match[0].toLowerCase())
+    if (reference) return reference
+  }
+  return null
+}
+
 export function encodeNostrContact(publicKey: string, relays: string[]): string {
   return 'nostr:' + nip19.nprofileEncode({ pubkey: publicKey, relays: normalizeRelayHints(relays) })
 }
