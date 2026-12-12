@@ -256,6 +256,33 @@ try {
   assert.equal(shareFinder.subscriptions.length, beforeEmbeddedSecret, 'text holding a secret key is never sent to search relays')
   console.log('PASS shared contact messages: identifier found in text, secrets never matched or searched')
 
+  {
+    const { buildLocalProfileProof, verifyLocalProfileProof, pictureFingerprint, LOCAL_PROFILE_KIND } = await import('./bundle.mjs')
+    const avatar = 'data:image/jpeg;base64,' + 'A'.repeat(40000)
+    const now = 1797071000
+    const proof = buildLocalProfileProof({ privateKey: a.privateKey, handle: 'yajuu', displayName: '野獣先輩9315', picture: avatar, createdAt: now })
+    const ok = verifyLocalProfileProof(JSON.parse(JSON.stringify(proof)), a.publicKey, now)
+    assert.deepEqual(ok, { handle: 'yajuu', displayName: '野獣先輩9315', pictureFingerprint: pictureFingerprint(avatar), createdAt: now })
+    assert.equal(verifyLocalProfileProof(proof, b.publicKey, now), null, 'a proof relayed under another key is refused')
+    assert.equal(verifyLocalProfileProof({ ...proof, d: '偽物' }, a.publicKey, now), null, 'a changed name breaks the signature')
+    assert.equal(verifyLocalProfileProof({ ...proof, p: pictureFingerprint('other') }, a.publicKey, now), null, 'a changed avatar fingerprint breaks the signature')
+    assert.equal(verifyLocalProfileProof({ ...proof, c: now + 1 }, a.publicKey, now), null, 'a changed time breaks the signature')
+    const future = buildLocalProfileProof({ privateKey: a.privateKey, handle: 'x', displayName: 'Future', createdAt: now + 3600 })
+    assert.equal(verifyLocalProfileProof(future, a.publicKey, now), null, 'a proof dated an hour ahead is refused')
+    assert.equal(verifyLocalProfileProof({ ...proof, d: '' }, a.publicKey, now), null)
+    assert.equal(verifyLocalProfileProof('not an object', a.publicKey, now), null)
+    assert.ok(LOCAL_PROFILE_KIND >= 20000 && LOCAL_PROFILE_KIND < 30000, 'never a storable kind 0')
+    assert.notEqual(pictureFingerprint(''), pictureFingerprint(avatar))
+    assert.equal(pictureFingerprint(undefined), pictureFingerprint(''))
+    // Size: the sealed proof must fit BLE comfortably and NAN control follow-ups (4 x ~190 B).
+    const sealedLength = (p) => ('ENCv2:' + encryptNip44(JSON.stringify(p), a.privateKey, b.publicKey)).length
+    const typical = sealedLength(proof)
+    const longJa = sealedLength(buildLocalProfileProof({ privateKey: a.privateKey, handle: 'a'.repeat(20), displayName: 'あ'.repeat(20), picture: avatar, createdAt: now }))
+    assert.ok(typical <= 700, `typical sealed proof ${typical} B fits NAN control follow-ups`)
+    assert.ok(longJa <= 760, `20-character Japanese name sealed proof ${longJa} B fits NAN control follow-ups`)
+    console.log(`PASS local profile proof: signature binds name, avatar fingerprint, time and sender; ephemeral kind; sealed ${typical}/${longJa} B`)
+  }
+
   const sender = setup(a)
   const found = []
   await sender.service.searchUsers(encodeNostrContact(b.publicKey, ['wss://hint.example']), p => found.push(p))

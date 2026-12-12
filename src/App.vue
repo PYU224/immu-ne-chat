@@ -77,6 +77,7 @@ import { debugLogger } from '@/services/debugLogger'
 import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
 import { NativeLocal, configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
 import { needsPeerProfile, profileRefreshDue } from '@/services/peerProfile'
+import { buildLocalProfileProof, verifyLocalProfileProof, pictureFingerprint, LOCAL_PROFILE_TYPE } from '@/services/localProfile'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwareFileKey, getAwarePsk } from '@/services/transportCrypto'
@@ -359,6 +360,114 @@ async function refreshContactProfiles(reason: string) {
   }
 }
 
+// ── 近距離(BLE/NAN)でのプロフィール直接同期 ──
+// 近くに来た連絡先へ、署名付きの「名前+アイコンの指紋」を暗号化して送る。
+// 受け手は保存済みより新しければ名前を更新し、アイコンの指紋が違えば
+// Nostrのkind 0からアイコン本体を取る(BLE/NANの制御メッセージには載らない大きさのため)。
+const localProfileSent = new Map<string, number>()
+const LOCAL_PROFILE_RESEND_MS = 30 * 60_000
+async function sendLocalProfileProof(peerId: string) {
+  const account = accountStore.account
+  if (!account || peerId === account.publicKey || !account.profileUpdatedAt) return
+  const contact = conversationsStore.contacts.get(peerId)
+  // 知らない端末には送らない。名前の配布先を連絡先に限る。
+  if (!contact || contact.blocked || (conversationsStore.blockList as Set<string>).has(peerId)) return
+  const key = `${peerId}:${account.publicKey}:${account.profileUpdatedAt}`
+  const now = Date.now()
+  if (now - (localProfileSent.get(key) ?? 0) < LOCAL_PROFILE_RESEND_MS) return
+  localProfileSent.set(key, now)
+  let payload: string
+  try {
+    payload = JSON.stringify(buildLocalProfileProof({
+      privateKey: account.privateKey,
+      handle: account.handle,
+      displayName: account.displayName,
+      picture: account.avatar ?? account.avatarUri ?? '',
+      createdAt: account.profileUpdatedAt,
+    }))
+  } catch (e) {
+    localProfileSent.delete(key)
+    debugLogger.warn('APP', 'local profile proof failed', String(e))
+    return
+  }
+  if (getPeerCapabilities().get(peerId)?.wifiAware && transportPolicy.isAllowed('aware')) {
+    try {
+      const sealed = await sealForPeer(peerId, payload)
+      await sendChunkedAwareMessage(peerId, sealed, `pf_${Math.random().toString(36).slice(2, 10)}`, { control: true })
+      debugLogger.info('APP', `local profile sent (aware) to ${peerId.slice(0, 16)}`, `bytes=${sealed.length}`)
+      return
+    } catch (e) {
+      debugLogger.warn('WIFI', `local profile send failed (aware) — trying BLE: ${e}`)
+    }
+  }
+  const address = transportPolicy.isAllowed('ble') ? bleService.getAllDeviceAddressesByPubkey(peerId)[0] : undefined
+  if (address && await bleMessaging.sendProfile(address, peerId, payload)) {
+    debugLogger.info('APP', `local profile sent (ble) to ${peerId.slice(0, 16)}`)
+    return
+  }
+  // 次に見つかった時にもう一度試す。
+  localProfileSent.delete(key)
+  debugLogger.debug('APP', `local profile not sent to ${peerId.slice(0, 16)}: no local route`)
+}
+
+// 近くに居る間にプロフィールを編集した場合も、再発見を待たずに送る。
+watch(() => accountStore.account?.profileUpdatedAt, (now, before) => {
+  if (!now || before === undefined || now === before) return
+  const cutoff = Date.now() - 2 * 60_000
+  for (const [peerId, cap] of getPeerCapabilities()) {
+    if (cap.lastSeen >= cutoff) void sendLocalProfileProof(peerId)
+  }
+})
+
+const localAvatarFetchInFlight = new Set<string>()
+async function handleLocalProfileProof(fromPubkey: string, proof: unknown, route: string) {
+  const owner = accountStore.account?.publicKey
+  if (!owner || fromPubkey === owner) return
+  const verified = verifyLocalProfileProof(proof, fromPubkey)
+  if (!verified) {
+    debugLogger.warn('APP', `local profile rejected from ${fromPubkey.slice(0, 16)}`, `via=${route}`)
+    return
+  }
+  const current = conversationsStore.contacts.get(fromPubkey)
+  if (!current || current.blocked || (conversationsStore.blockList as Set<string>).has(fromPubkey)) return
+  if (current.profileUpdatedAt !== undefined && verified.createdAt <= current.profileUpdatedAt) {
+    debugLogger.debug('APP', `local profile not newer: ${fromPubkey.slice(0, 16)}`, `via=${route}`)
+    return
+  }
+  const avatarChanged = verified.pictureFingerprint !== pictureFingerprint(current.avatarUri)
+  await conversationsStore.saveContact({
+    ...current,
+    publicKey: fromPubkey,
+    handle: verified.handle || current.handle,
+    displayName: verified.displayName,
+    // 指紋が「アイコン無し」を示すなら消す。違うアイコンなら本体が届くまで旧いものを出す。
+    avatarUri: verified.pictureFingerprint === pictureFingerprint('') ? '' : current.avatarUri,
+    profileUpdatedAt: verified.createdAt,
+  })
+  debugLogger.success('APP', `local profile applied: ${verified.displayName}`,
+    `via=${route} avatarChanged=${avatarChanged}`)
+  if (!avatarChanged || verified.pictureFingerprint === pictureFingerprint('') ||
+      localAvatarFetchInFlight.has(fromPubkey) || !transportPolicy.isAllowed('nostr')) return
+  localAvatarFetchInFlight.add(fromPubkey)
+  try {
+    const fetched = await nostrService.fetchProfile(fromPubkey)
+    // 署名された指紋と一致するアイコンだけを採用する。kind 0の日時は問わない
+    // (近距離の方が先に届くため、kind 0の日時の方が古いことがある)。
+    if (!fetched?.avatarUri || pictureFingerprint(fetched.avatarUri) !== verified.pictureFingerprint) {
+      debugLogger.info('APP', `local profile avatar not on relays yet: ${fromPubkey.slice(0, 16)}`)
+      return
+    }
+    const latest = conversationsStore.contacts.get(fromPubkey)
+    if (!latest || latest.blocked || owner !== accountStore.account?.publicKey) return
+    await conversationsStore.saveContact({ ...latest, avatarUri: fetched.avatarUri })
+    debugLogger.success('APP', `local profile avatar fetched: ${fromPubkey.slice(0, 16)}`)
+  } catch (e) {
+    debugLogger.warn('APP', 'local profile avatar fetch failed', String(e))
+  } finally {
+    localAvatarFetchInFlight.delete(fromPubkey)
+  }
+}
+
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
   if (!peer.pubkey) return
   // ブロックはプロフィールの作成・更新、Capability登録、Outbox再送より先に判定する。
@@ -394,6 +503,8 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   const lastSeen = peerFoundDebounce.get(debounceKey) ?? 0
   if (now - lastSeen < PEER_FOUND_DEBOUNCE_MS) return
   peerFoundDebounce.set(debounceKey, now)
+
+  void sendLocalProfileProof(peer.pubkey)
 
   // 同一アカウント端末へのソーシャル同期
   const myPubkey = accountStore.account?.publicKey
@@ -655,6 +766,10 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
       // awareチャンク欠損の再要求(NACK) → キャッシュから該当チャンク再送
       if (!msg.nativeReceipt && parsed.type === 'nack' && typeof parsed.m === 'string' && Array.isArray(parsed.need)) {
         void resendChunks(parsed.m, parsed.need, msg.fromPubkey)
+        return
+      }
+      if (parsed.type === LOCAL_PROFILE_TYPE) {
+        if (route !== 'nostr') await handleLocalProfileProof(msg.fromPubkey, parsed, route)
         return
       }
       if (parsed.type === 'immunechat_retract' && parsed.msgId) {
@@ -1041,7 +1156,19 @@ async function initializeWithAccount(acc: any) {
     await bleService.refreshConnectedPeers()
 
     // ── 同一アカウント端末間のソーシャル同期 ──
-    bleMessaging.onSyncMessage = async (payload: string) => {
+    bleMessaging.onProfileMessage = async (fromPubkey: string, payload: string) => {
+      if ((conversationsStore.blockList as Set<string>).has(fromPubkey)) return
+      let parsed: unknown
+      try { parsed = JSON.parse(payload) } catch { return }
+      await handleLocalProfileProof(fromPubkey, parsed, 'ble')
+    }
+    bleMessaging.onSyncMessage = async (payload: string, fromPubkey: string) => {
+      // 同期は同じアカウントの別端末からだけ受ける。復号できるのは「自分宛てに
+      // 暗号化された」ことの証明でしかなく、他人もフォロー・ブロック一覧を送れてしまう。
+      if (fromPubkey !== accountStore.account?.publicKey) {
+        debugLogger.warn('APP', 'Social sync from another account discarded', fromPubkey.slice(0, 16))
+        return
+      }
       const applied = await conversationsStore.applySyncPayload(payload)
       if (applied) debugLogger.info('APP', 'Social sync received and applied')
     }
