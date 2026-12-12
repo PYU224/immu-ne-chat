@@ -26,6 +26,7 @@ class LocalRuntime private constructor(private val context: Context) {
         private const val TCP_GRACE_MS = 3_000L
         /** Envelope types accepted in a NAN text follow-up frame. */
         const val NAN_UNSUPPORTED = "nan_unsupported"
+        const val PROFILE_AVATAR_PREFIX = "pfa_"
         private val AWARE_TEXT_TYPES = setOf("text", "ack", "wake", "wake_ready", "ready", "file", "cancel", "decline")
     }
     private val handler=Handler(Looper.getMainLooper())
@@ -485,7 +486,8 @@ class LocalRuntime private constructor(private val context: Context) {
             }
             // A receipt is only sent after durable storage; duplicates can retry a lost receipt.
             queueReceipt(peer,mid,address)
-            if(fresh){MessageNotifier.notifyNewMessage(context,peer,route,mid,text);sink?.invoke("localEventsAvailable",JSObject())}
+            // Avatar replies (mid "pfa_") are profile data for the WebView, never a new message.
+            if(fresh){if(!mid.startsWith(PROFILE_AVATAR_PREFIX))MessageNotifier.notifyNewMessage(context,peer,route,mid,text);sink?.invoke("localEventsAvailable",JSObject())}
             diag("native_text_saved",mid,"route=$route duplicate=${!fresh}")
             return
         }

@@ -1,3 +1,14 @@
+## 0.2.0-beta.2 (2026-12-13)
+
+- Fetch a contact's new avatar over Wi-Fi Aware first, then Nostr. When a nearby contact's signed profile shows a different avatar, the app asks that contact for it over Wi-Fi Aware and accepts it only if it matches the signed fingerprint; relays then never learn whose profile was fetched. Without Wi-Fi Aware, or if no reply comes within 20 seconds, it falls back to Nostr.
+- Retry the avatar from Nostr after 15 s, 45 s and 2 min instead of once. Right after a change, relays can still return the previous profile, so a second avatar change could stay stale until the 15-minute refresh. A device also re-asks a contact for a missing avatar each time it finds that contact nearby.
+- Send the signed profile to nearby contacts only after the Nostr publish finishes.
+- Show the latest profile in search results. Name search relays can return an old index, so results are refreshed from regular relays and from saved contacts, whichever is newer. Contacts are also matched by their saved name, so a renamed contact is found by the new name.
+- Tapping a nearby user shows their profile: avatar, name, bio, contact and follow status, and a "View profile" button. The profile screen opened from a chat works again; it received no public key and stayed blank.
+- Show a pattern and a short fingerprint made from the public key on profiles, search results and nearby users. A name and an avatar can be copied; these cannot without the key.
+- Warn when a profile has the same name or avatar as a saved contact but a different public key.
+- Publish and show the profile bio (Nostr `about`).
+
 ## 0.2.0-beta.1 (2026-12-12)
 
 - Pick up a contact's name and avatar changes. A contact was fetched from Nostr only while it had no real name yet, so once a name was saved a later rename never arrived. Opening a chat or a contact's profile now fetches the latest profile again (at most once a minute per chat), and contacts with conversations are re-checked every 15 minutes and on app resume.
