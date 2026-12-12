@@ -9,7 +9,7 @@
  * インメモリに差し替えている(= 端末再起動 = 新しいストア + 同じ Preferences)。
  */
 import { createPinia, setActivePinia } from 'pinia'
-import { useConversationsStore, __reset, __messageWrites, needsPeerProfile, attachmentFailureKey } from './bundle.mjs'
+import { useConversationsStore, __reset, __messageWrites, needsPeerProfile, profileRefreshDue, attachmentFailureKey } from './bundle.mjs'
 
 const A = 'a'.repeat(64)
 const B = 'b'.repeat(64)
@@ -328,6 +328,26 @@ async function run() {
     check('unknown error remains available', attachmentFailureKey('other error') === undefined)
     check('recipient without NAN is explained', attachmentFailureKey('recipient_nan_unsupported') === 'ui.recipient_does_not_support_wifi_aware')
     check('own device without NAN is explained', attachmentFailureKey('nan_unsupported') === 'ui.this_device_does_not_support_wifi_aware')
+  }
+
+  console.log('\n[T20] Signed profile timestamps: renames arrive, older copies never roll back')
+  __reset()
+  {
+    const s = freshStore()
+    await s.saveContact({ publicKey: A, displayName: 'Old name', handle: 'old', avatarUri: 'old-avatar', profileUpdatedAt: 1000, following: true })
+    await s.saveContact({ publicKey: A, displayName: 'New name', handle: 'new', avatarUri: 'new-avatar', profileUpdatedAt: 2000, following: true })
+    check('newer kind 0 replaces a resolved name', s.contacts.get(A).displayName === 'New name' && s.contacts.get(A).avatarUri === 'new-avatar')
+    await s.saveContact({ publicKey: A, displayName: 'Old name', handle: 'old', avatarUri: 'old-avatar', profileUpdatedAt: 1000, following: true, relayHints: ['wss://late.example'] })
+    check('older kind 0 does not roll back the name', s.contacts.get(A).displayName === 'New name' && s.contacts.get(A).handle === 'new')
+    check('older kind 0 does not roll back the avatar', s.contacts.get(A).avatarUri === 'new-avatar' && s.contacts.get(A).profileUpdatedAt === 2000)
+    check('older kind 0 still contributes relay hints', s.contacts.get(A).relayHints[0] === 'wss://late.example')
+    await s.saveContact({ publicKey: A, displayName: 'Local name', handle: 'local' })
+    check('untimestamped local announce still updates', s.contacts.get(A).displayName === 'Local name' && s.contacts.get(A).profileUpdatedAt === 2000)
+    const restarted = freshStore(); await restarted.load()
+    check('profile timestamp survives restart', restarted.contacts.get(A).profileUpdatedAt === 2000)
+    check('never-checked contact is due', profileRefreshDue(undefined, 0))
+    check('recently checked contact is not due', !profileRefreshDue(1000, 1000 + 60_000))
+    check('contact is due after 15 minutes', profileRefreshDue(1000, 1000 + 15 * 60_000))
   }
 
   console.log(`\n──────────────\n  PASS ${pass} / FAIL ${fail}\n`)

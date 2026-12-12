@@ -1,3 +1,9 @@
+## 0.2.0-beta.1 (2026-12-12)
+
+- Pick up a contact's name and avatar changes. A contact was fetched from Nostr only while it had no real name yet, so once a name was saved a later rename never arrived. Opening a chat or a contact's profile now fetches the latest profile again (at most once a minute per chat), and contacts with conversations are re-checked every 15 minutes and on app resume.
+- Compare every relay's copy of a profile by its signed timestamp and keep the newest, instead of taking the first relay that answers. An older copy from a slow relay can no longer roll a profile back.
+- Add the Zapstore link to the README.
+
 ## 0.1.0-alpha.46 (2026-12-11)
 
 - Check Wi-Fi Aware before the file picker opens. A device without Wi-Fi Aware hardware says it cannot send files; with Wi-Fi off, it asks to turn Wi-Fi and location on. Previously the picker opened and the offer reached the recipient, who could accept it and then wait for a connection that never came.

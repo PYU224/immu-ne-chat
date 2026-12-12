@@ -139,6 +139,7 @@ function eventToProfile(event: Event): PeerProfile {
     following: false,
     blocked: false,
     lastSeen: event.created_at * 1000,
+    profileUpdatedAt: event.created_at,
   }
 }
 
@@ -878,30 +879,62 @@ export class NostrService {
   }
 
   async fetchProfile(publicKey: string): Promise<PeerProfile | null> {
-    if (!this.enabled) return null
     if (!/^[0-9a-f]{64}$/i.test(publicKey)) return null
-    return new Promise((resolve) => {
-      const filter: Filter = { kinds: [0], authors: [publicKey], limit: 1 }
-      let resolved = false
-      const sub = this.pool.subscribeMany([...new Set([...(this._contactRelayHints.get(publicKey) ?? []), ...this.relays])], filter, {
-        onevent: (event) => {
-          if (resolved) return
-          // authorsフィルタはリレーを信用した場合の条件に過ぎない。
-          // 必ず署名とpubkeyを端末側でも検証してからプロフィールへ変換する。
-          if (event.pubkey.toLowerCase() !== publicKey.toLowerCase() || !verifyEvent(event)) {
-            debugLogger.warn('NOSTR', `fetchProfile: invalid event for ${publicKey.slice(0, 16)}`)
-            return
-          }
-          resolved = true
-          sub.close()
-          try { resolve(eventToProfile(event)) } catch { resolve(null) }
-        },
-        oneose: () => {
-          if (!resolved) { resolved = true; sub.close(); resolve(null) }
-        },
+    return (await this.fetchProfiles([publicKey])).get(publicKey.toLowerCase()) ?? null
+  }
+
+  /**
+   * Fetch the newest kind 0 of each author. Relays can hold stale copies, so
+   * the first answer is not trusted to be current: every valid event is
+   * compared by created_at until all relays reach EOSE (or a short grace
+   * period after the first answer, so one slow relay does not stall the UI).
+   * Keys of the returned map are lowercase public keys.
+   */
+  async fetchProfiles(publicKeys: string[]): Promise<Map<string, PeerProfile>> {
+    const result = new Map<string, PeerProfile>()
+    if (!this.enabled) return result
+    const authors = [...new Set(publicKeys.map(k => k.toLowerCase()).filter(k => /^[0-9a-f]{64}$/.test(k)))]
+    for (let i = 0; i < authors.length; i += 100) {
+      const batch = authors.slice(i, i + 100)
+      const relays = new Set(this.relays)
+      for (const key of batch) for (const hint of this._contactRelayHints.get(key) ?? []) relays.add(hint)
+      const newest = await new Promise<Map<string, Event>>((resolve) => {
+        const found = new Map<string, Event>()
+        let done = false
+        let grace: ReturnType<typeof setTimeout> | undefined
+        let timeout: ReturnType<typeof setTimeout> | undefined
+        let sub: { close: () => void } | undefined
+        const finish = () => {
+          if (done) return
+          done = true
+          if (grace) clearTimeout(grace)
+          if (timeout) clearTimeout(timeout)
+          sub?.close()
+          resolve(found)
+        }
+        sub = this.pool.subscribeMany([...relays], { kinds: [0], authors: batch }, {
+          onevent: (event) => {
+            const author = event.pubkey.toLowerCase()
+            // authorsフィルタはリレーを信用した場合の条件に過ぎない。
+            // 必ず署名とpubkeyを端末側でも検証してからプロフィールへ変換する。
+            if (!batch.includes(author) || !verifyEvent(event)) {
+              debugLogger.warn('NOSTR', `fetchProfile: invalid event for ${author.slice(0, 16)}`)
+              return
+            }
+            const known = found.get(author)
+            if (!known || event.created_at > known.created_at) found.set(author, event)
+            if (!grace) grace = setTimeout(finish, 2500)
+          },
+          oneose: finish,
+        })
+        if (done) sub.close()
+        else timeout = setTimeout(finish, 8000)
       })
-      setTimeout(() => { if (!resolved) { resolved = true; sub.close(); resolve(null) } }, 8000)
-    })
+      for (const [author, event] of newest) {
+        try { result.set(author, eventToProfile(event)) } catch { /* malformed metadata */ }
+      }
+    }
+    return result
   }
 
   async lookupByHandle(handle: string): Promise<PeerProfile | null> {

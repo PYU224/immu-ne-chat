@@ -215,7 +215,7 @@ import { useConversationsStore } from '@/stores/conversations'
 import type { Attachment, Message, MessageTransport } from '@/types'
 import { bleService } from '@/services/bleService'
 import { nostrService } from '@/services/nostrService'
-import { needsPeerProfile } from '@/services/peerProfile'
+import { needsPeerProfile, profileRefreshDue } from '@/services/peerProfile'
 import { attachmentFailureKey } from '@/services/attachmentFailure'
 import { debugLogger } from '@/services/debugLogger'
 import { useTransport } from '@/composables/useTransport'
@@ -893,10 +893,16 @@ onMounted(() => {
 })
 
 let profileLookup: Promise<void> | undefined
+// 名前が確定済みの相手でも、チャットを開くたびに(1分に1回まで)kind 0を取り直す。
+// 以前は仮の名前のときしか取得せず、相手が名前を変えても反映されなかった。
+const profileCheckedAt = new Map<string, number>()
+const CHAT_PROFILE_RECHECK_MS = 60_000
 async function refreshPeerProfile() {
-  if (profileLookup || conversationsStore.blockList.has(peerPubkey.value) ||
-      !needsPeerProfile(peerProfile.value, peerPubkey.value)) return
+  if (profileLookup || conversationsStore.blockList.has(peerPubkey.value)) return
   const key = peerPubkey.value
+  if (!needsPeerProfile(peerProfile.value, key) &&
+      !profileRefreshDue(profileCheckedAt.get(key), Date.now(), CHAT_PROFILE_RECHECK_MS)) return
+  profileCheckedAt.set(key, Date.now())
   const owner = accountStore.publicKey
   profileLookup = (async () => {
     // BLEで見えているピアから情報を補完

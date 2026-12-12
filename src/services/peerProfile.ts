@@ -11,7 +11,29 @@ export function needsPeerProfile(profile: PeerProfile | undefined | null, public
   return !profile || isPlaceholderName(profile.displayName, publicKey)
 }
 
+/** Contacts already named are still re-checked so later name changes arrive. */
+export const PEER_PROFILE_REFRESH_MS = 15 * 60_000
+
+export function profileRefreshDue(lastCheckedAt: number | undefined, now: number,
+  intervalMs = PEER_PROFILE_REFRESH_MS): boolean {
+  return lastCheckedAt === undefined || now - lastCheckedAt >= intervalMs
+}
+
+/** A signed kind 0 older than the one already cached must not roll the profile back. */
+export function isStaleProfile(previous: PeerProfile | undefined, incoming: PeerProfile): boolean {
+  return incoming.profileUpdatedAt !== undefined && previous?.profileUpdatedAt !== undefined &&
+    incoming.profileUpdatedAt < previous.profileUpdatedAt
+}
+
 export function mergePeerProfile(previous: PeerProfile | undefined, incoming: PeerProfile): PeerProfile {
+  if (previous && isStaleProfile(previous, incoming)) {
+    return {
+      ...previous,
+      following: incoming.following ?? previous.following,
+      blocked: incoming.blocked ?? previous.blocked,
+      relayHints: previous.relayHints?.length ? previous.relayHints : incoming.relayHints,
+    }
+  }
   const saved = { ...previous, ...incoming }
   for (const field of ['displayName', 'handle'] as const) {
     if (isPlaceholderName(incoming[field], incoming.publicKey) &&
