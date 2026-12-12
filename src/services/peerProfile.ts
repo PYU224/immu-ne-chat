@@ -35,6 +35,15 @@ export function mergePeerProfile(previous: PeerProfile | undefined, incoming: Pe
     }
   }
   const saved = { ...previous, ...incoming }
+  // A name without a signed time (BLE announce, NAN SSI, search results, QR) is only a
+  // fallback. Once a signed profile is cached, it must not overwrite it: such names
+  // can be stale caches, and a relayed BLE announce is not authenticated at all.
+  if (previous?.profileUpdatedAt !== undefined && incoming.profileUpdatedAt === undefined) {
+    for (const field of ['displayName', 'handle'] as const) {
+      if (!isPlaceholderName(previous[field], incoming.publicKey)) saved[field] = previous[field]
+    }
+    saved.avatarUri = previous.avatarUri
+  }
   for (const field of ['displayName', 'handle'] as const) {
     if (isPlaceholderName(incoming[field], incoming.publicKey) &&
         !isPlaceholderName(previous?.[field], incoming.publicKey)) saved[field] = previous![field]

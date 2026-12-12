@@ -106,6 +106,15 @@ const incomingRequest = ref<IncomingRequestState | null>(null)
 let initializedAccountPubkey = ''
 let awareLifecycle: WifiAwareLifecycleController | null = null
 
+// プロフィール編集でaccountオブジェクトが差し替わったら、各サービスへ渡し直す。
+// nostrServiceは起動時のオブジェクトを持ち続けるため、編集後も古い名前で
+// kind 0を公開していた。syncにして直後のpublishProfile()に間に合わせる。
+watch(() => accountStore.account, (acc) => {
+  if (!acc || acc.publicKey !== initializedAccountPubkey) return
+  nostrService.setAccount(acc)
+  void bleService.updateIdentity(acc.publicKey, acc.handle, acc.displayName)
+}, { flush: 'sync' })
+
 watch(() => accountStore.account?.publicKey, () => {
   showConnectDialog.value = false
   incomingRequest.value = null
@@ -1244,10 +1253,12 @@ async function initializeWithAccount(acc: any) {
         isAllowed: () => transportPolicy.isAllowed('aware'),
         isAvailable: async () => (await WifiAware.isAvailable()).available,
         startSessions: async () => {
+          // セッションは待機後に張り直されるので、その時点の名前を使う。
+          const current = accountStore.account?.publicKey === myPeerId ? accountStore.account : acc
           await WifiAware.startPublish({
             peerId: myPeerId,
-            handle: acc.handle,
-            displayName: acc.displayName,
+            handle: current.handle,
+            displayName: current.displayName,
           })
           await WifiAware.startSubscribe({ peerId: myPeerId })
         },

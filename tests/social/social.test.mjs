@@ -13,6 +13,7 @@ import { useConversationsStore, __reset, __messageWrites, needsPeerProfile, prof
 
 const A = 'a'.repeat(64)
 const B = 'b'.repeat(64)
+const C = 'c'.repeat(64)
 
 let pass = 0, fail = 0
 function check(name, cond, detail = '') {
@@ -341,8 +342,15 @@ async function run() {
     check('older kind 0 does not roll back the name', s.contacts.get(A).displayName === 'New name' && s.contacts.get(A).handle === 'new')
     check('older kind 0 does not roll back the avatar', s.contacts.get(A).avatarUri === 'new-avatar' && s.contacts.get(A).profileUpdatedAt === 2000)
     check('older kind 0 still contributes relay hints', s.contacts.get(A).relayHints[0] === 'wss://late.example')
-    await s.saveContact({ publicKey: A, displayName: 'Local name', handle: 'local' })
-    check('untimestamped local announce still updates', s.contacts.get(A).displayName === 'Local name' && s.contacts.get(A).profileUpdatedAt === 2000)
+    await s.saveContact({ publicKey: A, displayName: 'Stale announce', handle: 'stale', avatarUri: 'stale-avatar', following: false })
+    check('unsigned name never overwrites a signed profile', s.contacts.get(A).displayName === 'New name' && s.contacts.get(A).handle === 'new')
+    check('unsigned avatar never overwrites a signed profile', s.contacts.get(A).avatarUri === 'new-avatar' && s.contacts.get(A).profileUpdatedAt === 2000)
+    check('unsigned save still updates follow state', s.contacts.get(A).following === false)
+    await s.saveContact({ publicKey: C, displayName: 'Announced', handle: 'announced' })
+    await s.saveContact({ publicKey: C, displayName: 'Announced again', handle: 'announced' })
+    check('unsigned names still update a contact without a signed profile', s.contacts.get(C).displayName === 'Announced again')
+    await s.saveContact({ publicKey: C, displayName: 'Signed', handle: 'signed', profileUpdatedAt: 10 })
+    check('first signed profile replaces an unsigned name', s.contacts.get(C).displayName === 'Signed')
     const restarted = freshStore(); await restarted.load()
     check('profile timestamp survives restart', restarted.contacts.get(A).profileUpdatedAt === 2000)
     check('never-checked contact is due', profileRefreshDue(undefined, 0))
