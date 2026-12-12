@@ -47,7 +47,7 @@ export function estimateWireBytes(payloadField: string, srcPubkey: string, dstPu
     + new TextEncoder().encode(payloadField).length
 }
 
-export type BlePayloadType = 'msg' | 'ack' | 'cr' | 'ca' | 'cd' | 'sync'
+export type BlePayloadType = 'msg' | 'ack' | 'cr' | 'ca' | 'cd' | 'sync' | 'prof'
 
 export interface BlePayload {
   v: number          // プロトコルバージョン(3)
@@ -86,8 +86,10 @@ export class BleMessagingService {
   onMessage?: (msg: IncomingBleMessage) => void | Promise<void>
   /** 暗号化ACK受信: 元メッセージmid */
   onAck?: (fromPubkey: string, mid: string) => void | Promise<void>
-  /** 同一アカウント端末からの同期ペイロード(復号済み) */
-  onSyncMessage?: (payload: string) => void | Promise<void>
+  /** 同一アカウント端末からの同期ペイロード(復号済み)。送信元の確認は受け手が行う。 */
+  onSyncMessage?: (payload: string, fromPubkey: string) => void | Promise<void>
+  /** 近くの連絡先からの署名付きプロフィール(復号済み) */
+  onProfileMessage?: (fromPubkey: string, payload: string) => void | Promise<void>
 
   private myPubkey = ''
 
@@ -214,7 +216,12 @@ export class BleMessagingService {
 
       case 'sync':
         if (!this.onSyncMessage) throw new Error('sync handler unavailable')
-        await this.onSyncMessage(plain)
+        await this.onSyncMessage(plain, msg.srcPubkey)
+        break
+
+      case 'prof':
+        // 't:msg'ではないのでネイティブの新着通知の対象にならない。
+        if (this.onProfileMessage) await this.onProfileMessage(msg.srcPubkey, plain)
         break
     }
   }
@@ -247,6 +254,11 @@ export class BleMessagingService {
   /** 接続拒否 */
   async sendConnectDecline(deviceAddress: string, dstPubkey: string, requestId?: string): Promise<boolean> {
     return this._sealAndSend(deviceAddress, dstPubkey, 'cd', JSON.stringify({ requestId }), requestId, true)
+  }
+
+  /** 近くの連絡先へ署名付きプロフィールを送る */
+  async sendProfile(deviceAddress: string, dstPubkey: string, payload: string): Promise<boolean> {
+    return this._sealAndSend(deviceAddress, dstPubkey, 'prof', payload, undefined, true)
   }
 
   /** 同一アカウント端末への同期ペイロード送信 */

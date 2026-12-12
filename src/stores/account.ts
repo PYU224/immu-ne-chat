@@ -25,7 +25,16 @@ export const useAccountStore = defineStore('account', () => {
 
   async function init(): Promise<void> {
     isLoading.value = true
-    try { account.value = await loadAccount() }
+    try {
+      const loaded = await loadAccount()
+      // Accounts from before the local profile proof have no edit time. Date the
+      // current profile now so nearby contacts accept it once.
+      if (loaded && loaded.profileUpdatedAt === undefined) {
+        loaded.profileUpdatedAt = Math.floor(Date.now() / 1000)
+        await saveAccount(loaded)
+      }
+      account.value = loaded
+    }
     finally { isLoading.value = false }
   }
 
@@ -56,6 +65,7 @@ export const useAccountStore = defineStore('account', () => {
       avatarUri: params.avatar,  // 両フィールドを同期
       bio: params.bio,
       createdAt: Date.now(),
+      profileUpdatedAt: Math.floor(Date.now() / 1000),
     }
     await saveAccount(newAccount)
     account.value = newAccount
@@ -73,6 +83,11 @@ export const useAccountStore = defineStore('account', () => {
     const updated: Account = { ...account.value, ...params }
     // avatar ↔ avatarUri を常に同期（どちらのフィールドで読んでも取れるように）
     if ('avatar' in params && params.avatar !== undefined) updated.avatarUri = params.avatar
+    const before = account.value
+    if (updated.handle !== before.handle || updated.displayName !== before.displayName ||
+        (updated.avatar ?? updated.avatarUri) !== (before.avatar ?? before.avatarUri)) {
+      updated.profileUpdatedAt = Math.max(Math.floor(Date.now() / 1000), (before.profileUpdatedAt ?? 0) + 1)
+    }
     await saveAccount(updated)
     account.value = updated
   }

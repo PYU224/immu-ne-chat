@@ -14,6 +14,8 @@ export interface Account {
   avatarUri?: string   // avatar のエイリアス
   bio?: string
   createdAt: number
+  /** Seconds. When handle, display name or avatar last changed; dates the local profile proof. */
+  profileUpdatedAt?: number
 }
 
 // --- ピアプロフィール ---
