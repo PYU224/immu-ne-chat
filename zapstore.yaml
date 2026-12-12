@@ -22,9 +22,11 @@ license: MIT
 tags: [messaging, nostr, p2p, offline, bluetooth]
 
 icon: ./resources/icon.png
+# Store images with sample data (fictional names, a throwaway contact QR).
 images:
-  - ./sample.jpg
-  - ./sample2.jpg
-  - ./sample3.jpg
+  - ./store/screenshots/1-nearby.jpg
+  - ./store/screenshots/2-chat.jpg
+  - ./store/screenshots/3-contact.jpg
+  - ./store/screenshots/4-private.jpg
 release_notes: ./CHANGELOG.md
 supported_nips: ["17", "44", "59"]
