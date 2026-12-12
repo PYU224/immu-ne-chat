@@ -22,3 +22,4 @@ export { tracedRelaySocket } from '../../src/services/dmWireDiagnostics'
 export { createAndroidRetryClock } from '../../src/services/androidRetryClock'
 
 export { buildLocalProfileProof, verifyLocalProfileProof, pictureFingerprint, LOCAL_PROFILE_KIND } from '../../src/services/localProfile'
+export { keyFingerprint, identicon, normalizeName, findLookalikes } from '../../src/services/keyIdentity'

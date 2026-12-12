@@ -133,6 +133,7 @@ function eventToProfile(event: Event): PeerProfile {
     handle: metadata.name ?? event.pubkey.slice(0, 8),
     displayName: metadata.display_name ?? metadata.name ?? 'Unknown',
     avatarUri: metadata.picture ?? null,
+    bio: typeof metadata.about === 'string' ? metadata.about.slice(0, 1000) : undefined,
     nip05: metadata.nip05 ?? null,
     rssi: undefined,
     geohash: null,
@@ -321,6 +322,13 @@ export class NostrService {
    * kind:0は仕様上も発見用途の公開データなのでNIP-17でラップしない
    * ★ 全リレーに並列発行し、geohashタグも付与して検索・発見しやすくする
    */
+  /** Resolves once a profile publish in progress (if any) has finished, at most after `timeoutMs`. */
+  async profilePublishSettled(timeoutMs = 10_000): Promise<void> {
+    const inFlight = this._profilePublishInFlight
+    if (!inFlight) return
+    await Promise.race([inFlight.catch(() => {}), new Promise(resolve => setTimeout(resolve, timeoutMs))])
+  }
+
   async publishProfile(lat?: number, lng?: number): Promise<void> {
     if (!this.enabled) {
       debugLogger.info('POLICY', 'Nostr operation blocked: publishProfile')
@@ -334,6 +342,7 @@ export class NostrService {
       h: this.account.handle,
       n: this.account.displayName,
       a: this.account.avatar ?? this.account.avatarUri ?? '',
+      b: this.account.bio ?? '',
       g: locationKey,
     })
     const now = Date.now()
@@ -377,6 +386,7 @@ export class NostrService {
         name: this.account.handle,
         display_name: this.account.displayName,
         picture: this.account.avatar ?? this.account.avatarUri ?? '',
+        ...(this.account.bio ? { about: this.account.bio } : {}),
         immunechat: true,
       }),
       pubkey: this.account.publicKey,

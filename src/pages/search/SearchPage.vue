@@ -47,8 +47,8 @@
             <div v-else class="avatar-ph">{{ profile.displayName.charAt(0).toUpperCase() }}</div>
           </ion-avatar>
           <ion-label>
-            <h2>{{ profile.displayName }}</h2>
-            <p>@{{ profile.handle }} · <span class="pubkey-short">{{ profile.publicKey.slice(0, 12) }}...</span></p>
+            <h2>{{ profile.displayName }} <span v-if="isContact(profile.publicKey)" class="contact-badge">{{ t('ui.saved_contact') }}</span></h2>
+            <p class="key-row"><key-identity :public-key="profile.publicKey" :size="16" compact /> @{{ profile.handle }} · <span class="pubkey-short">{{ profile.publicKey.slice(0, 12) }}...</span></p>
           </ion-label>
           <ion-button
             fill="outline"
@@ -87,7 +87,10 @@
           </ion-avatar>
           <h2>{{ selectedProfile.displayName }}</h2>
           <p class="modal-handle">@{{ selectedProfile.handle }}</p>
+          <key-identity :public-key="selectedProfile.publicKey" :size="32" />
           <p class="modal-key">{{ selectedProfile.publicKey }}</p>
+          <p v-if="selectedProfile.bio" class="modal-bio">{{ selectedProfile.bio }}</p>
+          <lookalike-warning :profile="selectedProfile" />
         </div>
         <div class="modal-actions">
           <ion-button
@@ -128,6 +131,10 @@ import { useRouter } from 'vue-router'
 import { nostrService } from '@/services/nostrService'
 import { useConversationsStore } from '@/stores/conversations'
 import type { PeerProfile } from '@/types'
+import KeyIdentity from '@/components/KeyIdentity.vue'
+import LookalikeWarning from '@/components/LookalikeWarning.vue'
+import { normalizeName } from '@/services/keyIdentity'
+import { isPlaceholderName } from '@/services/peerProfile'
 
 const router = useRouter()
 const conversationsStore = useConversationsStore()
@@ -151,6 +158,63 @@ function isConnected(pubkey: string): boolean {
 function isSending(pubkey: string): boolean {
   return sendingSet.value.has(pubkey)
 }
+function isContact(pubkey: string): boolean {
+  return conversationsStore.contacts.has(pubkey) && !conversationsStore.blockList.has(pubkey)
+}
+
+// ── 検索結果を最新のプロフィールにそろえる ──
+// 名前検索(NIP-50)のリレーは古い索引を返すことがある。結果は署名日時で比べ、
+// 保存済みの連絡先・通常リレーの最新kind 0のうち新しい方を表示する。
+function isNewer(candidate: PeerProfile, current: PeerProfile): boolean {
+  return (candidate.profileUpdatedAt ?? -1) > (current.profileUpdatedAt ?? -1)
+}
+function withContactCache(profile: PeerProfile): PeerProfile {
+  const contact = conversationsStore.contacts.get(profile.publicKey)
+  if (!contact || isPlaceholderName(contact.displayName, contact.publicKey) || isNewer(profile, contact)) return profile
+  return { ...profile, displayName: contact.displayName, handle: contact.handle || profile.handle,
+    avatarUri: contact.avatarUri || profile.avatarUri, bio: contact.bio ?? profile.bio,
+    profileUpdatedAt: contact.profileUpdatedAt ?? profile.profileUpdatedAt }
+}
+function upsertResult(profile: PeerProfile) {
+  const shown = withContactCache(profile)
+  const index = results.value.findIndex(p => p.publicKey === profile.publicKey)
+  if (index < 0) {
+    seenKeys.add(profile.publicKey)
+    results.value.push(shown)
+  } else if (isNewer(shown, results.value[index])) {
+    results.value[index] = shown
+    if (selectedProfile.value?.publicKey === shown.publicKey) selectedProfile.value = shown
+  }
+}
+const refreshedKeys = new Set<string>()
+let refreshTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleLatestRefresh(generation: number) {
+  clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(async () => {
+    const keys = results.value.map(p => p.publicKey).filter(k => !refreshedKeys.has(k))
+    if (!keys.length || generation !== searchGeneration) return
+    keys.forEach(k => refreshedKeys.add(k))
+    const latest = await nostrService.fetchProfiles(keys)
+    if (generation !== searchGeneration) return
+    for (const profile of latest.values()) {
+      const key = keys.find(k => k.toLowerCase() === profile.publicKey.toLowerCase())
+      if (key) upsertResult({ ...profile, publicKey: key })
+    }
+  }, 1200)
+}
+/** 連絡先は端末内の名前でも探す。名前を変えた相手も新しい名前で見つかる。 */
+function addContactMatches(q: string) {
+  const needle = normalizeName(q.replace(/^@/, ''))
+  if (!needle) return
+  const self = nostrService.account?.publicKey
+  for (const contact of conversationsStore.contacts.values()) {
+    if (contact.publicKey === self || !isContact(contact.publicKey) ||
+        isPlaceholderName(contact.displayName, contact.publicKey)) continue
+    if (normalizeName(contact.displayName).includes(needle) || normalizeName(contact.handle).includes(needle)) {
+      upsertResult(contact)
+    }
+  }
+}
 
 let searchGeneration = 0
 let searchTimeout: ReturnType<typeof setTimeout> | undefined
@@ -161,6 +225,8 @@ async function onSearch() {
   if (!q) return
   const generation = searchGeneration
   searching.value = true
+  addContactMatches(q)
+  if (results.value.length) { searching.value = false; searched.value = true; scheduleLatestRefresh(generation) }
   searchTimeout = setTimeout(() => {
     if (generation !== searchGeneration) return
     searching.value = false
@@ -170,9 +236,9 @@ async function onSearch() {
   }, 8500)
   try {
     const cancel = await nostrService.searchUsers(q, (profile) => {
-      if (generation !== searchGeneration || seenKeys.has(profile.publicKey)) return
-      seenKeys.add(profile.publicKey)
-      results.value.push(profile)
+      if (generation !== searchGeneration) return
+      upsertResult(profile)
+      scheduleLatestRefresh(generation)
       searching.value = false
       searched.value = true
     })
@@ -189,6 +255,8 @@ async function onSearch() {
 function clearResults() {
   searchGeneration++
   clearTimeout(searchTimeout)
+  clearTimeout(refreshTimer)
+  refreshedKeys.clear()
   cancelPrev?.()
   cancelPrev = null
   results.value = []
@@ -252,6 +320,9 @@ async function openChat(profile: PeerProfile) {
 </script>
 
 <style scoped>
+.contact-badge { font-size: 0.7rem; color: var(--ion-color-success-shade, #2e7d32); border: 1px solid currentColor; border-radius: 8px; padding: 0 6px; margin-left: 4px; vertical-align: middle; }
+.key-row { display: flex; align-items: center; gap: 6px; }
+.modal-bio { white-space: pre-wrap; font-size: 0.9rem; line-height: 1.5; margin: 8px 0 0; }
 .hint-area {
   display: flex; flex-direction: column; align-items: center;
   justify-content: center; padding: 4rem 2rem; gap: 1rem;

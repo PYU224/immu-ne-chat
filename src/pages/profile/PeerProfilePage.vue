@@ -20,6 +20,13 @@
         </div>
         <h2 class="display-name">{{ peerProfile.displayName }}</h2>
         <p class="handle">@{{ peerProfile.handle }}</p>
+        <div class="badges">
+          <ion-chip v-if="isContact" color="success" outline>{{ t('ui.saved_contact') }}</ion-chip>
+          <ion-chip v-if="isFollowing" color="primary" outline>{{ t('ui.following_eccff1') }}</ion-chip>
+        </div>
+        <key-identity :public-key="props.publicKey" :size="36" />
+        <p v-if="peerProfile.bio" class="bio">{{ peerProfile.bio }}</p>
+        <lookalike-warning class="ion-padding-horizontal" :profile="peerProfile" />
 
         <!-- 距離バッジ -->
         <ion-chip v-if="peerProfile.rssi" color="warning" size="small">
@@ -80,12 +87,14 @@ import {
   IonSpinner,
 } from '@ionic/vue'
 import { chatbubbleOutline, bluetoothOutline, copyOutline } from 'ionicons/icons'
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useConversationsStore } from '@/stores/conversations'
 import { nostrService } from '@/services/nostrService'
 import type { PeerProfile } from '@/types'
+import KeyIdentity from '@/components/KeyIdentity.vue'
+import LookalikeWarning from '@/components/LookalikeWarning.vue'
 import { Clipboard } from '@capacitor/clipboard'
 import { toastController } from '@ionic/vue'
 
@@ -98,6 +107,7 @@ const peerProfile = ref<PeerProfile | null>(null)
 const shortKey = computed(() => props.publicKey.slice(0, 12) + '...')
 const isFollowing = computed(() => conversationsStore.followList.has(props.publicKey))
 const isBlocked = computed(() => conversationsStore.blockList.has(props.publicKey))
+const isContact = computed(() => conversationsStore.contacts.has(props.publicKey))
 
 function rssiToDistance(rssi: number): number {
   const txPower = -59
@@ -157,29 +167,32 @@ async function copyKey() {
   }
 }
 
+// 連絡先は保存済みの(署名付きで更新される)プロフィールを表示し、後から届いた
+// アイコンもそのまま反映する。連絡先でない相手は取得した内容を表示するだけで保存しない。
+const fetchedProfile = ref<PeerProfile | null>(null)
+watch([() => conversationsStore.contacts.get(props.publicKey), fetchedProfile],
+  ([contact, fetched]) => { peerProfile.value = contact ?? fetched ?? null }, { immediate: true })
+
 onMounted(async () => {
-  peerProfile.value = conversationsStore.contacts.get(props.publicKey) ?? null
-  // 保存済みのプロフィールを先に出し、裏で最新のkind 0を取り直す。
   const key = props.publicKey
   const fetched = await nostrService.fetchProfile(key)
-  if (!fetched) return
-  if (conversationsStore.blockList.has(key)) {
-    if (!peerProfile.value) peerProfile.value = fetched
-    return
-  }
+  if (!fetched || key !== props.publicKey) return
+  fetchedProfile.value = fetched
   const current = conversationsStore.contacts.get(key)
+  if (!current || conversationsStore.blockList.has(key)) return
   await conversationsStore.saveContact({
     ...fetched,
     publicKey: key,
-    avatarUri: fetched.avatarUri ?? current?.avatarUri,
-    following: current?.following ?? fetched.following,
-    blocked: current?.blocked ?? fetched.blocked,
+    avatarUri: fetched.avatarUri ?? current.avatarUri,
+    following: current.following ?? fetched.following,
+    blocked: current.blocked ?? fetched.blocked,
   })
-  if (key === props.publicKey) peerProfile.value = conversationsStore.contacts.get(key) ?? fetched
 })
 </script>
 
 <style scoped>
+.badges { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
+.bio { white-space: pre-wrap; text-align: center; margin: 4px 24px 0; font-size: 0.9rem; line-height: 1.5; }
 .avatar-area {
   display: flex;
   flex-direction: column;

@@ -19,7 +19,8 @@ const routes: RouteRecordRaw[] = [
   },
   { path: '/settings/relays', component: () => import('@/pages/settings/RelaySettingsPage.vue'), meta: { requiresAuth: true } },
   { path: '/chat/:pubkey', component: () => import('@/pages/chat/ChatPage.vue'), props: true, meta: { requiresAuth: true } },
-  { path: '/profile/:pubkey', component: () => import('@/pages/profile/PeerProfilePage.vue'), props: true, meta: { requiresAuth: true } },
+  // The page's prop is publicKey; `props: true` would pass `pubkey` and leave it undefined.
+  { path: '/profile/:pubkey', component: () => import('@/pages/profile/PeerProfilePage.vue'), props: route => ({ publicKey: String(route.params.pubkey) }), meta: { requiresAuth: true } },
   { path: '/account', component: () => import('@/pages/profile/ProfilePage.vue'), meta: { requiresAuth: true } },
   { path: '/debug/log', component: () => import('@/pages/debug/DebugLogPage.vue'), meta: { requiresAuth: true } },
 ]

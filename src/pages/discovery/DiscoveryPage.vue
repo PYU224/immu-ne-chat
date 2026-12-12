@@ -137,7 +137,7 @@
     <ion-modal
       :is-open="showRequestModal"
       :initial-breakpoint="0.6"
-      :breakpoints="[0, 0.6]"
+      :breakpoints="[0, 0.6, 1]"
       handle-behavior="cycle"
       @didDismiss="showRequestModal = false"
     >
@@ -149,6 +149,14 @@
           </ion-avatar>
           <h2>{{ peerDisplayName(selectedPeer) }}</h2>
           <p class="modal-handle" v-if="hasNostrKey(selectedPeer)">@{{ peerHandle(selectedPeer) }}</p>
+          <div v-if="hasNostrKey(selectedPeer)" class="modal-badges">
+            <ion-chip v-if="isContact(selectedPeer)" color="success" outline>{{ t('ui.saved_contact') }}</ion-chip>
+            <ion-chip v-if="conversationsStore.followList.has(peerKey(selectedPeer))" color="primary" outline>{{ t('ui.following_eccff1') }}</ion-chip>
+          </div>
+          <key-identity v-if="hasNostrKey(selectedPeer)" :public-key="peerKey(selectedPeer)" :size="32" />
+          <p v-if="peerBio(selectedPeer)" class="modal-bio">{{ peerBio(selectedPeer) }}</p>
+          <lookalike-warning v-if="hasNostrKey(selectedPeer)"
+            :profile="{ publicKey: peerKey(selectedPeer), displayName: peerDisplayName(selectedPeer), avatarUri: peerAvatar(selectedPeer) }" />
 
           <!-- トランスポート表示 -->
           <div class="modal-transport">
@@ -176,6 +184,9 @@
           <ion-button expand="block" fill="outline" @click="openChat" :disabled="!hasNostrKey(selectedPeer)">
             <ion-icon :icon="chatbubbleOutline" slot="start" />{{ t('ui.send_message') }}
           </ion-button>
+          <ion-button expand="block" fill="outline" @click="openPeerProfile" :disabled="!hasNostrKey(selectedPeer)">
+            <ion-icon :icon="personOutline" slot="start" />{{ t('ui.view_profile') }}
+          </ion-button>
           <ion-button expand="block" fill="outline" color="danger" @click="blockPeer"> {{ t('ui.block') }} </ion-button>
         </div>
       </ion-content>
@@ -194,8 +205,11 @@ import {
 } from '@ionic/vue'
 import {
   peopleOutline, globeOutline, bluetoothOutline, wifiOutline,
-  refreshOutline, personAddOutline, chatbubbleOutline,
+  refreshOutline, personAddOutline, chatbubbleOutline, personOutline,
 } from 'ionicons/icons'
+import KeyIdentity from '@/components/KeyIdentity.vue'
+import LookalikeWarning from '@/components/LookalikeWarning.vue'
+import { isPlaceholderName } from '@/services/peerProfile'
 import { ref, computed, onMounted, onUnmounted, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -277,18 +291,44 @@ function hasNostrKey(peer: NearbyPeer): boolean {
 function peerKey(peer: NearbyPeer): string {
   return peer.profile?.publicKey ?? peer.pubkey ?? peer.publicKey ?? peer.peerId
 }
+/**
+ * 表示するプロフィール。署名付きで更新される連絡先の保存分と、Nostrで取得した分の
+ * うち新しい方を使う。BLE/NANの名乗り(署名なし)は、どちらも無い時だけ使う。
+ */
+function bestProfile(peer: NearbyPeer): PeerProfile | undefined {
+  const key = peerKey(peer)
+  const contact = isValidNostrKey(key) ? conversationsStore.contacts.get(key) : undefined
+  const usableContact = contact && !isPlaceholderName(contact.displayName, key) ? contact : undefined
+  const fetched = peer.profile
+  if (usableContact && (!fetched || (usableContact.profileUpdatedAt ?? -1) >= (fetched.profileUpdatedAt ?? -1))) return usableContact
+  return fetched ?? usableContact
+}
+function isContact(peer: NearbyPeer): boolean {
+  const key = peerKey(peer)
+  return conversationsStore.contacts.has(key) && !conversationsStore.blockList.has(key)
+}
+function peerBio(peer: NearbyPeer): string | undefined {
+  return bestProfile(peer)?.bio
+}
+function openPeerProfile() {
+  if (!selectedPeer.value) return
+  const key = peerKey(selectedPeer.value)
+  if (!isValidNostrKey(key)) return
+  showRequestModal.value = false
+  router.push(`/profile/${key}`)
+}
 function peerDisplayName(peer: NearbyPeer): string {
-  const name = peer.profile?.displayName ?? peer.displayName
+  const name = bestProfile(peer)?.displayName ?? peer.displayName
   if (name && name !== '?') return name
   if (peer.handle && !peer.handle.includes(':')) return peer.handle
   return t('ui.unknown_user')
 }
 function peerHandle(peer: NearbyPeer): string {
-  const h = peer.profile?.handle ?? peer.handle ?? ''
+  const h = bestProfile(peer)?.handle ?? peer.handle ?? ''
   return h.includes(':') ? '...' : h
 }
 function peerAvatar(peer: NearbyPeer): string | undefined {
-  return peer.profile?.avatarUri ?? peer.avatar
+  return bestProfile(peer)?.avatarUri || peer.avatar
 }
 function peerInitial(peer: NearbyPeer): string {
   return peerDisplayName(peer).charAt(0).toUpperCase() || '?'
@@ -356,7 +396,8 @@ async function onPeerTap(peer: NearbyPeer) {
     const state = await connectionLedger.status(accountStore.account.publicKey, key)
     connectionStatus.value = t(`ui.connection_status_${state}`)
   }
-  if (transportPolicy.isAllowed('nostr') && isValidNostrKey(key) && !peer.profile) {
+  // 表示は保存分で即座に出し、最新のkind 0を裏で取り直す(古い名前のままにしない)。
+  if (transportPolicy.isAllowed('nostr') && isValidNostrKey(key)) {
     nostrService.fetchProfile(key).then(profile => {
       if (profile) {
         const existing = peers.value.get(key)
@@ -735,6 +776,8 @@ onUnmounted(() => {
 .modal-avatar { width: 80px; height: 80px; margin-bottom: 0.5rem; }
 .modal-peer-info h2 { margin: 0; font-size: 1.3rem; font-weight: 700; }
 .modal-handle { margin: 0; color: var(--ion-color-medium); font-size: 0.9rem; }
+.modal-badges { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
+.modal-bio { white-space: pre-wrap; font-size: 0.9rem; line-height: 1.5; margin: 6px 0 0; }
 .modal-transport {
   display: flex; align-items: center; gap: 8px;
   margin-top: 4px;

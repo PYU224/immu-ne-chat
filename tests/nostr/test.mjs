@@ -281,6 +281,23 @@ try {
     assert.ok(typical <= 700, `typical sealed proof ${typical} B fits NAN control follow-ups`)
     assert.ok(longJa <= 760, `20-character Japanese name sealed proof ${longJa} B fits NAN control follow-ups`)
     console.log(`PASS local profile proof: signature binds name, avatar fingerprint, time and sender; ephemeral kind; sealed ${typical}/${longJa} B`)
+    const { keyFingerprint, identicon, normalizeName, findLookalikes } = await import('./bundle.mjs')
+    assert.equal(keyFingerprint(a.publicKey), `${a.publicKey.slice(0, 8)} … ${a.publicKey.slice(-8)}`)
+    const ia = identicon(a.publicKey), ib = identicon(b.publicKey)
+    assert.deepEqual(identicon(a.publicKey.toUpperCase()), ia, 'the pattern depends only on the key')
+    assert.ok(ia.cells.length === 8 && ia.cells.every(row => row.length === 8 && row.join() === [...row].reverse().join()), '8x8 mirrored grid')
+    assert.ok(JSON.stringify(ia) !== JSON.stringify(ib), 'different keys give different patterns')
+    assert.equal(normalizeName(' Ｓａｋｕｒａ　Ｈ '), 'sakurah', 'width, case and spaces are folded')
+    const contacts = [
+      { publicKey: b.publicKey, displayName: 'さくら', handle: 'sakura', avatarUri: avatar },
+      { publicKey: 'c'.repeat(64), displayName: 'Blocked', handle: 'x', blocked: true },
+    ]
+    assert.deepEqual(findLookalikes({ publicKey: a.publicKey, displayName: 'さくら ', avatarUri: undefined }, contacts).map(l => l.reason), ['name'])
+    assert.deepEqual(findLookalikes({ publicKey: a.publicKey, displayName: 'Other', avatarUri: avatar }, contacts).map(l => l.reason), ['avatar'])
+    assert.equal(findLookalikes({ publicKey: b.publicKey, displayName: 'さくら', avatarUri: avatar }, contacts).length, 0, 'the contact itself is not a look-alike')
+    assert.equal(findLookalikes({ publicKey: a.publicKey, displayName: 'blocked' }, contacts).length, 0, 'blocked contacts are not compared')
+    assert.equal(findLookalikes({ publicKey: a.publicKey, displayName: a.publicKey.slice(0, 12) }, [{ publicKey: b.publicKey, displayName: a.publicKey.slice(0, 12) }]).length, 0, 'placeholder names never match')
+    console.log('PASS key identity: fingerprint, mirrored key-derived pattern, folded names, look-alike contacts')
   }
 
   const sender = setup(a)

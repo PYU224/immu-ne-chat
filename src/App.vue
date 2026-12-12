@@ -75,7 +75,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
-import { NativeLocal, configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
+import { NativeLocal, configureNativeLocal, setNativeLocalSync, clearNativeLocal, sendNativeText } from '@/services/nativeLocal'
 import { needsPeerProfile, profileRefreshDue } from '@/services/peerProfile'
 import { buildLocalProfileProof, verifyLocalProfileProof, pictureFingerprint, LOCAL_PROFILE_TYPE } from '@/services/localProfile'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
@@ -350,6 +350,7 @@ async function refreshContactProfiles(reason: string) {
       const profile = profiles.get(key.toLowerCase())
       const current = conversationsStore.contacts.get(key)
       if (!profile || blocked.has(key) || current?.blocked) continue
+      if (profile.avatarUri && pendingAvatars.has(key)) await applyPendingAvatar(key, profile.avatarUri, 'nostr_refresh')
       if (current?.profileUpdatedAt !== undefined && profile.profileUpdatedAt !== undefined &&
           profile.profileUpdatedAt <= current.profileUpdatedAt) continue
       await conversationsStore.saveContact({
@@ -371,16 +372,43 @@ async function refreshContactProfiles(reason: string) {
 
 // ── 近距離(BLE/NAN)でのプロフィール直接同期 ──
 // 近くに来た連絡先へ、署名付きの「名前+アイコンの指紋」を暗号化して送る。
-// 受け手は保存済みより新しければ名前を更新し、アイコンの指紋が違えば
-// Nostrのkind 0からアイコン本体を取る(BLE/NANの制御メッセージには載らない大きさのため)。
+// 受け手は保存済みより新しければ名前を更新し、アイコンの指紋が違えば本体を取りに行く。
+// アイコン本体は NAN → Nostr の順で取る。NANで直接もらえば、誰が誰のプロフィールを
+// 取りに来たかをリレーに知られない。BLEは一度に約20KBまでなのでアイコンには使わない。
 const localProfileSent = new Map<string, number>()
 const LOCAL_PROFILE_RESEND_MS = 30 * 60_000
+
+function isLocalContact(peerId: string): boolean {
+  const contact = conversationsStore.contacts.get(peerId)
+  return !!contact && !contact.blocked && !(conversationsStore.blockList as Set<string>).has(peerId)
+}
+
+/** Small sealed control to a nearby contact: one NAN follow-up when possible, else BLE. */
+async function sendLocalControl(peerId: string, payload: string, tag: string): Promise<'aware' | 'ble' | null> {
+  if (getPeerCapabilities().get(peerId)?.wifiAware && transportPolicy.isAllowed('aware')) {
+    try {
+      const sealed = await sealForPeer(peerId, payload)
+      await sendChunkedAwareMessage(peerId, sealed, `pf_${Math.random().toString(36).slice(2, 10)}`, { control: true })
+      debugLogger.info('APP', `${tag} sent (aware) to ${peerId.slice(0, 16)}`, `bytes=${sealed.length}`)
+      return 'aware'
+    } catch (e) {
+      debugLogger.warn('WIFI', `${tag} send failed (aware) — trying BLE: ${e}`)
+    }
+  }
+  const address = transportPolicy.isAllowed('ble') ? bleService.getAllDeviceAddressesByPubkey(peerId)[0] : undefined
+  if (address && await bleMessaging.sendProfile(address, peerId, payload)) {
+    debugLogger.info('APP', `${tag} sent (ble) to ${peerId.slice(0, 16)}`)
+    return 'ble'
+  }
+  debugLogger.debug('APP', `${tag} not sent to ${peerId.slice(0, 16)}: no local route`)
+  return null
+}
+
 async function sendLocalProfileProof(peerId: string) {
   const account = accountStore.account
   if (!account || peerId === account.publicKey || !account.profileUpdatedAt) return
-  const contact = conversationsStore.contacts.get(peerId)
   // 知らない端末には送らない。名前の配布先を連絡先に限る。
-  if (!contact || contact.blocked || (conversationsStore.blockList as Set<string>).has(peerId)) return
+  if (!isLocalContact(peerId)) return
   const key = `${peerId}:${account.publicKey}:${account.profileUpdatedAt}`
   const now = Date.now()
   if (now - (localProfileSent.get(key) ?? 0) < LOCAL_PROFILE_RESEND_MS) return
@@ -399,36 +427,144 @@ async function sendLocalProfileProof(peerId: string) {
     debugLogger.warn('APP', 'local profile proof failed', String(e))
     return
   }
-  if (getPeerCapabilities().get(peerId)?.wifiAware && transportPolicy.isAllowed('aware')) {
-    try {
-      const sealed = await sealForPeer(peerId, payload)
-      await sendChunkedAwareMessage(peerId, sealed, `pf_${Math.random().toString(36).slice(2, 10)}`, { control: true })
-      debugLogger.info('APP', `local profile sent (aware) to ${peerId.slice(0, 16)}`, `bytes=${sealed.length}`)
-      return
-    } catch (e) {
-      debugLogger.warn('WIFI', `local profile send failed (aware) — trying BLE: ${e}`)
-    }
-  }
-  const address = transportPolicy.isAllowed('ble') ? bleService.getAllDeviceAddressesByPubkey(peerId)[0] : undefined
-  if (address && await bleMessaging.sendProfile(address, peerId, payload)) {
-    debugLogger.info('APP', `local profile sent (ble) to ${peerId.slice(0, 16)}`)
-    return
-  }
   // 次に見つかった時にもう一度試す。
-  localProfileSent.delete(key)
-  debugLogger.debug('APP', `local profile not sent to ${peerId.slice(0, 16)}: no local route`)
+  if (!await sendLocalControl(peerId, payload, 'local profile')) localProfileSent.delete(key)
 }
 
 // 近くに居る間にプロフィールを編集した場合も、再発見を待たずに送る。
+// Nostrへの公開が終わってから送る: 先に届くと、受け手がNostrに取りに行った時に
+// まだ旧いアイコンしか無い(実機ログで確認)。
 watch(() => accountStore.account?.profileUpdatedAt, (now, before) => {
   if (!now || before === undefined || now === before) return
-  const cutoff = Date.now() - 2 * 60_000
-  for (const [peerId, cap] of getPeerCapabilities()) {
-    if (cap.lastSeen >= cutoff) void sendLocalProfileProof(peerId)
-  }
+  setTimeout(() => {
+    void nostrService.profilePublishSettled().then(() => {
+      if (accountStore.account?.profileUpdatedAt !== now) return
+      const cutoff = Date.now() - 2 * 60_000
+      for (const [peerId, cap] of getPeerCapabilities()) {
+        if (cap.lastSeen >= cutoff) void sendLocalProfileProof(peerId)
+      }
+    })
+  }, 0)
 })
 
-const localAvatarFetchInFlight = new Set<string>()
+// ── アイコン本体の取得 (NAN → Nostr) ──
+interface PendingAvatar {
+  fingerprint: string
+  nostrAttempt: number
+  nanRequestedAt: number
+  timer?: ReturnType<typeof setTimeout>
+}
+const pendingAvatars = new Map<string, PendingAvatar>()
+/** NANで返事を待つ時間。データパスの準備に約5秒かかる。 */
+const AVATAR_NAN_WAIT_MS = 20_000
+const AVATAR_NAN_REREQUEST_MS = 60_000
+/** Nostrの公開直後はリレーからまだ旧いkind 0が返ることがあるので、間隔を空けて取り直す。 */
+const AVATAR_NOSTR_RETRY_MS = [0, 15_000, 45_000, 120_000]
+const MAX_AVATAR_CHARS = 300_000
+
+function canFetchAvatarOverNan(peerId: string): boolean {
+  return transportPolicy.isAllowed('aware') && !!getPeerCapabilities().get(peerId)?.wifiAware
+}
+
+function wantAvatar(peerId: string, fingerprint: string) {
+  const existing = pendingAvatars.get(peerId)
+  if (existing?.fingerprint === fingerprint) return
+  if (existing?.timer) clearTimeout(existing.timer)
+  const entry: PendingAvatar = { fingerprint, nostrAttempt: 0, nanRequestedAt: 0 }
+  pendingAvatars.set(peerId, entry)
+  if (canFetchAvatarOverNan(peerId)) {
+    void requestAvatarOverNan(peerId, entry)
+    entry.timer = setTimeout(() => void fetchPendingAvatarFromNostr(peerId, fingerprint), AVATAR_NAN_WAIT_MS)
+  } else {
+    void fetchPendingAvatarFromNostr(peerId, fingerprint)
+  }
+}
+
+async function requestAvatarOverNan(peerId: string, entry: PendingAvatar) {
+  entry.nanRequestedAt = Date.now()
+  const sent = await sendLocalControl(peerId, JSON.stringify({ type: 'avatar_req', p: entry.fingerprint }), 'avatar request')
+  if (!sent) entry.nanRequestedAt = 0
+}
+
+/** 再発見のたびに、取り込めていないアイコンをもう一度NANで頼む(1分に1回まで)。 */
+function retryPendingAvatar(peerId: string) {
+  const entry = pendingAvatars.get(peerId)
+  if (!entry || !canFetchAvatarOverNan(peerId) || Date.now() - entry.nanRequestedAt < AVATAR_NAN_REREQUEST_MS) return
+  void requestAvatarOverNan(peerId, entry)
+}
+
+async function fetchPendingAvatarFromNostr(peerId: string, fingerprint: string) {
+  const entry = pendingAvatars.get(peerId)
+  if (!entry || entry.fingerprint !== fingerprint) return
+  entry.timer = undefined
+  if (!transportPolicy.isAllowed('nostr')) return
+  const attempt = entry.nostrAttempt++
+  try {
+    const fetched = await nostrService.fetchProfile(peerId)
+    if (fetched?.avatarUri && await applyPendingAvatar(peerId, fetched.avatarUri, 'nostr')) return
+  } catch (e) {
+    debugLogger.warn('APP', 'avatar fetch failed (nostr)', String(e))
+  }
+  const current = pendingAvatars.get(peerId)
+  if (current !== entry) return
+  const delay = AVATAR_NOSTR_RETRY_MS[attempt + 1]
+  debugLogger.info('APP', `avatar not on relays yet: ${peerId.slice(0, 16)}`,
+    delay === undefined ? 'retry=periodic' : `retry_in=${delay}ms`)
+  // 試し尽くした後も保留は残す。定期確認・再発見・NANのどれかで揃えば採用する。
+  if (delay !== undefined) entry.timer = setTimeout(() => void fetchPendingAvatarFromNostr(peerId, fingerprint), delay)
+}
+
+/** 署名された指紋と一致するアイコンだけを採用する。kind 0の日時は問わない。 */
+async function applyPendingAvatar(peerId: string, picture: string, via: string): Promise<boolean> {
+  const entry = pendingAvatars.get(peerId)
+  if (!entry || pictureFingerprint(picture) !== entry.fingerprint) return false
+  if (picture.length > MAX_AVATAR_CHARS || !/^(?:data:image\/(?:jpeg|png|webp);base64,|https:\/\/)/.test(picture)) {
+    debugLogger.warn('APP', `avatar rejected: ${peerId.slice(0, 16)}`, `via=${via} length=${picture.length}`)
+    return false
+  }
+  const latest = conversationsStore.contacts.get(peerId)
+  if (!latest || !isLocalContact(peerId)) return false
+  if (entry.timer) clearTimeout(entry.timer)
+  pendingAvatars.delete(peerId)
+  await conversationsStore.saveContact({ ...latest, avatarUri: picture })
+  debugLogger.success('APP', `avatar applied: ${peerId.slice(0, 16)}`, `via=${via}`)
+  return true
+}
+
+// 相手からの要求に、自分の今のアイコンをNANのデータパスで返す。
+const avatarRepliesSent = new Map<string, number>()
+async function handleAvatarRequest(fromPubkey: string, request: { p?: unknown }, route: string) {
+  const account = accountStore.account
+  const picture = account?.avatar ?? account?.avatarUri
+  if (!account || !picture || !isLocalContact(fromPubkey) || !transportPolicy.isAllowed('aware')) return
+  // 指紋が違う要求は旧いプロフィールに対するもの。相手には新しい署名が別に届く。
+  if (request.p !== pictureFingerprint(picture)) return
+  const key = `${fromPubkey}:${request.p}`
+  if (Date.now() - (avatarRepliesSent.get(key) ?? 0) < AVATAR_NAN_REREQUEST_MS) return
+  avatarRepliesSent.set(key, Date.now())
+  try {
+    // 'pfa_' はネイティブ側で新着通知の対象外。サイズが大きいのでデータパスに乗る。
+    const result = await sendNativeText(fromPubkey, JSON.stringify({ type: 'avatar', p: request.p, picture }),
+      `pfa_${Math.random().toString(36).slice(2, 12)}`)
+    debugLogger.info('APP', `avatar sent to ${fromPubkey.slice(0, 16)}`, `via=${result.route} request=${route}`)
+  } catch (e) {
+    avatarRepliesSent.delete(key)
+    debugLogger.warn('APP', `avatar send failed to ${fromPubkey.slice(0, 16)}`, String(e))
+  }
+}
+
+/** BLE 'prof' と NAN の制御メッセージで届く、プロフィール関連の入口。 */
+async function handleLocalProfileControl(fromPubkey: string, parsed: any, route: string) {
+  if (!parsed || typeof parsed !== 'object' || fromPubkey === accountStore.account?.publicKey) return
+  if (parsed.type === LOCAL_PROFILE_TYPE) await handleLocalProfileProof(fromPubkey, parsed, route)
+  else if (parsed.type === 'avatar_req') await handleAvatarRequest(fromPubkey, parsed, route)
+  else if (parsed.type === 'avatar' && typeof parsed.picture === 'string') {
+    if (!await applyPendingAvatar(fromPubkey, parsed.picture, route)) {
+      debugLogger.debug('APP', `avatar ignored from ${fromPubkey.slice(0, 16)}`, `via=${route}`)
+    }
+  }
+}
+
 async function handleLocalProfileProof(fromPubkey: string, proof: unknown, route: string) {
   const owner = accountStore.account?.publicKey
   if (!owner || fromPubkey === owner) return
@@ -438,9 +574,16 @@ async function handleLocalProfileProof(fromPubkey: string, proof: unknown, route
     return
   }
   const current = conversationsStore.contacts.get(fromPubkey)
-  if (!current || current.blocked || (conversationsStore.blockList as Set<string>).has(fromPubkey)) return
+  if (!current || !isLocalContact(fromPubkey)) return
+  const noAvatar = verified.pictureFingerprint === pictureFingerprint('')
   if (current.profileUpdatedAt !== undefined && verified.createdAt <= current.profileUpdatedAt) {
     debugLogger.debug('APP', `local profile not newer: ${fromPubkey.slice(0, 16)}`, `via=${route}`)
+    // 名前は最新でも、前回アイコン本体を取り損ねていれば取り直す。
+    if (verified.createdAt === current.profileUpdatedAt && !noAvatar &&
+        verified.pictureFingerprint !== pictureFingerprint(current.avatarUri)) {
+      if (pendingAvatars.has(fromPubkey)) retryPendingAvatar(fromPubkey)
+      else wantAvatar(fromPubkey, verified.pictureFingerprint)
+    }
     return
   }
   const avatarChanged = verified.pictureFingerprint !== pictureFingerprint(current.avatarUri)
@@ -450,31 +593,18 @@ async function handleLocalProfileProof(fromPubkey: string, proof: unknown, route
     handle: verified.handle || current.handle,
     displayName: verified.displayName,
     // 指紋が「アイコン無し」を示すなら消す。違うアイコンなら本体が届くまで旧いものを出す。
-    avatarUri: verified.pictureFingerprint === pictureFingerprint('') ? '' : current.avatarUri,
+    avatarUri: noAvatar ? '' : current.avatarUri,
     profileUpdatedAt: verified.createdAt,
   })
   debugLogger.success('APP', `local profile applied: ${verified.displayName}`,
     `via=${route} avatarChanged=${avatarChanged}`)
-  if (!avatarChanged || verified.pictureFingerprint === pictureFingerprint('') ||
-      localAvatarFetchInFlight.has(fromPubkey) || !transportPolicy.isAllowed('nostr')) return
-  localAvatarFetchInFlight.add(fromPubkey)
-  try {
-    const fetched = await nostrService.fetchProfile(fromPubkey)
-    // 署名された指紋と一致するアイコンだけを採用する。kind 0の日時は問わない
-    // (近距離の方が先に届くため、kind 0の日時の方が古いことがある)。
-    if (!fetched?.avatarUri || pictureFingerprint(fetched.avatarUri) !== verified.pictureFingerprint) {
-      debugLogger.info('APP', `local profile avatar not on relays yet: ${fromPubkey.slice(0, 16)}`)
-      return
-    }
-    const latest = conversationsStore.contacts.get(fromPubkey)
-    if (!latest || latest.blocked || owner !== accountStore.account?.publicKey) return
-    await conversationsStore.saveContact({ ...latest, avatarUri: fetched.avatarUri })
-    debugLogger.success('APP', `local profile avatar fetched: ${fromPubkey.slice(0, 16)}`)
-  } catch (e) {
-    debugLogger.warn('APP', 'local profile avatar fetch failed', String(e))
-  } finally {
-    localAvatarFetchInFlight.delete(fromPubkey)
+  if (noAvatar || !avatarChanged) {
+    const stale = pendingAvatars.get(fromPubkey)
+    if (stale?.timer) clearTimeout(stale.timer)
+    pendingAvatars.delete(fromPubkey)
+    return
   }
+  wantAvatar(fromPubkey, verified.pictureFingerprint)
 }
 
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
@@ -514,6 +644,7 @@ async function handleBlePeerFound(peer: NearbyBLEPeer) {
   peerFoundDebounce.set(debounceKey, now)
 
   void sendLocalProfileProof(peer.pubkey)
+  retryPendingAvatar(peer.pubkey)
 
   // 同一アカウント端末へのソーシャル同期
   const myPubkey = accountStore.account?.publicKey
@@ -777,8 +908,8 @@ async function handleBleMessage(msg: { fromPubkey: string; fromDeviceAddress?: s
         void resendChunks(parsed.m, parsed.need, msg.fromPubkey)
         return
       }
-      if (parsed.type === LOCAL_PROFILE_TYPE) {
-        if (route !== 'nostr') await handleLocalProfileProof(msg.fromPubkey, parsed, route)
+      if (parsed.type === LOCAL_PROFILE_TYPE || parsed.type === 'avatar_req' || parsed.type === 'avatar') {
+        if (route !== 'nostr') await handleLocalProfileControl(msg.fromPubkey, parsed, route)
         return
       }
       if (parsed.type === 'immunechat_retract' && parsed.msgId) {
@@ -1169,7 +1300,7 @@ async function initializeWithAccount(acc: any) {
       if ((conversationsStore.blockList as Set<string>).has(fromPubkey)) return
       let parsed: unknown
       try { parsed = JSON.parse(payload) } catch { return }
-      await handleLocalProfileProof(fromPubkey, parsed, 'ble')
+      await handleLocalProfileControl(fromPubkey, parsed, 'ble')
     }
     bleMessaging.onSyncMessage = async (payload: string, fromPubkey: string) => {
       // 同期は同じアカウントの別端末からだけ受ける。復号できるのは「自分宛てに
