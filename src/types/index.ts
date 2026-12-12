@@ -29,6 +29,8 @@ export interface PeerProfile {
   rssi?: number          // BLE RSSI（PeerProfilePage表示用）
   geohash?: string | null
   lastSeen?: number
+  /** created_at (seconds) of the signed kind 0 this profile came from. */
+  profileUpdatedAt?: number
   following?: boolean
   blocked?: boolean
 }

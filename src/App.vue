@@ -76,7 +76,7 @@ import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
 import { NativeLocal, configureNativeLocal, setNativeLocalSync, clearNativeLocal } from '@/services/nativeLocal'
-import { needsPeerProfile } from '@/services/peerProfile'
+import { needsPeerProfile, profileRefreshDue } from '@/services/peerProfile'
 import { updatePeerWifiAware, updatePeerBle, removePeerBle, clearAllWifiAware, getPeerCapabilities, setTransportFailureHandler, wifiAwareReady, notifyAwareDelivered, transportSend } from '@/composables/useTransport'
 import { ingestAwarePacket, sendChunkedAwareMessage, notifyAwareSendFailed, resendChunks, registerPeerResolver, resolveSrcHint } from '@/composables/useWifiAware'
 import { setTransportKeys, sealForPeer, openFromPeer, isSealed, getAwareFileKey, getAwarePsk } from '@/services/transportCrypto'
@@ -269,10 +269,12 @@ function hasResolvedProfile(peerId: string): boolean {
 }
 
 function resolvePeerProfile(peerId: string): Promise<void> {
-  if (hasResolvedProfile(peerId)) return Promise.resolve()
   const active = profileResolveInFlight.get(peerId)
   if (active) return active
   const now = Date.now()
+  // 名前が確定済みの相手も、間隔を空けて取り直す(名前変更を拾うため)。
+  if (hasResolvedProfile(peerId) &&
+      !profileRefreshDue(profileResolveLastAttempt.get(peerId), now)) return Promise.resolve()
   if (now - (profileResolveLastAttempt.get(peerId) ?? 0) < PROFILE_RESOLVE_RETRY_MS) {
     return Promise.resolve()
   }
@@ -298,6 +300,7 @@ function resolvePeerProfile(peerId: string): Promise<void> {
         return
       }
       const current = conversationsStore.contacts.get(peerId)
+      if (current?.blocked || conversationsStore.blockList.has(peerId)) return
       await conversationsStore.saveContact({
         ...profile,
         publicKey: peerId,
@@ -311,6 +314,49 @@ function resolvePeerProfile(peerId: string): Promise<void> {
   })().finally(() => profileResolveInFlight.delete(peerId))
   profileResolveInFlight.set(peerId, task)
   return task
+}
+
+// 会話のある相手のプロフィール(kind 0)をまとめて取り直す。一覧の名前・アイコンを
+// チャットを開かなくても更新するため。古いイベントでの巻き戻しは
+// mergePeerProfile(created_at比較)が防ぐ。
+let contactProfileRefreshAt: number | undefined
+let contactProfileRefreshInFlight = false
+async function refreshContactProfiles(reason: string) {
+  const owner = accountStore.account?.publicKey
+  if (!owner || contactProfileRefreshInFlight || !transportPolicy.isAllowed('nostr') ||
+      !nostrService.isEnabled() || !profileRefreshDue(contactProfileRefreshAt, Date.now())) return
+  const blocked = conversationsStore.blockList as Set<string>
+  const keys = [...new Set([...conversationsStore.conversations.values()]
+    .map(c => c.peerPubkey ?? c.peerPublicKey)
+    .filter((k): k is string => !!k && k !== owner && !blocked.has(k)))]
+  if (!keys.length) return
+  contactProfileRefreshInFlight = true
+  contactProfileRefreshAt = Date.now()
+  try {
+    const profiles = await nostrService.fetchProfiles(keys)
+    if (owner !== accountStore.account?.publicKey) return
+    let updated = 0
+    for (const key of keys) {
+      const profile = profiles.get(key.toLowerCase())
+      const current = conversationsStore.contacts.get(key)
+      if (!profile || blocked.has(key) || current?.blocked) continue
+      if (current?.profileUpdatedAt !== undefined && profile.profileUpdatedAt !== undefined &&
+          profile.profileUpdatedAt <= current.profileUpdatedAt) continue
+      await conversationsStore.saveContact({
+        ...profile,
+        publicKey: key,
+        avatarUri: profile.avatarUri ?? current?.avatarUri,
+        following: current?.following ?? false,
+        blocked: current?.blocked ?? false,
+      })
+      updated++
+    }
+    debugLogger.info('APP', `contact profiles refreshed (${reason})`, `checked=${keys.length} updated=${updated}`)
+  } catch (e: any) {
+    debugLogger.warn('APP', 'contact profile refresh failed', e?.message ?? String(e))
+  } finally {
+    contactProfileRefreshInFlight = false
+  }
 }
 
 async function handleBlePeerFound(peer: NearbyBLEPeer) {
@@ -820,6 +866,7 @@ onMounted(async () => {
     if (suspendedMs >= SUSPENDED_SOCKET_RESET_MS) nostrService.resetRelays(undefined, `app_resume_after_${Math.round(suspendedMs / 1000)}s`)
     nostrService.recoverDMs('app_resume')
     void readNetworkStatus().then(() => recoverNostrOutbox('app_resume'))
+    if (nostrRecoveryReady) void refreshContactProfiles('app_resume')
   }))
   keepRecoveryListener(Network.addListener('networkStatusChange', ({ connected }) => {
     observeNetwork(connected)
@@ -828,6 +875,8 @@ onMounted(async () => {
   outboxRecoveryTimer = setInterval(() => {
     void conversationsStore.expirePendingMessages().catch(e => debugLogger.warn('APP', 'outbox_expiry_failed', String(e)))
     recoverNostrOutbox('periodic_30s')
+    // 15分間隔はrefreshContactProfiles側で制御する。
+    if (nostrRecoveryReady && document.visibilityState === 'visible') void refreshContactProfiles('periodic')
   }, 30_000)
   debugLogger.info('DIAG', 'app_mounted', JSON.stringify({ visibility: document.visibilityState }))
   // WiFi Awareのチャンク外装に載る送信者ヒント(先頭8hex)から
@@ -1653,6 +1702,7 @@ async function initializeWithAccount(acc: any) {
     if (transportPolicy.isAllowed('nostr')) {
       nostrService.publishProfile().catch(() => {})
       nostrService.publishDmRelayList().catch(() => {})
+      void refreshContactProfiles('startup')
     }
 }
 

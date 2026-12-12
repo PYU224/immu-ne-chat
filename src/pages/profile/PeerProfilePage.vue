@@ -159,12 +159,23 @@ async function copyKey() {
 
 onMounted(async () => {
   peerProfile.value = conversationsStore.contacts.get(props.publicKey) ?? null
-  if (!peerProfile.value) {
-    peerProfile.value = await nostrService.fetchProfile(props.publicKey)
-    if (peerProfile.value) {
-      await conversationsStore.saveContact(peerProfile.value)
-    }
+  // 保存済みのプロフィールを先に出し、裏で最新のkind 0を取り直す。
+  const key = props.publicKey
+  const fetched = await nostrService.fetchProfile(key)
+  if (!fetched) return
+  if (conversationsStore.blockList.has(key)) {
+    if (!peerProfile.value) peerProfile.value = fetched
+    return
   }
+  const current = conversationsStore.contacts.get(key)
+  await conversationsStore.saveContact({
+    ...fetched,
+    publicKey: key,
+    avatarUri: fetched.avatarUri ?? current?.avatarUri,
+    following: current?.following ?? fetched.following,
+    blocked: current?.blocked ?? fetched.blocked,
+  })
+  if (key === props.publicKey) peerProfile.value = conversationsStore.contacts.get(key) ?? fetched
 })
 </script>
 
