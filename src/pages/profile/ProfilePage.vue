@@ -582,6 +582,7 @@ async function saveProfile() {
     bio: editBio.value.trim(),
     avatar: editAvatarUri.value ?? undefined,
   })
+  if (accountStore.account) nostrService.setAccount(accountStore.account)
   nostrService.publishProfile().catch(() => {})
   editing.value = false
   ;(await toastController.create({

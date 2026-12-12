@@ -3,6 +3,8 @@
 - Pick up a contact's name and avatar changes. A contact was fetched from Nostr only while it had no real name yet, so once a name was saved a later rename never arrived. Opening a chat or a contact's profile now fetches the latest profile again (at most once a minute per chat), and contacts with conversations are re-checked every 15 minutes and on app resume.
 - Compare every relay's copy of a profile by its signed timestamp and keep the newest, instead of taking the first relay that answers. An older copy from a slow relay can no longer roll a profile back.
 - Send profile changes straight to nearby contacts over BLE or Wi-Fi Aware. When a contact comes into range, each side sends its name and a fingerprint of its avatar, signed with its account key and encrypted for that contact. The receiver checks the signature and applies the name if it is newer than the cached one; if the avatar changed, it fetches the avatar from Nostr and accepts it only when it matches the signed fingerprint. Profile edits are sent to contacts already in range at once. Only contacts receive it, and it never shows a notification.
+- After a profile edit, publish the new name and avatar on Nostr, BLE and Wi-Fi Aware at once. The Nostr service and the BLE announce kept the profile from app start until the next restart, so contacts that had just received the new name were switched back to the old one.
+- Never let a name without a signed time (BLE announce, Wi-Fi Aware discovery, search results) overwrite a signed profile.
 - Accept same-account social sync over BLE only from the account's own devices. Before, any contact could send a sync payload that imported follow and block lists.
 - Add the Zapstore link to the README.
 

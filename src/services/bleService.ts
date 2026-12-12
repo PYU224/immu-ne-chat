@@ -82,6 +82,26 @@ export class BleService {
     } catch { /* ignore */ }
   }
 
+  private identity?: { pubkey: string; maxHops: number }
+
+  /**
+   * Update the name in the BLE announce after a profile edit. The native side only
+   * stores the identity fields here, so calling initialize again is safe while running.
+   * Without this the announce kept the name from app start.
+   */
+  async updateIdentity(myPublicKey: string, myHandle: string, myDisplayName: string): Promise<void> {
+    if (!this.initialized || this.identity?.pubkey !== myPublicKey) return
+    try {
+      await BleMesh.initialize({
+        pubkey: myPublicKey, handle: myHandle, displayName: myDisplayName,
+        announceInterval: 30_000, maxHops: this.identity.maxHops,
+      })
+      debugLogger.info('BLE', 'announce identity updated', `handle=${myHandle}`)
+    } catch (e: any) {
+      debugLogger.warn('BLE', 'announce identity update failed', e?.message)
+    }
+  }
+
   async initialize(
     myPublicKey: string,
     myHandle: string,
@@ -129,6 +149,7 @@ export class BleService {
     }
 
     // BLEメッシュ初期化
+    this.identity = { pubkey: myPublicKey, maxHops }
     try {
       await BleMesh.initialize({
         pubkey: myPublicKey,
