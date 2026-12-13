@@ -257,7 +257,7 @@ try {
   console.log('PASS shared contact messages: identifier found in text, secrets never matched or searched')
 
   {
-    const { buildLocalProfileProof, verifyLocalProfileProof, pictureFingerprint, LOCAL_PROFILE_KIND } = await import('./bundle.mjs')
+    const { buildLocalProfileProof, verifyLocalProfileProof, pictureFingerprint, textFingerprint, LOCAL_PROFILE_KIND } = await import('./bundle.mjs')
     const avatar = 'data:image/jpeg;base64,' + 'A'.repeat(40000)
     const now = 1797071000
     const proof = buildLocalProfileProof({ privateKey: a.privateKey, handle: 'yajuu', displayName: '野獣先輩9315', picture: avatar, createdAt: now })
@@ -280,7 +280,20 @@ try {
     const longJa = sealedLength(buildLocalProfileProof({ privateKey: a.privateKey, handle: 'a'.repeat(20), displayName: 'あ'.repeat(20), picture: avatar, createdAt: now }))
     assert.ok(typical <= 700, `typical sealed proof ${typical} B fits NAN control follow-ups`)
     assert.ok(longJa <= 760, `20-character Japanese name sealed proof ${longJa} B fits NAN control follow-ups`)
-    console.log(`PASS local profile proof: signature binds name, avatar fingerprint, time and sender; ephemeral kind; sealed ${typical}/${longJa} B`)
+    // Bio: only its fingerprint travels, and it is signed. Without a bio the proof keeps
+    // the original format, so versions that do not know `b` still verify it.
+    assert.equal('b' in proof, false, 'no bio, no b field')
+    const bio = 'あいうえお'.repeat(200)
+    const withBio = buildLocalProfileProof({ privateKey: a.privateKey, handle: 'yajuu', displayName: '野獣先輩9315', picture: avatar, bio, createdAt: now })
+    assert.equal(withBio.b, textFingerprint(bio))
+    assert.equal(verifyLocalProfileProof(JSON.parse(JSON.stringify(withBio)), a.publicKey, now).bioFingerprint, textFingerprint(bio))
+    assert.equal(verifyLocalProfileProof({ ...withBio, b: textFingerprint('other') }, a.publicKey, now), null, 'a changed bio fingerprint breaks the signature')
+    const { b: _dropped, ...stripped } = withBio
+    assert.equal(verifyLocalProfileProof(stripped, a.publicKey, now), null, 'dropping the bio fingerprint breaks the signature')
+    assert.equal(verifyLocalProfileProof({ ...withBio, b: 'zz' }, a.publicKey, now), null)
+    const longJaBio = sealedLength(buildLocalProfileProof({ privateKey: a.privateKey, handle: 'a'.repeat(20), displayName: 'あ'.repeat(20), picture: avatar, bio, createdAt: now }))
+    assert.ok(longJaBio <= 760, `proof with a bio fingerprint ${longJaBio} B fits NAN control follow-ups`)
+    console.log(`PASS local profile proof: signature binds name, avatar and bio fingerprints, time and sender; ephemeral kind; sealed ${typical}/${longJa}/${longJaBio} B`)
     const { keyFingerprint, identicon, normalizeName, findLookalikes } = await import('./bundle.mjs')
     assert.equal(keyFingerprint(a.publicKey), `${a.publicKey.slice(0, 8)} … ${a.publicKey.slice(-8)}`)
     const ia = identicon(a.publicKey), ib = identicon(b.publicKey)
