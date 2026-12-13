@@ -1,3 +1,9 @@
+## 0.2.0-beta.3 (2026-12-13)
+
+- Send the bio to nearby contacts too. The bio was only in the Nostr profile, so a contact never saw it while either side was in local-only mode. The signed local profile now carries a fingerprint of the bio. The receiver asks for the text over Wi-Fi Aware or BLE, and falls back to Nostr. It accepts the text only if it matches the signed fingerprint, even from an older Nostr profile. Without a bio, the signed profile keeps its old format, so older versions still accept it.
+- Count a bio-only edit as a profile change. Before, only name, handle and avatar edits moved the profile's update time forward, so a new bio never looked newer to contacts.
+- Show the matched contact's key pattern and fingerprint in the look-alike warning. It showed only that contact's name, so a warning caused by an old contact with the same name looked like it was about the profile itself.
+
 ## 0.2.0-beta.2 (2026-12-13)
 
 - Fetch a contact's new avatar over Wi-Fi Aware first, then Nostr. When a nearby contact's signed profile shows a different avatar, the app asks that contact for it over Wi-Fi Aware and accepts it only if it matches the signed fingerprint; relays then never learn whose profile was fetched. Without Wi-Fi Aware, or if no reply comes within 20 seconds, it falls back to Nostr.

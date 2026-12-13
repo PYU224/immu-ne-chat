@@ -248,6 +248,7 @@
     "lookalike_same_name": "連絡先の「{p0}」と同じ名前ですが、公開鍵が違います。",
     "lookalike_same_avatar": "連絡先の「{p0}」と同じアイコンですが、公開鍵が違います。",
     "lookalike_hint": "なりすましの可能性があります。名前やアイコンは誰でも真似できます。公開鍵の模様と英数字で確かめてください。",
+    "lookalike_contact_key": "その連絡先の公開鍵：",
     "public_key_copied": "公開鍵をコピーしました",
     "edit": "編集",
     "change": "変更",

@@ -85,7 +85,8 @@ export const useAccountStore = defineStore('account', () => {
     if ('avatar' in params && params.avatar !== undefined) updated.avatarUri = params.avatar
     const before = account.value
     if (updated.handle !== before.handle || updated.displayName !== before.displayName ||
-        (updated.avatar ?? updated.avatarUri) !== (before.avatar ?? before.avatarUri)) {
+        (updated.avatar ?? updated.avatarUri) !== (before.avatar ?? before.avatarUri) ||
+        (updated.bio ?? '') !== (before.bio ?? '')) {
       updated.profileUpdatedAt = Math.max(Math.floor(Date.now() / 1000), (before.profileUpdatedAt ?? 0) + 1)
     }
     await saveAccount(updated)
