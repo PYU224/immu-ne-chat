@@ -52,6 +52,12 @@
       > {{ t('ui.new_messages') }} </div>
 
       <div ref="messageListRef" class="messages-container">
+        <!-- 古いメッセージは上までスクロールした時に追加で描画する(全件描画すると開くのが重い)。 -->
+        <div v-if="olderHidden > 0" ref="olderSentinelRef" class="older-messages">
+          <button type="button" class="older-messages-button" @click="showOlderMessages">
+            {{ t('ui.show_older_messages', { p0: olderHidden }) }}
+          </button>
+        </div>
         <div
           v-for="msg in displayMessages"
           :key="msg.id"
@@ -245,9 +251,55 @@ const previewImage = ref('')
 const shortKey = computed(() => peerPubkey.value.slice(0, 12) + '...')
 const conversation = computed(() => conversationsStore.getOrCreateConversation(peerPubkey.value))
 const peerProfile = computed(() => conversationsStore.contacts.get(peerPubkey.value) ?? null)
+const allMessages = computed(() => conversationsStore.getMessages(conversation.value.id))
+
+// ── 描画するメッセージの範囲 ──
+// 長い会話を全件描画すると、開くたびに数百〜数千行の部品を作ることになり重い。
+// 最新のCHAT_PAGE_SIZE件から描画し、上端までスクロールしたら古い分を足していく。
+// 新着は末尾に足すだけなので、読んでいる位置はずれない。
+const CHAT_PAGE_SIZE = 50
+/** 先頭から描画しない件数。 */
+const olderHidden = ref(0)
+const olderSentinelRef = ref<HTMLElement>()
+function resetMessageWindow() {
+  olderHidden.value = Math.max(0, allMessages.value.length - CHAT_PAGE_SIZE)
+}
+watch(() => conversation.value.id, resetMessageWindow, { immediate: true })
+// 起動直後に開いた場合、履歴の読み込みが後から終わる。最初に届いた時に範囲を決め直す。
+watch(() => allMessages.value.length, (length, previous) => { if (!previous && length) resetMessageWindow() })
 const displayMessages = computed(() =>
-  conversationsStore.getMessages(conversation.value.id)
+  allMessages.value.slice(Math.min(olderHidden.value, allMessages.value.length))
 )
+
+let showingOlder = false
+async function showOlderMessages() {
+  if (showingOlder || olderHidden.value === 0) return
+  showingOlder = true
+  try {
+    const viewport: HTMLElement | undefined = await contentRef.value?.$el?.getScrollElement()
+    // 下端からの距離を保つ。上に行が増えても、見ていたメッセージが動かない。
+    const fromBottom = viewport ? viewport.scrollHeight - viewport.scrollTop : 0
+    olderHidden.value = Math.max(0, olderHidden.value - CHAT_PAGE_SIZE)
+    await nextTick()
+    if (viewport) viewport.scrollTop = viewport.scrollHeight - fromBottom
+  } finally {
+    showingOlder = false
+  }
+}
+
+let olderObserver: IntersectionObserver | undefined
+function observeOlderSentinel(viewport: HTMLElement) {
+  olderObserver?.disconnect()
+  olderObserver = new IntersectionObserver(entries => {
+    // 開いた直後(最新を追っている間)は足さない。ユーザーが上へ戻った時だけ。
+    if (entries.some(entry => entry.isIntersecting) && !followingLatest.value) void showOlderMessages()
+  }, { root: viewport, rootMargin: '200px 0px 0px 0px' })
+  if (olderSentinelRef.value) olderObserver.observe(olderSentinelRef.value)
+}
+watch(olderSentinelRef, element => {
+  olderObserver?.disconnect()
+  if (element && olderObserver) olderObserver.observe(element)
+})
 
 // BLEで相手が見えている場合はBLE表示
 const isBleAvailable = computed(() => !!bleService.getDeviceAddressByPubkey(peerPubkey.value))
@@ -850,6 +902,8 @@ function detachScroll() {
   viewGeneration++
   follower?.stop()
   follower = undefined
+  olderObserver?.disconnect()
+  olderObserver = undefined
 }
 
 async function attachScroll() {
@@ -861,6 +915,7 @@ async function attachScroll() {
     followingLatest.value = following
     if (following) hasNewMessages.value = false
   })
+  observeOlderSentinel(viewport)
 }
 
 // Attach before the enter transition so the page never shows the oldest rows
@@ -869,13 +924,15 @@ onIonViewWillEnter(() => { void attachScroll() })
 onIonViewDidEnter(() => { void attachScroll() })
 onIonViewWillLeave(detachScroll)
 
-watch(displayMessages, (newMsgs, oldMsgs) => {
+watch(allMessages, (newMsgs, oldMsgs) => {
   const lengthChanged = !oldMsgs || newMsgs.length > oldMsgs.length
   if (lengthChanged && follower && !followingLatest.value) {
     if (isMyMessage(newMsgs[newMsgs.length - 1])) scrollToBottom()
     else hasNewMessages.value = true
   }
-  // OGP: 長さ変化に関わらず未処理メッセージをチェック（送信側も含む）
+})
+// OGP: 描画している範囲だけ。古い分は表示した時に調べる。
+watch(displayMessages, newMsgs => {
   newMsgs.forEach((msg: any) => {
     if (!ogpMap.value.has(msg.id)) loadOgpForMessage(msg)
   })
@@ -1010,6 +1067,11 @@ onIonViewWillEnter(() => {
 }
 
 /* ── メッセージ一覧 ── */
+.older-messages { display: flex; justify-content: center; padding: 4px 0 8px; }
+.older-messages-button {
+  background: none; border: none; padding: 6px 12px; border-radius: 14px;
+  color: var(--ion-color-primary); font-size: 0.85rem;
+}
 .messages-container {
   padding: 12px 10px 20px;
   display: flex;
