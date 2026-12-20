@@ -57,8 +57,14 @@
 
     <ion-content ref="contentRef" :scroll-events="true">
       <div class="log-container" ref="logListRef">
+        <!-- 描画は末尾から一定件数まで。1万行を全部描画すると画面が重くなる。 -->
+        <div v-if="hiddenEntryCount > 0" class="older-log">
+          <button type="button" class="older-log-button" @click="showOlderEntries">
+            {{ t('ui.show_older_log_entries', { p0: hiddenEntryCount }) }}
+          </button>
+        </div>
         <div
-          v-for="entry in filteredEntries"
+          v-for="entry in visibleEntries"
           :key="`${entry.sessionId}:${entry.id}`"
           :class="['log-row', `lv-${entry.level.toLowerCase()}`]"
           @click="selectedEntry = selectedEntry?.sessionId === entry.sessionId && selectedEntry?.id === entry.id ? null : entry"
@@ -115,7 +121,7 @@ import {
   toastController,
 } from '@ionic/vue'
 import { shareOutline, trashOutline, copyOutline } from 'ionicons/icons'
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, shallowRef, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { debugLogger, type LogEntry, type LogLevel, type LogTag } from '@/services/debugLogger'
 import { Clipboard } from '@capacitor/clipboard'
 import { Share } from '@capacitor/share'
@@ -128,7 +134,11 @@ const TAGS: LogTag[] = [
 ]
 const LEVELS: LogLevel[] = ['ERROR', 'WARN', 'SUCCESS', 'INFO', 'DEBUG']
 
-const allEntries = ref<LogEntry[]>(debugLogger.getAll())
+// ログは書き換えないので、Vueに1件ずつ監視させない(1万件を包み直すと重い)。
+const allEntries = shallowRef<LogEntry[]>(debugLogger.getAll())
+/** 描画する件数。上の「さらに表示」で増やす。 */
+const LOG_PAGE_SIZE = 300
+const visibleCount = ref(LOG_PAGE_SIZE)
 const filterTag = ref<LogTag | null>(null)
 const filterLevel = ref<LogLevel | null>(null)
 const selectedEntry = ref<LogEntry | null>(null)
@@ -145,14 +155,23 @@ const filteredEntries = computed(() => {
   )
 })
 
+const visibleEntries = computed(() => filteredEntries.value.slice(-visibleCount.value))
+const hiddenEntryCount = computed(() => Math.max(0, filteredEntries.value.length - visibleCount.value))
+
+function showOlderEntries() {
+  // 古い方を読んでいる間は、新しいログで下へ飛ばさない。
+  autoScroll.value = false
+  const el = logListRef.value
+  const fromBottom = el ? el.scrollHeight - el.scrollTop : 0
+  visibleCount.value += LOG_PAGE_SIZE
+  void nextTick(() => { if (el) el.scrollTop = el.scrollHeight - fromBottom })
+}
+watch([filterTag, filterLevel], () => { visibleCount.value = LOG_PAGE_SIZE })
+
 const counts = computed(() => {
-  const all = allEntries.value
-  return {
-    ERROR: all.filter(e => e.level === 'ERROR').length,
-    WARN: all.filter(e => e.level === 'WARN').length,
-    SUCCESS: all.filter(e => e.level === 'SUCCESS').length,
-    INFO: all.filter(e => e.level === 'INFO').length,
-  }
+  const result = { ERROR: 0, WARN: 0, SUCCESS: 0, INFO: 0 }
+  for (const e of allEntries.value) if (e.level in result) result[e.level as keyof typeof result]++
+  return result
 })
 
 const exportPreview = computed(() => {
@@ -181,10 +200,16 @@ async function scrollToBottom() {
 
 // ログ変化を監視
 let unsubscribe: (() => void) | null = null
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+const LOG_REFRESH_MS = 500
 onMounted(async () => {
+  // ログは1秒に何行も出る。行ごとに1万件を処理し直さず、0.5秒にまとめて反映する。
   unsubscribe = debugLogger.onChange(() => {
-    allEntries.value = debugLogger.getAll()
-    scrollToBottom()
+    if (refreshTimer) return
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null
+      allEntries.value = debugLogger.getAll()
+    }, LOG_REFRESH_MS)
   })
   scrollToBottom()
 
@@ -200,7 +225,11 @@ onMounted(async () => {
     debugLogger.error('WIFI', 'WiFi Aware: チェック失敗', e?.message)
   }
 })
-onUnmounted(() => unsubscribe?.())
+onUnmounted(() => {
+  unsubscribe?.()
+  if (refreshTimer) clearTimeout(refreshTimer)
+  refreshTimer = null
+})
 
 watch(filteredEntries, () => scrollToBottom())
 
@@ -304,6 +333,11 @@ async function shareFile() {
 .autoscroll-toggle { margin-left: 8px; --handle-height: 16px; --handle-width: 16px; height: 20px; }
 
 /* ログコンテナ */
+.older-log { display: flex; justify-content: center; padding: 6px 0; }
+.older-log-button {
+  background: none; border: none; padding: 4px 10px;
+  color: var(--ion-color-primary); font-size: 0.8rem;
+}
 .log-container {
   padding: 4px 0;
   height: 100%; overflow-y: auto;

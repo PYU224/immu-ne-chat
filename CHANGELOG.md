@@ -1,3 +1,9 @@
+## 0.2.0-beta.4 (2026-12-20)
+
+- Save only the messages that changed. Every new message, delivery receipt and read mark rewrote the whole conversation to the database. In long conversations each save took 0.2 to 0.8 seconds on devices, and saves got slower as the conversation grew. The app now writes only the rows that changed or were removed.
+- Open long conversations faster. The chat screen showed every message at once. It now shows the latest 50; scrolling to the top, or tapping "Show earlier messages", adds 50 more without moving the message being read.
+- Make the debug log screen lighter. It drew up to 10,000 lines and redrew all of them for every new log line, several times a second while connected. It now draws the latest 300 lines, adds more on request, and updates at most twice a second. The log file and the JSON export are unchanged.
+
 ## 0.2.0-beta.3 (2026-12-13)
 
 - Send the bio to nearby contacts too. The bio was only in the Nostr profile, so a contact never saw it while either side was in local-only mode. The signed local profile now carries a fingerprint of the bio. The receiver asks for the text over Wi-Fi Aware or BLE, and falls back to Nostr. It accepts the text only if it matches the signed fingerprint, even from an older Nostr profile. Without a bio, the signed profile keeps its old format, so older versions still accept it.
