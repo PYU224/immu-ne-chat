@@ -215,6 +215,9 @@ export class BleService {
       this.onPeersChanged?.(this._getSorted())
     })
 
+    // The native side stops sending peer changes while the app is suspended.
+    ;(BleMesh as any).addListener?.('peersStale', () => { void this.resyncPeers() })
+
     await BleMesh.addListener('rssiUpdated', (event) => {
       debugLogger.debug('BLE', `rssiUpdated: ${event.deviceAddress}`,
         `rssi=${event.rssi} dist=${rssiToDistance(event.rssi).toFixed(1)}m`)
@@ -341,6 +344,19 @@ export class BleService {
       debugLogger.warn('BLE', 'Connected peer snapshot failed', e?.message ?? String(e))
       return this._getSorted()
     }
+  }
+
+  /** After a suspension: one snapshot replaces every peerFound/peerLost missed meanwhile. */
+  async resyncPeers(): Promise<void> {
+    const before = [...this.peerMap.values()]
+    const known = new Set(before.map(peer => peer.deviceAddress))
+    await this.refreshConnectedPeers()
+    for (const peer of before) {
+      if (!this.peerMap.has(peer.deviceAddress)) this.onPeerLost?.(peer.pubkey, peer.deviceAddress)
+    }
+    // refreshConnectedPeers reports the new addresses; the known ones may have
+    // reconnected in between, and finding a peer also retries its pending messages.
+    for (const peer of this.peerMap.values()) if (known.has(peer.deviceAddress)) this.onPeerFound?.(peer)
   }
 
   async requestDiscovery(): Promise<void> {

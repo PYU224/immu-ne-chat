@@ -154,14 +154,85 @@ async function migrateFromPreferencesIfNeeded(): Promise<void> {
 // 会話
 // ============================================================
 
-export async function dbLoadConversations(): Promise<Conversation[]> {
-  const { rows } = await NativeDb.query({
-    sql: 'SELECT data FROM conversations ORDER BY updated_at DESC',
-  })
-  const out: Conversation[] = []
-  for (const r of rows) {
-    try { out.push(JSON.parse(String(r.data))) } catch { /* 破損行はスキップ */ }
+/**
+ * Read failures must never look like "nothing stored". The app saves the whole list
+ * right after loading it, so an empty result from a failed read used to delete every
+ * conversation and message. Only rows this session has read or written are deleted,
+ * and nothing is deleted from a conversation whose messages could not all be read.
+ */
+let knownConversations = new Set<string>()
+let conversationsUnreadable = false
+const unreadableMessages = new Set<string>()
+
+/** True when part of the stored history could not be read in this session. */
+export function dbHistoryIncomplete(): boolean {
+  return conversationsUnreadable || unreadableMessages.size > 0
+}
+
+/** Characters per read: at most 800 KB in UTF-8, below Android's 2 MB CursorWindow. */
+const READ_CHUNK_CHARS = 200_000
+
+/** Read one stored JSON value; a row larger than the CursorWindow is read in parts. */
+async function readData(table: 'conversations' | 'messages', where: string, params: string[]): Promise<string | null> {
+  try {
+    const { rows } = await NativeDb.query({ sql: `SELECT data FROM ${table} WHERE ${where}`, params })
+    return rows.length > 0 ? String(rows[0].data) : null
+  } catch { /* too large for one read */ }
+  const { rows } = await NativeDb.query({ sql: `SELECT length(data) AS n FROM ${table} WHERE ${where}`, params })
+  if (rows.length === 0) return null
+  const length = Number(rows[0].n)
+  let data = ''
+  for (let start = 1; start <= length; start += READ_CHUNK_CHARS) {
+    const part = await NativeDb.query({
+      sql: `SELECT substr(data, ${start}, ${READ_CHUNK_CHARS}) AS part FROM ${table} WHERE ${where}`, params,
+    })
+    if (part.rows.length === 0) return null
+    data += String(part.rows[0].part)
   }
+  return data
+}
+
+/** Row by row, so that one unreadable row does not hide the others. */
+async function readEach(table: 'conversations' | 'messages', idsSql: string, idsParams: string[],
+  where: string, params: (id: string) => string[]): Promise<{ data: string[]; complete: boolean }> {
+  const data: string[] = []
+  let complete = true
+  try {
+    const { rows } = await NativeDb.query({ sql: idsSql, params: idsParams })
+    for (const row of rows) {
+      try {
+        const value = await readData(table, where, params(String(row.id)))
+        if (value !== null) data.push(value)
+      } catch (e) {
+        complete = false
+        debugLogger.error('DB', `${table} row unreadable; kept on disk`, String(e))
+      }
+    }
+  } catch (e) {
+    complete = false
+    debugLogger.error('DB', `${table} unreadable; kept on disk`, String(e))
+  }
+  return { data, complete }
+}
+
+export async function dbLoadConversations(): Promise<Conversation[]> {
+  let stored: string[]
+  conversationsUnreadable = false
+  try {
+    const { rows } = await NativeDb.query({ sql: 'SELECT data FROM conversations ORDER BY updated_at DESC' })
+    stored = rows.map(r => String(r.data))
+  } catch (e) {
+    debugLogger.warn('DB', 'conversation list read failed; reading row by row', String(e))
+    const result = await readEach('conversations',
+      'SELECT id FROM conversations ORDER BY updated_at DESC', [], 'id = ?', id => [id])
+    stored = result.data
+    conversationsUnreadable = !result.complete
+  }
+  const out: Conversation[] = []
+  for (const data of stored) {
+    try { out.push(JSON.parse(data)) } catch { /* 破損行はスキップ */ }
+  }
+  knownConversations = new Set(out.map(c => c.id))
   return out
 }
 
@@ -171,10 +242,10 @@ export async function dbSaveConversations(conversations: Conversation[]): Promis
     params: [c.id, (c as any).lastMessageAt ?? (c as any).updatedAt ?? 0, JSON.stringify(c)],
   }))
   if (statements.length > 0) await NativeDb.batch({ statements })
-  // リストに無い会話(とそのメッセージ)は削除(従来の「全量置き換え」契約の維持)
+  // リストから消えた会話(とそのメッセージ)は削除。読めなかった会話は既知でないため残る。
   const keep = new Set(conversations.map(c => c.id))
-  const { rows } = await NativeDb.query({ sql: 'SELECT id FROM conversations' })
-  const toDelete = rows.map(r => String(r.id)).filter(id => !keep.has(id))
+  for (const id of keep) knownConversations.add(id)
+  const toDelete = [...knownConversations].filter(id => !keep.has(id))
   for (let i = 0; i < toDelete.length; i += 900) {
     const chunk = toDelete.slice(i, i + 900)
     for (const id of chunk) savedRows.delete(id)
@@ -183,6 +254,7 @@ export async function dbSaveConversations(conversations: Conversation[]): Promis
       { sql: `DELETE FROM conversations WHERE id IN (${ph})`, params: chunk },
       { sql: `DELETE FROM messages WHERE conv_id IN (${ph})`, params: chunk },
     ]})
+    for (const id of chunk) { knownConversations.delete(id); unreadableMessages.delete(id) }
   }
 }
 
@@ -197,18 +269,29 @@ export async function dbLoadMessages(conversationId: string, limit?: number): Pr
          SELECT data, ts FROM messages WHERE conv_id = ? ORDER BY ts DESC LIMIT ${Math.max(1, Math.floor(limit))}
        ) ORDER BY ts ASC`
     : 'SELECT data FROM messages WHERE conv_id = ? ORDER BY ts ASC'
-  const { rows } = await NativeDb.query({ sql, params: [conversationId] })
+  let stored: string[]
+  unreadableMessages.delete(conversationId)
+  try {
+    stored = (await NativeDb.query({ sql, params: [conversationId] })).rows.map(r => String(r.data))
+  } catch (e) {
+    debugLogger.warn('DB', 'message read failed; reading row by row', String(e))
+    const result = await readEach('messages',
+      'SELECT id FROM messages WHERE conv_id = ? ORDER BY ts ASC', [conversationId],
+      'conv_id = ? AND id = ?', id => [conversationId, id])
+    stored = limit ? result.data.slice(-limit) : result.data
+    if (!result.complete) unreadableMessages.add(conversationId)
+  }
   const out: Message[] = []
   const cached = new Map<string, string>()
-  for (const r of rows) {
+  for (const data of stored) {
     try {
-      const message: Message = JSON.parse(String(r.data))
+      const message: Message = JSON.parse(data)
       out.push(message)
-      cached.set(message.id, String(r.data))
+      cached.set(message.id, data)
     } catch { /* skip */ }
   }
   // Only a full read knows every stored row; a partial one cannot tell which rows to delete.
-  if (!limit) savedRows.set(conversationId, cached)
+  if (!limit && !unreadableMessages.has(conversationId)) savedRows.set(conversationId, cached)
   else savedRows.delete(conversationId)
   return out
 }
@@ -242,6 +325,9 @@ export async function dbSaveMessages(conversationId: string, messages: Message[]
   for (let i = 0; i < statements.length; i += 500) {
     await NativeDb.batch({ statements: statements.slice(i, i + 500) })
   }
+  // The caller's list lacks the rows that could not be read, so it cannot say what to
+  // delete. The same holds for a conversation that was missing from an incomplete list.
+  if (unreadableMessages.has(conversationId) || (conversationsUnreadable && !cached)) return
   // 渡されたリストが完全な状態(従来契約)なので、リスト外の行(取り消し・削除分)を消す。
   // ★ SQLiteのバインド変数上限(既定999)のためNOT IN(?×1000)は使えない。
   //   JS側で差分を取り、900個ずつIN句で削除する。保存済みの行が分かっていればSELECTも省く。
@@ -279,6 +365,9 @@ export async function dbAppendMessage(conversationId: string, message: Message):
 /** アカウント削除時の全消去 */
 export async function dbWipeAll(): Promise<void> {
   savedRows.clear()
+  knownConversations.clear()
+  unreadableMessages.clear()
+  conversationsUnreadable = false
   try {
     await NativeDb.batch({ statements: [
       { sql: 'DELETE FROM messages' },

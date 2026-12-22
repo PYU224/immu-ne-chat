@@ -161,3 +161,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & java -cp "$testOut;$stdlib" chat.immunechat.blemesh.BleDiscoveryCandidatesTestKt
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/BridgeEventGate.kt') `
+    (Join-Path $here 'BridgeEventGateTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp "$testOut;$stdlib" chat.immunechat.blemesh.BridgeEventGateTestKt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
