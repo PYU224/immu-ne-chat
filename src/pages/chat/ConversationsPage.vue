@@ -22,8 +22,8 @@
           <ion-item button @click="openChat(conv.peerPublicKey ?? conv.peerPubkey)">
             <ion-avatar slot="start">
               <img
-                v-if="conv.peerProfile?.avatarUri"
-                :src="conv.peerProfile.avatarUri"
+                v-if="avatarOf(conv)"
+                :src="avatarOf(conv)"
               />
               <div v-else class="avatar-placeholder">
                 {{ (conv.peerProfile?.displayName ?? '?').charAt(0).toUpperCase() }}
@@ -71,12 +71,18 @@ import { ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useConversationsStore } from '@/stores/conversations'
+import { avatarSource } from '@/services/messageHtml'
 
 const { t, locale } = useI18n()
 const router = useRouter()
 const conversationsStore = useConversationsStore()
 
 const searchQuery = ref('')
+
+function avatarOf(conv: any): string | undefined {
+  return avatarSource(conv.peerProfile?.avatarUri,
+    conversationsStore.followList.has(conv.peerPublicKey ?? conv.peerPubkey))
+}
 
 const filteredConversations = computed(() => {
   const all = conversationsStore.getConversationsSorted()

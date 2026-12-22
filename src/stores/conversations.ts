@@ -30,6 +30,7 @@ import {
   saveConversations as storageSaveConversations,
   loadMessages as storageLoadMessages,
   saveMessages as storageSaveMessages,
+  historyIncomplete as storageHistoryIncomplete,
 } from '@/services/storage'
 import { debugLogger } from '@/services/debugLogger'
 
@@ -193,7 +194,7 @@ export const useConversationsStore = defineStore('conversations', () => {
           msg.status = 'pending'
           await _saveMessages(conv!.id, messages.value.get(conv!.id)!)
         }
-      } else if (!msg || ['delivered', 'retracted', 'cancelled', 'failed'].includes(msg.status)) {
+      } else if (!msg ? !storageHistoryIncomplete() : ['delivered', 'retracted', 'cancelled', 'failed'].includes(msg.status)) {
         ackWaitingMap.value.delete(id)
       }
     }
@@ -975,7 +976,16 @@ export const useConversationsStore = defineStore('conversations', () => {
   }
 
   async function saveContact(profile: PeerProfile) {
-    const saved = mergePeerProfile(contacts.value.get(profile.publicKey), profile)
+    const previous = contacts.value.get(profile.publicKey)
+    const saved = mergePeerProfile(previous, profile)
+    // BLE reports a peer again and again. Saving rewrites every contact with its
+    // avatar, so skip it when this profile is already stored.
+    if (previous && JSON.stringify(previous) === JSON.stringify(saved)) {
+      nostrService.setContactRelayHints(profile.publicKey, saved.relayHints)
+      const known = getConversationByPeer(profile.publicKey)
+      if (known) known.peerProfile = previous
+      return
+    }
     contacts.value.set(profile.publicKey, saved)
     nostrService.setContactRelayHints(profile.publicKey, saved.relayHints)
     const conversation = getConversationByPeer(profile.publicKey)

@@ -18,7 +18,7 @@ export const dbSaveConversations = () => {};
 export const dbLoadMessages = () => [];
 export const dbSaveMessages = () => {};
 export const dbAppendMessage = () => {};
-export const dbWipeAll = () => {};
+export const dbHistoryIncomplete=()=>false,dbWipeAll = () => {};
 `;
 export function boundaries(browser = false) {
   return { name: 'platform-boundaries', setup(b) {

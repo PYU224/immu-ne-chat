@@ -36,6 +36,7 @@ import com.getcapacitor.annotation.PermissionCallback
 class BleMeshPlugin : Plugin() {
 
     private lateinit var service: BleMeshService
+    private val bridgeGate = BridgeEventGate { android.os.SystemClock.elapsedRealtime() }
 
     override fun load() {
         BackgroundDiagnostics.record(context, "plugin_load", detail = BackgroundDiagnostics.environment(context).toString())
@@ -43,9 +44,11 @@ class BleMeshPlugin : Plugin() {
 
         // イベントをCapacitor経由でJSに通知
         service.onPeerFound = { peer ->
-            val evt = JSObject()
-            evt.put("peer", peer.toJSObject())
-            notifyListeners("peerFound", evt)
+            if (bridgeGate.allowPeerChange()) {
+                val evt = JSObject()
+                evt.put("peer", peer.toJSObject())
+                notifyListeners("peerFound", evt)
+            }
         }
 
         service.onScanFailedCallback = { errorCode, reason ->
@@ -59,21 +62,21 @@ class BleMeshPlugin : Plugin() {
             val evt = JSObject()
             evt.put("stage", stage)
             evt.put("detail", detail)
-            notifyListeners("bleDebug", evt)
+            if (bridgeGate.allowTelemetry()) notifyListeners("bleDebug", evt)
         }
 
         service.onScanHeartbeat = { msSinceLastResult, totalResultsSeen ->
             val evt = JSObject()
             evt.put("msSinceLastResult", msSinceLastResult)
             evt.put("totalResultsSeen", totalResultsSeen)
-            notifyListeners("scanHeartbeat", evt)
+            if (bridgeGate.allowTelemetry()) notifyListeners("scanHeartbeat", evt)
         }
 
         service.onPeerLost = { address, pubkey ->
             val evt = JSObject()
             evt.put("deviceAddress", address)
             pubkey?.let { evt.put("pubkey", it) }
-            notifyListeners("peerLost", evt)
+            if (bridgeGate.allowPeerChange()) notifyListeners("peerLost", evt)
         }
 
         service.onRssiUpdated = { address, pubkey, rssi ->
@@ -81,7 +84,7 @@ class BleMeshPlugin : Plugin() {
             evt.put("deviceAddress", address)
             pubkey?.let { evt.put("pubkey", it) }
             evt.put("rssi", rssi)
-            notifyListeners("rssiUpdated", evt)
+            if (bridgeGate.allowTelemetry()) notifyListeners("rssiUpdated", evt)
         }
 
         service.onMessageReceived = { msg, fromAddress, hopCount ->
@@ -151,12 +154,14 @@ class BleMeshPlugin : Plugin() {
 
     override fun handleOnResume() {
         super.handleOnResume()
+        if (bridgeGate.resumed()) notifyListeners("peersStale", JSObject())
         BleRecoveryReceiver.cancel(context, "activity_resume")
         BleMeshService.resumeForegroundDiscovery()
         BackgroundDiagnostics.record(context, "activity_resume", detail = BackgroundDiagnostics.environment(context).toString())
     }
 
     override fun handleOnPause() {
+        bridgeGate.paused()
         BleRecoveryReceiver.schedule(context)
         BleMeshService.enterBackgroundDiscovery(context)
         BackgroundDiagnostics.record(context, "activity_pause", detail = BackgroundDiagnostics.environment(context).toString())

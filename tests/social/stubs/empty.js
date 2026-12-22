@@ -12,6 +12,7 @@ export const transportPolicy = { isAllowed: () => __outboxHarness.allowed }
 export async function transportSend(...args) { __outboxHarness.calls.push(args); return __outboxHarness.send(...args) }
 export const useSettingsStore = () => ({ settings: {} })
 export async function loadConversations() { return __outboxHarness.disk ? structuredClone(__outboxHarness.conversations) : [] }
+export const historyIncomplete = () => false
 export async function saveConversations(rows) { if(__outboxHarness.disk) __outboxHarness.conversations=JSON.parse(JSON.stringify(rows)) }
 export async function loadMessages(id) { return structuredClone(__outboxHarness.disk ? __outboxHarness.messages.get(id) ?? [] : []) }
 export const __messageWrites = { fail: 0, calls: 0, rows: [] }

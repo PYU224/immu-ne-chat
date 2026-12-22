@@ -1,3 +1,10 @@
+## 0.2.0-beta.5 (2026-12-22)
+
+- Open quickly after hours in the background. BLE keeps running while the screen side of the app is frozen, and its signal-strength, diagnostic and peer events piled up. All of them were handled before the screen responded: up to 11.7 seconds in device logs. These events are no longer sent while the app is suspended; on return the app reads the current peers once. Messages are stored separately and are not affected. BLE diagnostics from the background no longer appear in the debug log.
+- Never delete conversations because they could not be read. If reading the conversation list failed at startup, the app treated it as empty, saved that, and deleted every conversation and message. Rows that cannot be read now stay on disk, and a row too large for one read is read in parts.
+- Do not load remote images by themselves. An image URL in a received message, or the avatar of a connection request, told the sender's server this device's IP address. Remote images in messages are now links that open when tapped. In connection requests, the conversation list and chats, a remote avatar is shown only for people you follow.
+- Do not rewrite all contacts when a nearby contact is found again with an unchanged profile.
+
 ## 0.2.0-beta.4 (2026-12-20)
 
 - Save only the messages that changed. Every new message, delivery receipt and read mark rewrote the whole conversation to the database. In long conversations each save took 0.2 to 0.8 seconds on devices, and saves got slower as the conversation grew. The app now writes only the rows that changed or were removed.

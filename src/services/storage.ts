@@ -9,7 +9,7 @@ import { Preferences } from '@capacitor/preferences'
 import { SecureKey } from '@/plugins/SecureKey'
 import {
   ensureDb, dbLoadConversations, dbSaveConversations,
-  dbLoadMessages, dbSaveMessages, dbAppendMessage, dbWipeAll,
+  dbLoadMessages, dbSaveMessages, dbAppendMessage, dbWipeAll, dbHistoryIncomplete,
 } from './db'
 import type { Account, Message, Conversation, AppSettings } from '@/types'
 
@@ -204,6 +204,9 @@ export async function loadConversations(): Promise<Conversation[]> {
   }
   return (await getJson<Conversation[]>(KEYS.CONVERSATIONS)) ?? []
 }
+
+/** Part of the stored history could not be read; absence from memory proves nothing. */
+export const historyIncomplete = dbHistoryIncomplete
 
 export async function saveConversations(conversations: Conversation[]): Promise<void> {
   if (await ensureDb()) {

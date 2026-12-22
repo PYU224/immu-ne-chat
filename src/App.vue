@@ -19,7 +19,7 @@
       <ion-content class="ion-padding modal-body" v-if="incomingRequest">
         <div class="request-info">
           <ion-avatar class="request-avatar">
-            <img v-if="incomingRequest.avatarUri" :src="incomingRequest.avatarUri" />
+            <img v-if="avatarSource(incomingRequest.avatarUri, false)" :src="avatarSource(incomingRequest.avatarUri, false)" />
             <div v-else class="avatar-ph">
               {{ incomingRequest.displayName.charAt(0).toUpperCase() }}
             </div>
@@ -75,6 +75,7 @@ import { bleService, type NearbyBLEPeer } from '@/services/bleService'
 import { bleMessaging, type IncomingBleRequest } from '@/services/bleMessaging'
 import { debugLogger } from '@/services/debugLogger'
 import { WifiAware, startLocalEventPump } from '@/plugins/WifiAware'
+import { avatarSource } from '@/services/messageHtml'
 import { NativeLocal, configureNativeLocal, setNativeLocalSync, clearNativeLocal, sendNativeText } from '@/services/nativeLocal'
 import { needsPeerProfile, profileRefreshDue } from '@/services/peerProfile'
 import { buildLocalProfileProof, verifyLocalProfileProof, pictureFingerprint, textFingerprint, LOCAL_PROFILE_TYPE, MAX_BIO_LENGTH } from '@/services/localProfile'

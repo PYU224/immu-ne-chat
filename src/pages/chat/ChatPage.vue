@@ -8,7 +8,7 @@
         <ion-title @click="openPeerProfile">
           <div class="peer-title">
             <ion-avatar class="small-avatar">
-              <img v-if="peerProfile?.avatarUri" :src="peerProfile.avatarUri" />
+              <img v-if="peerAvatar" :src="peerAvatar" />
               <div v-else class="avatar-placeholder">
                 {{ (peerProfile?.displayName ?? '?').charAt(0).toUpperCase() }}
               </div>
@@ -65,7 +65,7 @@
         >
           <!-- peer側アイコン -->
           <div v-if="!isMyMessage(msg)" class="peer-avatar">
-            <img v-if="peerProfile?.avatarUri" :src="peerProfile.avatarUri" />
+            <img v-if="peerAvatar" :src="peerAvatar" />
             <div v-else class="peer-avatar-placeholder">
               {{ (peerProfile?.displayName ?? '?').charAt(0).toUpperCase() }}
             </div>
@@ -214,7 +214,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { marked } from 'marked'
 import { extractUrls, fetchOgp, type OgpData } from '@/services/ogpService'
-import DOMPurify from 'dompurify'
+import { sanitizeMessageHtml as sanitizeHtml, isEmbeddedImage, avatarSource } from '@/services/messageHtml'
 import OgpPreview from '@/components/OgpPreview.vue'
 import { useAccountStore } from '@/stores/account'
 import { useConversationsStore } from '@/stores/conversations'
@@ -372,6 +372,9 @@ const transportIcon = computed(() => {
 
 const transportLabel = computed(() => t(`chat.transport_${currentTransport.value}`))
 
+const peerAvatar = computed(() =>
+  avatarSource(peerProfile.value?.avatarUri, conversationsStore.followList.has(peerPubkey.value)))
+
 function isMyMessage(msg: Message): boolean {
   return (msg.senderPublicKey ?? msg.senderPubkey) === accountStore.account?.publicKey ||
     (msg.senderPublicKey ?? msg.senderPubkey) === ''
@@ -388,27 +391,12 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 }
 
-/** 添付URIとして許可するスキーム: data:image|video / http(s) のみ */
-function isSafeAttachmentUri(uri: unknown): uri is string {
-  if (typeof uri !== 'string') return false
-  return /^data:(image|video)\//i.test(uri) || /^https?:\/\//i.test(uri)
-}
-
-function sanitizeHtml(html: string): string {
-  return DOMPurify.sanitize(html, {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
-    FORBID_ATTR: ['style'],
-    ADD_ATTR: ['controls'],  // 動画プレビュー用
-  })
-}
-
 function renderMarkdown(content: string): string {
   if (content === '(このメッセージは取り消されました)') return escapeHtml(t('chat.retracted'))
   if (content.startsWith('__IMG__')) {
     try {
       const att = JSON.parse(content.slice(7))
-      if (!isSafeAttachmentUri(att.uri)) return escapeHtml(String(att.name ?? t('ui.attachment')))
+      if (!isEmbeddedImage(att.uri)) return escapeHtml(String(att.name ?? t('ui.attachment')))
       return sanitizeHtml(
         `<img src="${escapeHtml(att.uri)}" class="msg-att-img" /><div class="msg-att-name">${escapeHtml(att.name ?? '')}</div>`)
     } catch { return escapeHtml(content) }

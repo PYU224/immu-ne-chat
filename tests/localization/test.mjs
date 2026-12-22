@@ -24,7 +24,7 @@ export const dbSaveConversations = () => {};
 export const dbLoadMessages = () => [];
 export const dbSaveMessages = () => {};
 export const dbAppendMessage = () => {};
-export const dbWipeAll = () => {};
+export const dbHistoryIncomplete=()=>false,dbWipeAll = () => {};
 `
 try {
   await build({
