@@ -168,3 +168,17 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & java -cp "$testOut;$stdlib" chat.immunechat.blemesh.BridgeEventGateTestKt
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'android/app/src/main/java/chat/immunechat/app/LocalReceipt.kt') `
+    (Join-Path $here 'LocalReceiptTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp "$testOut;$stdlib" chat.immunechat.app.LocalReceiptTestKt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $kotlinc -nowarn -d $testOut `
+    (Join-Path $root 'ble-mesh-plugin/android/src/main/java/chat/immunechat/blemesh/NotificationWatch.kt') `
+    (Join-Path $here 'NotificationWatchTest.kt')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& java -cp "$testOut;$stdlib" chat.immunechat.blemesh.NotificationWatchTestKt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
