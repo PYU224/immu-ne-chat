@@ -408,7 +408,7 @@ class LocalRuntime private constructor(private val context: Context) {
         val fresh=store.put(id,JSONObject().put("name",name).put("data",data))
         sink?.invoke("localEventsAvailable",JSObject())
     }
-    private fun queueReceipt(peer:String,mid:String,address:String?) {
+    private fun queueReceipt(peer:String,mid:String,address:String?,duplicate:Boolean) {
         val account = self
         val id = "$account:$peer:$mid"
         if (pendingReceipts.size >= 128 || !pendingReceipts.add(id)) return
@@ -419,24 +419,23 @@ class LocalRuntime private constructor(private val context: Context) {
             val body = JSONObject().put("t","ack").put("mid",mid)
             val sealed = controlCipher(peer,body)
             receiptWorker.execute {
-                var via = "none"
-                val ok = try {
+                val result = try {
                     // Hold only during the actual return attempt, never during retry backoff.
                     receiptWakeLock.acquire(15_000)
-                    if (self != account || !bleUsable()) false
+                    if (self != account || !bleUsable()) ReceiptRoute.NONE
                     else {
                         val service = BleMeshService.getOrCreate(context)
                         val msg = MeshMessage(ttl=3,type=MeshMessageType.MESSAGE,srcPubkey=account,dstPubkey=peer,
                             payload=JSONObject().put("v",4).put("c",sealed).toString())
-                        if (address != null && service.sendReplyToAddress(address,msg)) { via="ble_reply"; true }
-                        else if (sendBle(peer,sealed,account)) { via="ble_write"; true } else false
+                        sendReceipt({ sendBle(peer,sealed,account) },
+                            { address != null && service.sendReplyToAddress(address,msg) })
                     }
-                } catch (_: Exception) { false }
+                } catch (_: Exception) { ReceiptRoute.NONE }
                 finally { if (receiptWakeLock.isHeld) receiptWakeLock.release() }
                 handler.post {
                     if (self != account) { pendingReceipts.remove(id); return@post }
-                    diag("text_receipt_attempt",mid,"attempt=$number route=$via sent=$ok")
-                    if (ok) pendingReceipts.remove(id)
+                    diag("text_receipt_attempt",mid,"attempt=$number route=${result.label} sent=${result.sent} confirmed=${result.confirmed}")
+                    if (receiptDone(result,duplicate)) pendingReceipts.remove(id)
                     else if (allowed("aware") && sendAckFollowup(peer,mid)) {
                         diag("text_receipt_followup_queued",mid);pendingReceipts.remove(id)
                     }
@@ -485,7 +484,7 @@ class LocalRuntime private constructor(private val context: Context) {
                 diag("text_wake_reply_completed",mid,"request=$request")
             }
             // A receipt is only sent after durable storage; duplicates can retry a lost receipt.
-            queueReceipt(peer,mid,address)
+            queueReceipt(peer,mid,address,!fresh)
             // Avatar replies (mid "pfa_") are profile data for the WebView, never a new message.
             if(fresh){if(!mid.startsWith(PROFILE_AVATAR_PREFIX))MessageNotifier.notifyNewMessage(context,peer,route,mid,text);sink?.invoke("localEventsAvailable",JSObject())}
             diag("native_text_saved",mid,"route=$route duplicate=${!fresh}")

@@ -326,6 +326,7 @@ class BleMeshService(private val context: Context) {
                             connectAttempts.remove(address)
                             scheduleLinkLossDiscoveryBurst("probe_failed")
                         } else {
+                            registerNotifications(gatt)
                             // A busy GATT is deferred, not declared dead.
                             peerTable[address]?.let { onPeerFound?.invoke(it) }
                         }
@@ -1247,6 +1248,26 @@ class BleMeshService(private val context: Context) {
     private val serverMtus = ConcurrentHashMap<String, Int>()
     private val pendingServerNotifications = ConcurrentHashMap<String, PendingGattWrite>()
     private val failedNotificationAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val notificationWatches = ConcurrentHashMap<BluetoothGatt, NotificationWatch>()
+
+    /** Local to this device: it registers with the Bluetooth stack and sends nothing. */
+    private fun registerNotifications(gatt: BluetoothGatt): Boolean = try {
+        gatt.services.filter { it.uuid == BleUuids.SERVICE }.maxByOrNull { it.instanceId }
+            ?.getCharacteristic(BleUuids.CHAR_ANNOUNCE)
+            ?.let { gatt.setCharacteristicNotification(it, true) } == true
+    } catch (_: Exception) { false }
+
+    private fun checkNotifications() {
+        notificationWatches.keys.retainAll(connectedClients.values.toSet())
+        val now = android.os.SystemClock.elapsedRealtime()
+        for ((gatt, watch) in notificationWatches) {
+            val state = watch.check(now)
+            if (state == NotificationWatch.Check.OK) continue
+            val registered = registerNotifications(gatt)
+            if (state == NotificationWatch.Check.FIRST_SILENT)
+                BackgroundDiagnostics.record(context, "ble_notifications_silent", "ble", detail = "registered=$registered")
+        }
+    }
     private val serverNotificationLock = Any()
     private val announceInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val gattWriteLocks = ConcurrentHashMap<String, Any>()
@@ -1526,6 +1547,7 @@ class BleMeshService(private val context: Context) {
             connectFailureStreak.remove(address)
             retryCooldownUntil.remove(address)
             retryScheduledAddresses.remove(address)
+            notificationWatches[gatt] = NotificationWatch(android.os.SystemClock.elapsedRealtime())
             finishGattSetup(address, gatt, ready = true)
             startRssiPolling(gatt)
         }
@@ -1536,6 +1558,9 @@ class BleMeshService(private val context: Context) {
         ) {
             if (connectedClients[gatt.device.address] !== gatt) return
             if (characteristic.uuid == BleUuids.CHAR_ANNOUNCE) {
+                notificationWatches[gatt]?.received(android.os.SystemClock.elapsedRealtime())?.let {
+                    BackgroundDiagnostics.record(context, "ble_notifications_resumed", "ble", detail = "silentMs=$it")
+                }
                 val rawValue = characteristic.value ?: return
                 // チャンクパケットかチェック
                 val chunkPkt2 = ChunkPacket.fromBytes(rawValue)
@@ -1555,6 +1580,13 @@ class BleMeshService(private val context: Context) {
                     handleIncomingMessage(msg, gatt.device.address)
                 }
             }
+        }
+
+        /** The stack forgets notification registrations when the peer's services change. */
+        override fun onServiceChanged(gatt: BluetoothGatt) {
+            if (connectedClients[gatt.device.address] !== gatt) return
+            BackgroundDiagnostics.record(context, "ble_service_changed", "ble",
+                detail = "registered=${registerNotifications(gatt)}")
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
@@ -2057,6 +2089,7 @@ class BleMeshService(private val context: Context) {
                     }
                 }
                 pruneUnknownFailureBudget(heartbeatNow)
+                checkNotifications()
                 pruneDiscoveryCandidates(android.os.SystemClock.elapsedRealtime())
                 val elapsed = System.currentTimeMillis() - lastScanResultAt
                 val queued = synchronized(connectQueueLock) { connectQueue.size }
@@ -2120,8 +2153,13 @@ class BleMeshService(private val context: Context) {
      * A sleeping peripheral need not establish a second, reverse GATT connection.
      * Called on a worker; notification completion never means application delivery.
      */
-    fun sendReplyToAddress(address: String, msg: MeshMessage): Boolean =
-        sendServerPayload(address, msg.toBytes())
+    fun sendReplyToAddress(address: String, msg: MeshMessage): Boolean {
+        val ok = sendServerPayload(address, msg.toBytes())
+        if (!ok) BackgroundDiagnostics.record(context, "ble_reply_failed", "ble", detail =
+            "subscribed=${serverSubscribers.contains(address)} timedOut=${failedNotificationAddresses.contains(address)} " +
+            "mtu=${serverMtus[address] ?: -1}")
+        return ok
+    }
 
     private fun sendServerPayload(address: String, bytes: ByteArray): Boolean = synchronized(serverNotificationLock) {
         if (!serverSubscribers.contains(address) || failedNotificationAddresses.contains(address)) return@synchronized false

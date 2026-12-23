@@ -1,3 +1,8 @@
+## 0.2.0-beta.6 (2026-12-23)
+
+- Return delivery receipts over a route that confirms them. Messages sent over BLE could arrive but stay unconfirmed and turn into "failed". The receipt went back as a Bluetooth notification, which counts as sent even when the other app never receives it. Receipts now go first as a Bluetooth write, which the other app answers, and use the notification only without such a connection. If the same message arrives again, the app keeps trying until a receipt is confirmed or handed to Wi-Fi Aware.
+- Register for Bluetooth notifications again when a connected device has been silent for 75 seconds, when its services change, and when the app opens. In device logs, notifications on one connection had stopped while messages still went out on it.
+
 ## 0.2.0-beta.5 (2026-12-22)
 
 - Open quickly after hours in the background. BLE keeps running while the screen side of the app is frozen, and its signal-strength, diagnostic and peer events piled up. All of them were handled before the screen responded: up to 11.7 seconds in device logs. These events are no longer sent while the app is suspended; on return the app reads the current peers once. Messages are stored separately and are not affected. BLE diagnostics from the background no longer appear in the debug log.
